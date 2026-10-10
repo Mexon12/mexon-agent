@@ -184,7 +184,6 @@ async def market_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⚠️ Harap sertakan nama produk. Contoh: `/market Kipas Angin`", parse_mode="Markdown")
         return
 
-    # Normalisasi pencarian agar toleran terhadap spasi dan huruf besar/kecil
     clean_query = f"%{raw_query.replace(' ', '')}%"
 
     conn = sqlite3.connect(DB_NAME)
@@ -212,7 +211,8 @@ async def market_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     try:
-        response = model.generate_content(prompt)
+        # Menjalankan generasi AI secara non-blocking dengan asyncio.to_thread
+        response = await asyncio.to_thread(model.generate_content, prompt)
         pesan_laporan = (
             f"📊 **PRODUCT INTELLIGENCE REPORT**\n"
             f"🏷️ Produk: **{nama_produk}**\n"
@@ -256,7 +256,6 @@ async def export_csv(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="Markdown"
     )
 
-# --- HANDLER CHAT BEBAS ---
 async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not is_admin(user.id):
@@ -290,7 +289,7 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"Pesan Admin: {user_text}"
         )
 
-        response = model.generate_content(prompt)
+        response = await asyncio.to_thread(model.generate_content, prompt)
         await update.message.reply_text(response.text)
     except Exception as e:
         error_msg = str(e)
@@ -304,7 +303,6 @@ def main():
 
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
 
-    # Register Command Handlers
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("catalog", catalog))
     app.add_handler(CommandHandler("addproduct", add_product))
@@ -312,8 +310,6 @@ def main():
     app.add_handler(CommandHandler("deleteproduct", delete_product))
     app.add_handler(CommandHandler("market", market_report))
     app.add_handler(CommandHandler("export", export_csv))
-
-    # Register Message Handler
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_ai_chat))
 
     print("🤖 AZ.KO Back Office Intelligence Agent Running Securely...")
