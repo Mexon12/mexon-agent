@@ -19,9 +19,9 @@ logging.basicConfig(
 load_dotenv()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-ADMIN_ID = os.getenv("ADMIN_ID")
+ADMIN_ID = os.getenv("ADMIN_ID", "").strip()
 
-# Setup Gemini AI (Stabil menggunakan model gemini-3.8-flash)
+# Setup Gemini AI
 if GEMINI_API_KEY:
     genai.configure(api_key=GEMINI_API_KEY)
     model = genai.GenerativeModel('gemini-3.8-flash')
@@ -46,18 +46,18 @@ def init_db():
 
 init_db()
 
-# Helper Access Control (Strict Admin Only)
+# Helper Access Control
 def is_admin(user_id: int) -> bool:
     if not ADMIN_ID:
         return True
-    return str(user_id) == str(ADMIN_ID)
+    return str(user_id).strip() == str(ADMIN_ID).strip()
 
-# --- COMMAND HANDLERS (EXCLUSIVELY BACK OFFICE / ADMIN) ---
+# --- COMMAND HANDLERS ---
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not is_admin(user.id):
-        await update.message.reply_text("🚫 Akses ditolak. Bot ini khusus untuk Back Office internal AZ.KO.")
+        await update.message.reply_text(f"🚫 Akses ditolak. Telegram User ID Anda ({user.id}) belum terdaftar sebagai Admin.")
         return
 
     pesan = (
@@ -70,7 +70,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• `/updateprice Nama | Harga` - Ubah harga produk\n"
         f"• `/deleteproduct Nama` - Hapus produk\n"
         f"• `/export` - Unduh laporan database produk (.csv)\n\n"
-        f"💬 *Tips:* Kirim pesan teks bebas untuk berdiskusi operasional atau memantau inventaris dengan Asisten AI."
+        f"💬 *Tips:* Kirim pesan teks bebas untuk berdiskusi operasional dengan Asisten AI."
     )
     await update.message.reply_text(pesan, parse_mode="Markdown")
 
@@ -256,42 +256,42 @@ async def export_csv(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not is_admin(user.id):
-        await update.message.reply_text("🚫 Akses ditolak.")
+        await update.message.reply_text(f"🚫 Akses ditolak. User ID Anda: {user.id}")
         return
 
     user_text = update.message.text
     if not model:
-        await update.message.reply_text("⚠️ Model Gemini belum dikonfigurasi.")
+        await update.message.reply_text("⚠️ Model Gemini belum dikonfigurasi di variabel GEMINI_API_KEY.")
         return
 
-    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
-
-    conn = sqlite3.connect(DB_NAME)
-    cursor = conn.cursor()
-    cursor.execute("SELECT nama, harga FROM products ORDER BY nama ASC")
-    rows = cursor.fetchall()
-    conn.close()
-
-    catalog_str = "Katalog produk masih kosong."
-    if rows:
-        catalog_str = "\n".join([f"- {nama}: Rp {harga:,}" for nama, harga in rows])
-
-    prompt = (
-        "Kamu adalah Asisten AI Back Office internal untuk sistem AZ.KO Product Intelligence. "
-        "User adalah Admin internal. "
-        f"Berikut data inventaris internal saat ini:\n{catalog_str}\n\n"
-        "Bantu Admin menganalisis, meriset, atau mengelola inventaris secara profesional. "
-        "PENTING: Jangan gunakan format Markdown yang rumit.\n\n"
-        f"Pesan Admin: {user_text}"
-    )
-
     try:
+        await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
+
+        conn = sqlite3.connect(DB_NAME)
+        cursor = conn.cursor()
+        cursor.execute("SELECT nama, harga FROM products ORDER BY nama ASC")
+        rows = cursor.fetchall()
+        conn.close()
+
+        catalog_str = "Katalog produk masih kosong."
+        if rows:
+            catalog_str = "\n".join([f"- {nama}: Rp {harga:,}" for nama, harga in rows])
+
+        prompt = (
+            "Kamu adalah Asisten AI Back Office internal untuk sistem AZ.KO Product Intelligence. "
+            "User adalah Admin internal. "
+            f"Berikut data inventaris internal saat ini:\n{catalog_str}\n\n"
+            "Bantu Admin menganalisis, meriset, atau mengelola inventaris secara profesional. "
+            "PENTING: Jangan gunakan format Markdown yang rumit.\n\n"
+            f"Pesan Admin: {user_text}"
+        )
+
         response = model.generate_content(prompt)
         await update.message.reply_text(response.text)
     except Exception as e:
         error_msg = str(e)
         logging.error(f"Error AI Chat: {error_msg}")
-        await update.message.reply_text(f"⚠️ Terkendala AI: {error_msg}")
+        await update.message.reply_text(f"⚠️ Error Sistem: {error_msg}")
 
 def main():
     if not TELEGRAM_BOT_TOKEN:
@@ -313,7 +313,7 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_ai_chat))
 
     print("🤖 AZ.KO Back Office Intelligence Agent Running Securely...")
-    app.run_polling()
+    app.run_polling(drop_pending_updates=True)
 
 if __name__ == '__main__':
     main()
