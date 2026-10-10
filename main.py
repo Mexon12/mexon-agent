@@ -29,7 +29,7 @@ else:
     model = None
 
 # Database Setup
-DB_NAME = "azko_intelligence.db"
+DB_NAME = "/data/azko_intelligence.db"
 
 def init_db():
     conn = sqlite3.connect(DB_NAME)
