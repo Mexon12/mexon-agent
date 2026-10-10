@@ -21,10 +21,10 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 ADMIN_ID = os.getenv("ADMIN_ID", "").strip()
 
-# Setup Gemini AI
+# Setup Gemini AI (Menggunakan gemini-1.5-flash yang stabil dan cepat)
 if GEMINI_API_KEY:
     genai.configure(api_key=GEMINI_API_KEY)
-    model = genai.GenerativeModel('gemini-3.8-flash')
+    model = genai.GenerativeModel('gemini-1.5-flash')
 else:
     model = None
 
@@ -200,18 +200,17 @@ async def market_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     await update.message.reply_text(f"🔍 *Menganalisis pasar dan komparasi harga untuk {nama_produk}...*", parse_mode="Markdown")
 
+    # Prompt diringkas agar respons AI jauh lebih cepat
     prompt = (
-        f"Bertindaklah sebagai Product Intelligence Expert untuk AZ.KO. "
-        f"Produk '{nama_produk}' memiliki harga internal perusahaan sebesar Rp {harga_perusahaan:,}. "
-        f"Berdasarkan pengetahuan pasar umum, berikan analisis perbandingan harga dengan estimasi pasaran/kompetitor, meliputi: "
-        f"1. Estimasi Kisaran Harga Kompetitor Umum, "
-        f"2. Analisis Daya Saing & Posisioning Harga, "
-        f"3. Rekomendasi Keputusan Strategis untuk manajemen. "
-        f"PENTING: Jangan gunakan format Markdown yang rumit."
+        f"Berikan analisis pasar ringkas untuk produk '{nama_produk}' (Harga internal: Rp {harga_perusahaan:,}). "
+        f"Format jawaban padat dan to the point dalam 3 poin singkat: "
+        f"1. Estimasi Harga Pasaran, "
+        f"2. Posisioning Daya Saing, "
+        f"3. Rekomendasi Strategis Singkat. "
+        f"Jangan terlalu panjang."
     )
 
     try:
-        # Menjalankan generasi AI secara non-blocking dengan asyncio.to_thread
         response = await asyncio.to_thread(model.generate_content, prompt)
         pesan_laporan = (
             f"📊 **PRODUCT INTELLIGENCE REPORT**\n"
