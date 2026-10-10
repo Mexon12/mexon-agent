@@ -21,10 +21,10 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 ADMIN_ID = os.getenv("ADMIN_ID", "").strip()
 
-# Setup Gemini AI (Menggunakan gemini-1.5-flash yang stabil dan cepat)
+# Setup Gemini AI (Menggunakan gemini-pro yang paling stabil & universal)
 if GEMINI_API_KEY:
     genai.configure(api_key=GEMINI_API_KEY)
-    model = genai.GenerativeModel('gemini-1.5-flash')
+    model = genai.GenerativeModel('gemini-pro')
 else:
     model = None
 
@@ -200,7 +200,6 @@ async def market_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     await update.message.reply_text(f"🔍 *Menganalisis pasar dan komparasi harga untuk {nama_produk}...*", parse_mode="Markdown")
 
-    # Prompt diringkas agar respons AI jauh lebih cepat
     prompt = (
         f"Berikan analisis pasar ringkas untuk produk '{nama_produk}' (Harga internal: Rp {harga_perusahaan:,}). "
         f"Format jawaban padat dan to the point dalam 3 poin singkat: "
