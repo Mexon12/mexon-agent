@@ -209,14 +209,14 @@ async def market_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     try:
-        # Menggunakan model 'gemini-2.5-flash' yang didukung penuh oleh SDK google-genai
+        # Kembali menggunakan gemini-3.8-flash sesuai arahan error system
         response = await asyncio.wait_for(
             asyncio.to_thread(
                 client.models.generate_content,
-                model='gemini-2.5-flash',
+                model='gemini-3.8-flash',
                 contents=prompt
             ),
-            timeout=30.0
+            timeout=45.0
         )
         pesan_laporan = (
             f"📊 **PRODUCT INTELLIGENCE REPORT**\n"
@@ -226,7 +226,7 @@ async def market_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         await update.message.reply_text(pesan_laporan)
     except asyncio.TimeoutError:
-        await update.message.reply_text("⚠️ Waktu habis: Server Gemini terlalu lama merespons. Silakan coba beberapa saat lagi.")
+        await update.message.reply_text("⚠️ Waktu habis: Server Gemini sedang sibuk. Coba ketik ulang perintah `/market` beberapa saat lagi.")
     except Exception as e:
         error_msg = str(e)
         logging.error(f"Error Market Report: {error_msg}")
@@ -296,14 +296,14 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         response = await asyncio.wait_for(
             asyncio.to_thread(
                 client.models.generate_content,
-                model='gemini-2.5-flash',
+                model='gemini-3.8-flash',
                 contents=prompt
             ),
-            timeout=30.0
+            timeout=45.0
         )
         await update.message.reply_text(response.text)
     except asyncio.TimeoutError:
-        await update.message.reply_text("⚠️ Waktu habis: Server AI terlalu lama merespons.")
+        await update.message.reply_text("⚠️ Waktu habis: Server AI sedang sibuk merespons.")
     except Exception as e:
         error_msg = str(e)
         logging.error(f"Error AI Chat: {error_msg}")
