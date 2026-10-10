@@ -70,7 +70,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• `/updateprice Nama | Harga` - Ubah harga produk\n"
         f"• `/deleteproduct Nama` - Hapus produk\n"
         f"• `/export` - Unduh laporan database produk (.csv)\n\n"
-        f"💬 *Tips:* Kamu bisa langsung kirim pesan teks bebas untuk mengobrol atau bertanya kepada Asisten AI!"
+        f"💬 *Tips:* Kamu bisa langsung kirim pesan teks bebas untuk berdiskusi dengan Asisten Back Office AI!"
     )
     await update.message.reply_text(pesan, parse_mode="Markdown")
 
@@ -235,7 +235,7 @@ async def export_csv(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="Markdown"
     )
 
-# --- HANDLER CHAT BEBAS (ASISTEN AI CERDAS DENGAN AKSES DATABASE) ---
+# --- HANDLER CHAT BEBAS (ASISTEN BACK OFFICE / ADMIN INTERNAL) ---
 async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_text = update.message.text
     if not model:
@@ -244,7 +244,7 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
 
-    # Ambil data produk dari database agar AI tahu isi katalog
+    # Ambil data produk dari database agar AI tahu isi katalog operasional
     conn = sqlite3.connect(DB_NAME)
     cursor = conn.cursor()
     cursor.execute("SELECT nama, harga FROM products ORDER BY nama ASC")
@@ -255,19 +255,21 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if rows:
         catalog_str = "\n".join([f"- {nama}: Rp {harga:,}" for nama, harga in rows])
 
+    # Prompt khusus persona Back Office / Admin internal
     prompt = (
-        "Kamu adalah Asisten AI Cerdas untuk AZ.KO Product Intelligence. "
+        "Kamu adalah Asisten AI Back Office internal untuk sistem AZ.KO Product Intelligence. "
+        "User yang sedang mengobrol denganmu adalah Admin / Back Office (operator internal sistem), BUKAN customer atau pembeli umum. "
+        "Gunakan nada bicara profesional, internal, dan operasional (seperti rekan kerja atau asisten manajemen). "
         "Berikut adalah data inventaris produk saat ini di database:\n"
         f"{catalog_str}\n\n"
-        "Jawablah pertanyaan atau ajakan ngobrol user berikut secara ramah, solutif, dan profesional "
-        "dalam bahasa Indonesia. Jika user menanyakan produk atau katalog, gunakan data di atas. "
+        "Bantu Admin memantau data, memberikan analisis, atau mengelola informasi inventaris. "
         "PENTING: Jangan gunakan format Markdown yang rumit.\n\n"
-        f"Pesan User: {user_text}"
+        f"Pesan Admin: {user_text}"
     )
 
     try:
         response = model.generate_content(prompt)
-        # Mengirim sebagai teks biasa (tanpa parse_mode) agar aman dari error parsing entitas Telegram
+        # Mengirim sebagai teks biasa agar aman dari error parsing entitas Telegram
         await update.message.reply_text(response.text)
     except Exception as e:
         error_msg = str(e)
@@ -293,7 +295,7 @@ def main():
     # Register Message Handler untuk chat teks bebas tanpa perintah slash
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_ai_chat))
 
-    print("🤖 AZ.KO Product Intelligence Agent Running with AI Chat Assistant & Admin Security...")
+    print("🤖 AZ.KO Product Intelligence Agent Running with Back Office AI Assistant & Admin Security...")
     app.run_polling()
 
 if __name__ == '__main__':
