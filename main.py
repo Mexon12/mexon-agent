@@ -28,10 +28,11 @@ if GEMINI_API_KEY:
 else:
     model = None
 
-# Database Setup
+# Database Setup (Menggunakan folder volume permanen /data di Railway)
 DB_NAME = "/data/azko_intelligence.db"
 
 def init_db():
+    os.makedirs(os.path.dirname(DB_NAME), exist_ok=True)
     conn = sqlite3.connect(DB_NAME)
     cursor = conn.cursor()
     cursor.execute('''
@@ -106,9 +107,9 @@ async def add_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     try:
-        nama, harga_str = text.split("|")
-        nama = nama.strip().title()
-        harga = int(harga_str.strip())
+        parts = text.split("|")
+        nama = parts[0].strip().title()
+        harga = int(parts[1].strip())
 
         conn = sqlite3.connect(DB_NAME)
         cursor = conn.cursor()
@@ -118,7 +119,7 @@ async def add_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         await update.message.reply_text(f"✅ **Berhasil menambahkan produk!**\n\n🏷️ Produk: **{nama}**\n💰 Harga: **Rp {harga:,}**", parse_mode="Markdown")
     except sqlite3.IntegrityError:
-        await update.message.reply_text(f"⚠️ Produk **{nama}** sudah terdaftar di database.", parse_mode="Markdown")
+        await update.message.reply_text(f"⚠️ Produk tersebut sudah terdaftar di database.", parse_mode="Markdown")
     except ValueError:
         await update.message.reply_text("⚠️ Harga harus berupa angka valid.")
 
@@ -133,9 +134,9 @@ async def update_price(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     try:
-        nama, harga_str = text.split("|")
-        nama = nama.strip().title()
-        harga = int(harga_str.strip())
+        parts = text.split("|")
+        nama = parts[0].strip().title()
+        harga = int(parts[1].strip())
 
         conn = sqlite3.connect(DB_NAME)
         cursor = conn.cursor()
@@ -178,22 +179,25 @@ async def market_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("🚫 Akses ditolak.")
         return
 
-    nama_produk = " ".join(context.args).strip().title()
-    if not nama_produk:
+    raw_query = " ".join(context.args).strip()
+    if not raw_query:
         await update.message.reply_text("⚠️ Harap sertakan nama produk. Contoh: `/market Kipas Angin`", parse_mode="Markdown")
         return
 
+    # Normalisasi pencarian agar toleran terhadap spasi dan huruf besar/kecil
+    clean_query = f"%{raw_query.replace(' ', '')}%"
+
     conn = sqlite3.connect(DB_NAME)
     cursor = conn.cursor()
-    cursor.execute("SELECT harga FROM products WHERE nama = ?", (nama_produk,))
+    cursor.execute("SELECT nama, harga FROM products WHERE REPLACE(LOWER(nama), ' ', '') LIKE LOWER(?)", (clean_query,))
     row = cursor.fetchone()
     conn.close()
 
     if not row:
-        await update.message.reply_text(f"❌ Produk **{nama_produk}** tidak ditemukan di katalog internal.", parse_mode="Markdown")
+        await update.message.reply_text(f"❌ Produk dengan kata kunci **'{raw_query}'** tidak ditemukan di katalog internal.", parse_mode="Markdown")
         return
 
-    harga_perusahaan = row[0]
+    nama_produk, harga_perusahaan = row
     
     await update.message.reply_text(f"🔍 *Menganalisis pasar dan komparasi harga untuk {nama_produk}...*", parse_mode="Markdown")
 
