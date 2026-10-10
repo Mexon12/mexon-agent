@@ -210,9 +210,11 @@ async def market_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     try:
-        # Timeout diperbesar menjadi 60 detik agar lebih toleran terhadap jeda server
+        # Membatasi output token agar AI merespons jauh lebih cepat dan tidak timeout
+        generation_config = genai.types.GenerationConfig(max_output_tokens=300)
+        
         response = await asyncio.wait_for(
-            asyncio.to_thread(model.generate_content, prompt),
+            asyncio.to_thread(model.generate_content, prompt, generation_config=generation_config),
             timeout=60.0
         )
         pesan_laporan = (
@@ -223,7 +225,7 @@ async def market_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         await update.message.reply_text(pesan_laporan)
     except asyncio.TimeoutError:
-        await update.message.reply_text("⚠️ Waktu habis: Server Gemini membutuhkan waktu terlalu lama merespons. Silakan coba beberapa saat lagi.")
+        await update.message.reply_text("⚠️ Waktu habis: Server Gemini sedang sibuk dan antre. Silakan coba kirim ulang perintah beberapa saat lagi.")
     except Exception as e:
         error_msg = str(e)
         logging.error(f"Error Market Report: {error_msg}")
@@ -293,13 +295,14 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"Pesan Admin: {user_text}"
         )
 
+        generation_config = genai.types.GenerationConfig(max_output_tokens=300)
         response = await asyncio.wait_for(
-            asyncio.to_thread(model.generate_content, prompt),
+            asyncio.to_thread(model.generate_content, prompt, generation_config=generation_config),
             timeout=60.0
         )
         await update.message.reply_text(response.text)
     except asyncio.TimeoutError:
-        await update.message.reply_text("⚠️ Waktu habis: AI terlalu lama merespons.")
+        await update.message.reply_text("⚠️ Waktu habis: Server AI sedang sibuk merespons.")
     except Exception as e:
         error_msg = str(e)
         logging.error(f"Error AI Chat: {error_msg}")
