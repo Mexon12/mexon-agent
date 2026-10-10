@@ -6,7 +6,7 @@ import asyncio
 import logging
 from dotenv import load_dotenv
 from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
 import google.generativeai as genai
 
 # Setup Logging
@@ -69,7 +69,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• `/addproduct Nama | Harga` - Tambah produk baru\n"
         f"• `/updateprice Nama | Harga` - Ubah harga produk\n"
         f"• `/deleteproduct Nama` - Hapus produk\n"
-        f"• `/export` - Unduh laporan database produk (.csv)"
+        f"• `/export` - Unduh laporan database produk (.csv)\n\n"
+        f"💬 *Tips:* Kamu juga bisa langsung kirim pesan teks biasa untuk mengobrol dengan Asisten AI!"
     )
     await update.message.reply_text(pesan, parse_mode="Markdown")
 
@@ -203,7 +204,6 @@ async def market_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     await update.message.reply_text(pesan_laporan, parse_mode="Markdown")
 
-# FITUR BARU: Export Data ke CSV
 async def export_csv(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         await update.message.reply_text("🚫 Perintah ini hanya untuk Admin.")
@@ -219,7 +219,6 @@ async def export_csv(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("📁 Tidak ada data di database untuk diexport.")
         return
 
-    # Buat file CSV di memory
     output = io.StringIO()
     writer = csv.writer(output)
     writer.writerow(['ID', 'Nama Produk', 'Harga (IDR)'])
@@ -236,6 +235,29 @@ async def export_csv(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="Markdown"
     )
 
+# --- HANDLER CHAT BEBAS (ASISTEN AI CERDAS) ---
+async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_text = update.message.text
+    if not model:
+        await update.message.reply_text("⚠️ Model Gemini belum dikonfigurasi.")
+        return
+
+    # Kirim status "typing" agar terlihat natural seperti mengetik
+    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
+
+    prompt = (
+        "Kamu adalah Asisten AI Cerdas untuk AZ.KO Product Intelligence. "
+        "Jawablah pertanyaan atau ajakan ngobrol user berikut secara ramah, solutif, dan profesional "
+        f"dalam bahasa Indonesia:\n\n{user_text}"
+    )
+
+    try:
+        response = model.generate_content(prompt)
+        await update.message.reply_text(response.text, parse_mode="Markdown")
+    except Exception as e:
+        logging.error(f"Error AI Chat: {e}")
+        await update.message.reply_text("Maaf, terjadi kendala saat memproses pesanmu.")
+
 def main():
     if not TELEGRAM_BOT_TOKEN:
         print("❌ TELEGRAM_BOT_TOKEN tidak ditemukan di .env")
@@ -243,7 +265,7 @@ def main():
 
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
 
-    # Register Handlers
+    # Register Command Handlers
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("catalog", catalog))
     app.add_handler(CommandHandler("addproduct", add_product))
@@ -252,7 +274,10 @@ def main():
     app.add_handler(CommandHandler("market", market_report))
     app.add_handler(CommandHandler("export", export_csv))
 
-    print("🤖 AZ.KO Product Intelligence Agent Running with Admin Security & Export Feature...")
+    # Register Message Handler untuk chat teks bebas tanpa perintah slash
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_ai_chat))
+
+    print("🤖 AZ.KO Product Intelligence Agent Running with AI Chat Assistant & Admin Security...")
     app.run_polling()
 
 if __name__ == '__main__':
