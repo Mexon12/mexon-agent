@@ -7,7 +7,7 @@ import logging
 from dotenv import load_dotenv
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
-import google.generativeai as genai
+from google import genai
 
 # Setup Logging
 logging.basicConfig(
@@ -21,12 +21,11 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 ADMIN_ID = os.getenv("ADMIN_ID", "").strip()
 
-# Setup Gemini AI
+# Setup Gemini AI menggunakan SDK resmi google-genai
 if GEMINI_API_KEY:
-    genai.configure(api_key=GEMINI_API_KEY)
-    model = genai.GenerativeModel('gemini-3.8-flash')
+    client = genai.Client(api_key=GEMINI_API_KEY)
 else:
-    model = None
+    client = None
 
 # Database Setup (Menggunakan folder volume permanen /data di Railway)
 DB_NAME = "/data/azko_intelligence.db"
@@ -201,21 +200,19 @@ async def market_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"🔍 *Menganalisis pasar dan komparasi harga untuk {nama_produk}...*", parse_mode="Markdown")
 
     prompt = (
-        f"Berikan analisis pasar ringkas untuk produk '{nama_produk}' (Harga internal: Rp {harga_perusahaan:,}). "
-        f"Format jawaban padat dan to the point dalam 3 poin singkat: "
-        f"1. Estimasi Harga Pasaran, "
-        f"2. Posisioning Daya Saing, "
-        f"3. Rekomendasi Strategis Singkat. "
-        f"Jangan terlalu panjang."
+        f"Analisis pasar ringkas untuk produk '{nama_produk}' (Harga internal: Rp {harga_perusahaan:,}). "
+        f"Berikan 3 poin to the point: 1. Estimasi Harga Pasaran, 2. Posisioning Daya Saing, 3. Rekomendasi Strategis."
     )
 
     try:
-        # Membatasi output token agar AI merespons jauh lebih cepat dan tidak timeout
-        generation_config = genai.types.GenerationConfig(max_output_tokens=300)
-        
+        # Menggunakan client google-genai dengan model gemini-3.8-flash dan batas waktu 30 detik
         response = await asyncio.wait_for(
-            asyncio.to_thread(model.generate_content, prompt, generation_config=generation_config),
-            timeout=60.0
+            asyncio.to_thread(
+                client.models.generate_content,
+                model='gemini-3.8-flash',
+                contents=prompt
+            ),
+            timeout=30.0
         )
         pesan_laporan = (
             f"📊 **PRODUCT INTELLIGENCE REPORT**\n"
@@ -225,7 +222,7 @@ async def market_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         await update.message.reply_text(pesan_laporan)
     except asyncio.TimeoutError:
-        await update.message.reply_text("⚠️ Waktu habis: Server Gemini sedang sibuk dan antre. Silakan coba kirim ulang perintah beberapa saat lagi.")
+        await update.message.reply_text("⚠️ Server Gemini sedang sibuk. Silakan coba kirim ulang perintah beberapa saat lagi.")
     except Exception as e:
         error_msg = str(e)
         logging.error(f"Error Market Report: {error_msg}")
@@ -269,8 +266,8 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     user_text = update.message.text
-    if not model:
-        await update.message.reply_text("⚠️ Model Gemini belum dikonfigurasi di variabel GEMINI_API_KEY.")
+    if not client:
+        await update.message.reply_text("⚠️ Klien Gemini belum dikonfigurasi di variabel GEMINI_API_KEY.")
         return
 
     try:
@@ -287,18 +284,18 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             catalog_str = "\n".join([f"- {nama}: Rp {harga:,}" for nama, harga in rows])
 
         prompt = (
-            "Kamu adalah Asisten AI Back Office internal untuk sistem AZ.KO Product Intelligence. "
-            "User adalah Admin internal. "
-            f"Berikut data inventaris internal saat ini:\n{catalog_str}\n\n"
-            "Bantu Admin menganalisis, meriset, atau mengelola inventaris secara profesional. "
-            "PENTING: Jangan gunakan format Markdown yang rumit.\n\n"
+            "Kamu adalah Asisten AI Back Office internal sistem AZ.KO. "
+            f"Katalog produk:\n{catalog_str}\n\n"
             f"Pesan Admin: {user_text}"
         )
 
-        generation_config = genai.types.GenerationConfig(max_output_tokens=300)
         response = await asyncio.wait_for(
-            asyncio.to_thread(model.generate_content, prompt, generation_config=generation_config),
-            timeout=60.0
+            asyncio.to_thread(
+                client.models.generate_content,
+                model='gemini-3.8-flash',
+                contents=prompt
+            ),
+            timeout=30.0
         )
         await update.message.reply_text(response.text)
     except asyncio.TimeoutError:
