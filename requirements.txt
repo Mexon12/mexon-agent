@@ -1,8 +1,7 @@
 python-telegram-bot
-google-generativeai
+google-genai
 python-dotenv
 requests
 beautifulsoup4
 matplotlib
 schedule
-python-dotenv
