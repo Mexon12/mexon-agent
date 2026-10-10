@@ -210,10 +210,10 @@ async def market_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     try:
-        # Menambahkan timeout 15 detik agar tidak menggantung selamanya
+        # Timeout diperbesar menjadi 60 detik agar lebih toleran terhadap jeda server
         response = await asyncio.wait_for(
             asyncio.to_thread(model.generate_content, prompt),
-            timeout=15.0
+            timeout=60.0
         )
         pesan_laporan = (
             f"📊 **PRODUCT INTELLIGENCE REPORT**\n"
@@ -223,7 +223,7 @@ async def market_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         await update.message.reply_text(pesan_laporan)
     except asyncio.TimeoutError:
-        await update.message.reply_text("⚠️ Waktu habis: Server Gemini terlalu lama merespons. Silakan coba beberapa saat lagi.")
+        await update.message.reply_text("⚠️ Waktu habis: Server Gemini membutuhkan waktu terlalu lama merespons. Silakan coba beberapa saat lagi.")
     except Exception as e:
         error_msg = str(e)
         logging.error(f"Error Market Report: {error_msg}")
@@ -295,7 +295,7 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         response = await asyncio.wait_for(
             asyncio.to_thread(model.generate_content, prompt),
-            timeout=15.0
+            timeout=60.0
         )
         await update.message.reply_text(response.text)
     except asyncio.TimeoutError:
