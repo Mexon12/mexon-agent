@@ -46,35 +46,39 @@ def init_db():
 
 init_db()
 
-# Helper Access Control
+# Helper Access Control (Strict Admin Only)
 def is_admin(user_id: int) -> bool:
     if not ADMIN_ID:
         return True
     return str(user_id) == str(ADMIN_ID)
 
-# --- COMMAND HANDLERS ---
+# --- COMMAND HANDLERS (EXCLUSIVELY BACK OFFICE / ADMIN) ---
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
-    admin_status = "👑 **Admin (Akses Penuh)**" if is_admin(user.id) else "👤 **Pengguna Umum (Mode Baca)**"
-    
+    if not is_admin(user.id):
+        await update.message.reply_text("🚫 Akses ditolak. Bot ini khusus untuk Back Office / Admin internal AZ.KO.")
+        return
+
     pesan = (
-        f"🤖 **AZ.KO Product Intelligence Agent**\n"
-        f"Halo, {user.first_name}!\n"
-        f"Status Akses: {admin_status}\n\n"
-        f"📌 **Perintah Publik:**\n"
+        f"🤖 **AZ.KO Back Office Intelligence Agent**\n"
+        f"Halo, {user.first_name}! Sesi Back Office aktif.\n\n"
+        f"🔐 **Daftar Perintah Operasional:**\n"
         f"• `/catalog` - Lihat daftar inventaris produk\n"
-        f"• `/market <nama>` - Analisis intelijen pasar AI\n\n"
-        f"🔐 **Perintah Admin:**\n"
+        f"• `/market <nama>` - Analisis intelijen pasar AI\n"
         f"• `/addproduct Nama | Harga` - Tambah produk baru\n"
         f"• `/updateprice Nama | Harga` - Ubah harga produk\n"
         f"• `/deleteproduct Nama` - Hapus produk\n"
         f"• `/export` - Unduh laporan database produk (.csv)\n\n"
-        f"💬 *Tips:* Kamu bisa langsung kirim pesan teks bebas untuk berdiskusi dengan Asisten Back Office AI!"
+        f"💬 *Tips:* Kirim pesan teks bebas untuk berdiskusi operasional atau memantau inventaris dengan Asisten AI."
     )
     await update.message.reply_text(pesan, parse_mode="Markdown")
 
 async def catalog(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("🚫 Akses ditolak. Perintah ini khusus Back Office.")
+        return
+
     conn = sqlite3.connect(DB_NAME)
     cursor = conn.cursor()
     cursor.execute("SELECT nama, harga FROM products ORDER BY nama ASC")
@@ -82,10 +86,10 @@ async def catalog(update: Update, context: ContextTypes.DEFAULT_TYPE):
     conn.close()
 
     if not rows:
-        await update.message.reply_text("📁 Katalog produk masih kosong.")
+        await update.message.reply_text("📁 Katalog produk internal masih kosong.")
         return
 
-    pesan = "📊 **KATALOG PRODUK AZ.KO**\n\n"
+    pesan = "📊 **KATALOG INVENTARIS AZ.KO (BACK OFFICE)**\n\n"
     for idx, (nama, harga) in enumerate(rows, start=1):
         pesan += f"{idx}. **{nama}** — Rp {harga:,}\n"
 
@@ -93,7 +97,7 @@ async def catalog(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def add_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
-        await update.message.reply_text("🚫 Perintah ini hanya untuk Admin.")
+        await update.message.reply_text("🚫 Akses ditolak. Perintah ini khusus Back Office.")
         return
 
     text = " ".join(context.args)
@@ -114,13 +118,13 @@ async def add_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         await update.message.reply_text(f"✅ **Berhasil menambahkan produk!**\n\n🏷️ Produk: **{nama}**\n💰 Harga: **Rp {harga:,}**", parse_mode="Markdown")
     except sqlite3.IntegrityError:
-        await update.message.reply_text(f"⚠️ Produk **{nama}** sudah ada di database.", parse_mode="Markdown")
+        await update.message.reply_text(f"⚠️ Produk **{nama}** sudah terdaftar di database.", parse_mode="Markdown")
     except ValueError:
         await update.message.reply_text("⚠️ Harga harus berupa angka valid.")
 
 async def update_price(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
-        await update.message.reply_text("🚫 Perintah ini hanya untuk Admin.")
+        await update.message.reply_text("🚫 Akses ditolak. Perintah ini khusus Back Office.")
         return
 
     text = " ".join(context.args)
@@ -149,7 +153,7 @@ async def update_price(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def delete_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
-        await update.message.reply_text("🚫 Perintah ini hanya untuk Admin.")
+        await update.message.reply_text("🚫 Akses ditolak. Perintah ini khusus Back Office.")
         return
 
     nama = " ".join(context.args).strip().title()
@@ -170,6 +174,10 @@ async def delete_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"❌ Produk **{nama}** tidak ditemukan.")
 
 async def market_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("🚫 Akses ditolak. Perintah ini khusus Back Office.")
+        return
+
     nama_produk = " ".join(context.args).strip().title()
     if not nama_produk:
         await update.message.reply_text("⚠️ Harap sertakan nama produk. Contoh: `/market Bulbasaur`", parse_mode="Markdown")
@@ -206,7 +214,7 @@ async def market_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def export_csv(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
-        await update.message.reply_text("🚫 Perintah ini hanya untuk Admin.")
+        await update.message.reply_text("🚫 Akses ditolak. Perintah ini khusus Back Office.")
         return
 
     conn = sqlite3.connect(DB_NAME)
@@ -237,6 +245,11 @@ async def export_csv(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # --- HANDLER CHAT BEBAS (ASISTEN BACK OFFICE / ADMIN INTERNAL) ---
 async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not is_admin(user.id):
+        await update.message.reply_text("🚫 Akses ditolak. Bot ini khusus untuk Back Office internal.")
+        return
+
     user_text = update.message.text
     if not model:
         await update.message.reply_text("⚠️ Model Gemini belum dikonfigurasi.")
@@ -244,7 +257,6 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
 
-    # Ambil data produk dari database agar AI tahu isi katalog operasional
     conn = sqlite3.connect(DB_NAME)
     cursor = conn.cursor()
     cursor.execute("SELECT nama, harga FROM products ORDER BY nama ASC")
@@ -255,11 +267,10 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if rows:
         catalog_str = "\n".join([f"- {nama}: Rp {harga:,}" for nama, harga in rows])
 
-    # Prompt khusus persona Back Office / Admin internal
     prompt = (
         "Kamu adalah Asisten AI Back Office internal untuk sistem AZ.KO Product Intelligence. "
-        "User yang sedang mengobrol denganmu adalah Admin / Back Office (operator internal sistem), BUKAN customer atau pembeli umum. "
-        "Gunakan nada bicara profesional, internal, dan operasional (seperti rekan kerja atau asisten manajemen). "
+        "User yang sedang mengobrol denganmu adalah Admin / Back Office internal. "
+        "Gunakan nada bicara profesional, internal, dan operasional (sebagai rekan kerja atau asisten manajemen). "
         "Berikut adalah data inventaris produk saat ini di database:\n"
         f"{catalog_str}\n\n"
         "Bantu Admin memantau data, memberikan analisis, atau mengelola informasi inventaris. "
@@ -269,7 +280,6 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         response = model.generate_content(prompt)
-        # Mengirim sebagai teks biasa agar aman dari error parsing entitas Telegram
         await update.message.reply_text(response.text)
     except Exception as e:
         error_msg = str(e)
@@ -283,7 +293,7 @@ def main():
 
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
 
-    # Register Command Handlers
+    # Register Command Handlers (All Protected for Back Office)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("catalog", catalog))
     app.add_handler(CommandHandler("addproduct", add_product))
@@ -292,10 +302,10 @@ def main():
     app.add_handler(CommandHandler("market", market_report))
     app.add_handler(CommandHandler("export", export_csv))
 
-    # Register Message Handler untuk chat teks bebas tanpa perintah slash
+    # Register Message Handler for internal chat
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_ai_chat))
 
-    print("🤖 AZ.KO Product Intelligence Agent Running with Back Office AI Assistant & Admin Security...")
+    print("🤖 AZ.KO Back Office Intelligence Agent Running Securely...")
     app.run_polling()
 
 if __name__ == '__main__':
