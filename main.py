@@ -70,7 +70,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• `/updateprice Nama | Harga` - Ubah harga produk\n"
         f"• `/deleteproduct Nama` - Hapus produk\n"
         f"• `/export` - Unduh laporan database produk (.csv)\n\n"
-        f"💬 *Tips:* Kamu juga bisa langsung kirim pesan teks biasa untuk mengobrol dengan Asisten AI!"
+        f"💬 *Tips:* Kamu bisa kirim pesan teks biasa untuk mengobrol atau bertanya kepada Asisten AI!"
     )
     await update.message.reply_text(pesan, parse_mode="Markdown")
 
@@ -242,7 +242,6 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⚠️ Model Gemini belum dikonfigurasi.")
         return
 
-    # Kirim status "typing" agar terlihat natural seperti mengetik
     await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
 
     prompt = (
@@ -255,8 +254,9 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         response = model.generate_content(prompt)
         await update.message.reply_text(response.text, parse_mode="Markdown")
     except Exception as e:
-        logging.error(f"Error AI Chat: {e}")
-        await update.message.reply_text("Maaf, terjadi kendala saat memproses pesanmu.")
+        error_msg = str(e)
+        logging.error(f"Error AI Chat: {error_msg}")
+        await update.message.reply_text(f"⚠️ Terkendala AI: {error_msg}")
 
 def main():
     if not TELEGRAM_BOT_TOKEN:
