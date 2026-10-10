@@ -21,14 +21,10 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 ADMIN_ID = os.getenv("ADMIN_ID")
 
-# Setup Gemini AI dengan Google Search Grounding (Otonom mereset web secara live)
+# Setup Gemini AI (Stabil menggunakan model gemini-3.8-flash)
 if GEMINI_API_KEY:
     genai.configure(api_key=GEMINI_API_KEY)
-    # Mengaktifkan tools google_search agar AI bisa mencari harga kompetitor secara mandiri
-    model = genai.GenerativeModel(
-        model_name='gemini-3.8-flash',
-        tools='google_search'
-    )
+    model = genai.GenerativeModel('gemini-3.8-flash')
 else:
     model = None
 
@@ -65,16 +61,16 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     pesan = (
-        f"🤖 **AZ.KO Autonomous Intelligence Agent**\n"
-        f"Halo, {user.first_name}! Sistem otonom siap beroperasi.\n\n"
+        f"🤖 **AZ.KO Back Office Intelligence Agent**\n"
+        f"Halo, {user.first_name}! Sesi Back Office aktif.\n\n"
         f"🔐 **Daftar Perintah Operasional:**\n"
         f"• `/catalog` - Lihat daftar inventaris produk\n"
-        f"• `/market <nama>` - Analisis intelijen pasar & kompetitor otomatis\n"
+        f"• `/market <nama>` - Analisis intelijen pasar & perbandingan harga\n"
         f"• `/addproduct Nama | Harga` - Tambah produk baru\n"
         f"• `/updateprice Nama | Harga` - Ubah harga produk\n"
         f"• `/deleteproduct Nama` - Hapus produk\n"
         f"• `/export` - Unduh laporan database produk (.csv)\n\n"
-        f"💬 *Tips:* Ketik pesan bebas (misal: 'Tolong analisis harga Kipas Angin dibanding kompetitor online'). AI akan meriset web secara mandiri."
+        f"💬 *Tips:* Kirim pesan teks bebas untuk berdiskusi operasional atau memantau inventaris dengan Asisten AI."
     )
     await update.message.reply_text(pesan, parse_mode="Markdown")
 
@@ -199,33 +195,31 @@ async def market_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     harga_perusahaan = row[0]
     
-    await update.message.reply_text(f"🔍 *Agent sedang meriset harga kompetitor secara otonom di internet untuk {nama_produk}...*", parse_mode="Markdown")
+    await update.message.reply_text(f"🔍 *Menganalisis pasar dan komparasi harga untuk {nama_produk}...*", parse_mode="Markdown")
 
-    # Prompt instruksi otonom dengan pencarian live web
     prompt = (
-        f"Bertindaklah sebagai Autonomous Product Intelligence Agent untuk AZ.KO. "
-        f"Lakukan pencarian web secara live untuk mengetahui kisaran harga pasaran/kompetitor terkini untuk produk '{nama_produk}'. "
-        f"Harga internal perusahaan saat ini adalah Rp {harga_perusahaan:,}. "
-        f"Bandingkan harga perusahaan dengan harga kompetitor di pasaran secara obyektif, lalu berikan laporan mendalam mencakup: "
-        f"1. Rata-rata Harga Kompetitor di Pasaran, "
-        f"2. Analisis Daya Saing & Margin, "
-        f"3. Rekomendasi Keputusan Strategis (apakah harga internal perlu disesuaikan atau dipertahankan). "
+        f"Bertindaklah sebagai Product Intelligence Expert untuk AZ.KO. "
+        f"Produk '{nama_produk}' memiliki harga internal perusahaan sebesar Rp {harga_perusahaan:,}. "
+        f"Berdasarkan pengetahuan pasar umum, berikan analisis perbandingan harga dengan estimasi pasaran/kompetitor, meliputi: "
+        f"1. Estimasi Kisaran Harga Kompetitor Umum, "
+        f"2. Analisis Daya Saing & Posisioning Harga, "
+        f"3. Rekomendasi Keputusan Strategis untuk manajemen. "
         f"PENTING: Jangan gunakan format Markdown yang rumit."
     )
 
     try:
         response = model.generate_content(prompt)
         pesan_laporan = (
-            f"📊 **AUTONOMOUS COMPETITOR INTELLIGENCE REPORT**\n"
+            f"📊 **PRODUCT INTELLIGENCE REPORT**\n"
             f"🏷️ Produk: **{nama_produk}**\n"
             f"💰 Harga Perusahaan: **Rp {harga_perusahaan:,}**\n\n"
-            f"🧠 **Analisis Otonom AI & Riset Pasar Live:**\n{response.text}"
+            f"🧠 **Analisis AI:**\n{response.text}"
         )
         await update.message.reply_text(pesan_laporan)
     except Exception as e:
         error_msg = str(e)
         logging.error(f"Error Market Report: {error_msg}")
-        await update.message.reply_text(f"⚠️ Gagal melakukan analisis otonom: {error_msg}")
+        await update.message.reply_text(f"⚠️ Gagal mendapatkan analisis: {error_msg}")
 
 async def export_csv(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
@@ -258,7 +252,7 @@ async def export_csv(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="Markdown"
     )
 
-# --- HANDLER CHAT BEBAS OTONOM ---
+# --- HANDLER CHAT BEBAS ---
 async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not is_admin(user.id):
@@ -283,10 +277,10 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         catalog_str = "\n".join([f"- {nama}: Rp {harga:,}" for nama, harga in rows])
 
     prompt = (
-        "Kamu adalah Autonomous Back Office Intelligence Agent untuk sistem AZ.KO. "
-        "User adalah Admin internal. Gunakan kapabilitas pencarian web secara otonom jika diperlukan untuk meriset tren pasar atau kompetitor. "
+        "Kamu adalah Asisten AI Back Office internal untuk sistem AZ.KO Product Intelligence. "
+        "User adalah Admin internal. "
         f"Berikut data inventaris internal saat ini:\n{catalog_str}\n\n"
-        "Bantu Admin menganalisis, meriset, atau mengelola inventaris secara profesional dan mandiri. "
+        "Bantu Admin menganalisis, meriset, atau mengelola inventaris secara profesional. "
         "PENTING: Jangan gunakan format Markdown yang rumit.\n\n"
         f"Pesan Admin: {user_text}"
     )
@@ -318,7 +312,7 @@ def main():
     # Register Message Handler
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_ai_chat))
 
-    print("🤖 AZ.KO Autonomous Back Office Intelligence Agent Running...")
+    print("🤖 AZ.KO Back Office Intelligence Agent Running Securely...")
     app.run_polling()
 
 if __name__ == '__main__':
