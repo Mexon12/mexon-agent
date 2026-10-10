@@ -21,7 +21,7 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 ADMIN_ID = os.getenv("ADMIN_ID", "").strip()
 
-# Setup Gemini AI menggunakan SDK resmi google-genai
+# Setup Gemini AI menggunakan gemini-1.5-flash yang jauh lebih stabil
 if GEMINI_API_KEY:
     client = genai.Client(api_key=GEMINI_API_KEY)
 else:
@@ -200,16 +200,20 @@ async def market_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"🔍 *Menganalisis pasar dan komparasi harga untuk {nama_produk}...*", parse_mode="Markdown")
 
     prompt = (
-        f"Analisis pasar ringkas untuk produk '{nama_produk}' (Harga internal: Rp {harga_perusahaan:,}). "
-        f"Berikan 3 poin to the point: 1. Estimasi Harga Pasaran, 2. Posisioning Daya Saing, 3. Rekomendasi Strategis."
+        f"Berikan analisis pasar ringkas untuk produk '{nama_produk}' (Harga internal: Rp {harga_perusahaan:,}). "
+        f"Format jawaban padat dan to the point dalam 3 poin singkat: "
+        f"1. Estimasi Harga Pasaran, "
+        f"2. Posisioning Daya Saing, "
+        f"3. Rekomendasi Strategis Singkat. "
+        f"Jangan terlalu panjang."
     )
 
     try:
-        # Menggunakan client google-genai dengan model gemini-3.8-flash dan batas waktu 30 detik
+        # Menggunakan gemini-1.5-flash agar koneksi lebih stabil dan cepat
         response = await asyncio.wait_for(
             asyncio.to_thread(
                 client.models.generate_content,
-                model='gemini-3.8-flash',
+                model='gemini-1.5-flash',
                 contents=prompt
             ),
             timeout=30.0
@@ -222,7 +226,7 @@ async def market_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         await update.message.reply_text(pesan_laporan)
     except asyncio.TimeoutError:
-        await update.message.reply_text("⚠️ Server Gemini sedang sibuk. Silakan coba kirim ulang perintah beberapa saat lagi.")
+        await update.message.reply_text("⚠️ Waktu habis: Server Gemini terlalu lama merespons. Silakan coba beberapa saat lagi.")
     except Exception as e:
         error_msg = str(e)
         logging.error(f"Error Market Report: {error_msg}")
@@ -292,14 +296,14 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         response = await asyncio.wait_for(
             asyncio.to_thread(
                 client.models.generate_content,
-                model='gemini-3.8-flash',
+                model='gemini-1.5-flash',
                 contents=prompt
             ),
             timeout=30.0
         )
         await update.message.reply_text(response.text)
     except asyncio.TimeoutError:
-        await update.message.reply_text("⚠️ Waktu habis: Server AI sedang sibuk merespons.")
+        await update.message.reply_text("⚠️ Waktu habis: Server AI terlalu lama merespons.")
     except Exception as e:
         error_msg = str(e)
         logging.error(f"Error AI Chat: {error_msg}")
