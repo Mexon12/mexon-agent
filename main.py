@@ -21,10 +21,14 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 ADMIN_ID = os.getenv("ADMIN_ID")
 
-# Setup Gemini AI (Menggunakan gemini-3.8-flash)
+# Setup Gemini AI dengan Google Search Grounding (Otonom mereset web secara live)
 if GEMINI_API_KEY:
     genai.configure(api_key=GEMINI_API_KEY)
-    model = genai.GenerativeModel('gemini-3.8-flash')
+    # Mengaktifkan tools google_search agar AI bisa mencari harga kompetitor secara mandiri
+    model = genai.GenerativeModel(
+        model_name='gemini-3.8-flash',
+        tools='google_search'
+    )
 else:
     model = None
 
@@ -57,26 +61,26 @@ def is_admin(user_id: int) -> bool:
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not is_admin(user.id):
-        await update.message.reply_text("🚫 Akses ditolak. Bot ini khusus untuk Back Office / Admin internal AZ.KO.")
+        await update.message.reply_text("🚫 Akses ditolak. Bot ini khusus untuk Back Office internal AZ.KO.")
         return
 
     pesan = (
-        f"🤖 **AZ.KO Back Office Intelligence Agent**\n"
-        f"Halo, {user.first_name}! Sesi Back Office aktif.\n\n"
+        f"🤖 **AZ.KO Autonomous Intelligence Agent**\n"
+        f"Halo, {user.first_name}! Sistem otonom siap beroperasi.\n\n"
         f"🔐 **Daftar Perintah Operasional:**\n"
         f"• `/catalog` - Lihat daftar inventaris produk\n"
-        f"• `/market <nama>` - Analisis intelijen pasar AI\n"
+        f"• `/market <nama>` - Analisis intelijen pasar & kompetitor otomatis\n"
         f"• `/addproduct Nama | Harga` - Tambah produk baru\n"
         f"• `/updateprice Nama | Harga` - Ubah harga produk\n"
         f"• `/deleteproduct Nama` - Hapus produk\n"
         f"• `/export` - Unduh laporan database produk (.csv)\n\n"
-        f"💬 *Tips:* Kirim pesan teks bebas untuk berdiskusi operasional atau memantau inventaris dengan Asisten AI."
+        f"💬 *Tips:* Ketik pesan bebas (misal: 'Tolong analisis harga Kipas Angin dibanding kompetitor online'). AI akan meriset web secara mandiri."
     )
     await update.message.reply_text(pesan, parse_mode="Markdown")
 
 async def catalog(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
-        await update.message.reply_text("🚫 Akses ditolak. Perintah ini khusus Back Office.")
+        await update.message.reply_text("🚫 Akses ditolak.")
         return
 
     conn = sqlite3.connect(DB_NAME)
@@ -97,7 +101,7 @@ async def catalog(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def add_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
-        await update.message.reply_text("🚫 Akses ditolak. Perintah ini khusus Back Office.")
+        await update.message.reply_text("🚫 Akses ditolak.")
         return
 
     text = " ".join(context.args)
@@ -124,7 +128,7 @@ async def add_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def update_price(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
-        await update.message.reply_text("🚫 Akses ditolak. Perintah ini khusus Back Office.")
+        await update.message.reply_text("🚫 Akses ditolak.")
         return
 
     text = " ".join(context.args)
@@ -153,7 +157,7 @@ async def update_price(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def delete_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
-        await update.message.reply_text("🚫 Akses ditolak. Perintah ini khusus Back Office.")
+        await update.message.reply_text("🚫 Akses ditolak.")
         return
 
     nama = " ".join(context.args).strip().title()
@@ -175,12 +179,12 @@ async def delete_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def market_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
-        await update.message.reply_text("🚫 Akses ditolak. Perintah ini khusus Back Office.")
+        await update.message.reply_text("🚫 Akses ditolak.")
         return
 
     nama_produk = " ".join(context.args).strip().title()
     if not nama_produk:
-        await update.message.reply_text("⚠️ Harap sertakan nama produk. Contoh: `/market Bulbasaur`", parse_mode="Markdown")
+        await update.message.reply_text("⚠️ Harap sertakan nama produk. Contoh: `/market Kipas Angin`", parse_mode="Markdown")
         return
 
     conn = sqlite3.connect(DB_NAME)
@@ -190,31 +194,42 @@ async def market_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
     conn.close()
 
     if not row:
-        await update.message.reply_text(f"❌ Produk **{nama_produk}** tidak ditemukan di katalog.", parse_mode="Markdown")
+        await update.message.reply_text(f"❌ Produk **{nama_produk}** tidak ditemukan di katalog internal.", parse_mode="Markdown")
         return
 
-    harga = row[0]
-    prompt = f"Berikan analisis ringkas intelijen pasar untuk produk '{nama_produk}' seharga Rp {harga:,}. Sertakan: 1. Daya Saing, 2. Potensi Pasar, 3. Strategi Ringkas."
+    harga_perusahaan = row[0]
+    
+    await update.message.reply_text(f"🔍 *Agent sedang meriset harga kompetitor secara otonom di internet untuk {nama_produk}...*", parse_mode="Markdown")
 
-    await update.message.reply_text(f"🔍 *Menganalisis pasar untuk {nama_produk}...*", parse_mode="Markdown")
+    # Prompt instruksi otonom dengan pencarian live web
+    prompt = (
+        f"Bertindaklah sebagai Autonomous Product Intelligence Agent untuk AZ.KO. "
+        f"Lakukan pencarian web secara live untuk mengetahui kisaran harga pasaran/kompetitor terkini untuk produk '{nama_produk}'. "
+        f"Harga internal perusahaan saat ini adalah Rp {harga_perusahaan:,}. "
+        f"Bandingkan harga perusahaan dengan harga kompetitor di pasaran secara obyektif, lalu berikan laporan mendalam mencakup: "
+        f"1. Rata-rata Harga Kompetitor di Pasaran, "
+        f"2. Analisis Daya Saing & Margin, "
+        f"3. Rekomendasi Keputusan Strategis (apakah harga internal perlu disesuaikan atau dipertahankan). "
+        f"PENTING: Jangan gunakan format Markdown yang rumit."
+    )
 
     try:
         response = model.generate_content(prompt)
-        analisis = response.text
+        pesan_laporan = (
+            f"📊 **AUTONOMOUS COMPETITOR INTELLIGENCE REPORT**\n"
+            f"🏷️ Produk: **{nama_produk}**\n"
+            f"💰 Harga Perusahaan: **Rp {harga_perusahaan:,}**\n\n"
+            f"🧠 **Analisis Otonom AI & Riset Pasar Live:**\n{response.text}"
+        )
+        await update.message.reply_text(pesan_laporan)
     except Exception as e:
-        analisis = f"Gagal mendapatkan analisis AI: {e}"
-
-    pesan_laporan = (
-        f"📊 **PRODUCT INTELLIGENCE REPORT**\n"
-        f"🏷️ Produk: **{nama_produk}**\n"
-        f"💰 Harga: **Rp {harga:,}**\n\n"
-        f"🧠 **Analisis AI Gemini:**\n{analisis}"
-    )
-    await update.message.reply_text(pesan_laporan, parse_mode="Markdown")
+        error_msg = str(e)
+        logging.error(f"Error Market Report: {error_msg}")
+        await update.message.reply_text(f"⚠️ Gagal melakukan analisis otonom: {error_msg}")
 
 async def export_csv(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
-        await update.message.reply_text("🚫 Akses ditolak. Perintah ini khusus Back Office.")
+        await update.message.reply_text("🚫 Akses ditolak.")
         return
 
     conn = sqlite3.connect(DB_NAME)
@@ -243,11 +258,11 @@ async def export_csv(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="Markdown"
     )
 
-# --- HANDLER CHAT BEBAS (ASISTEN BACK OFFICE / ADMIN INTERNAL) ---
+# --- HANDLER CHAT BEBAS OTONOM ---
 async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not is_admin(user.id):
-        await update.message.reply_text("🚫 Akses ditolak. Bot ini khusus untuk Back Office internal.")
+        await update.message.reply_text("🚫 Akses ditolak.")
         return
 
     user_text = update.message.text
@@ -268,12 +283,10 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         catalog_str = "\n".join([f"- {nama}: Rp {harga:,}" for nama, harga in rows])
 
     prompt = (
-        "Kamu adalah Asisten AI Back Office internal untuk sistem AZ.KO Product Intelligence. "
-        "User yang sedang mengobrol denganmu adalah Admin / Back Office internal. "
-        "Gunakan nada bicara profesional, internal, dan operasional (sebagai rekan kerja atau asisten manajemen). "
-        "Berikut adalah data inventaris produk saat ini di database:\n"
-        f"{catalog_str}\n\n"
-        "Bantu Admin memantau data, memberikan analisis, atau mengelola informasi inventaris. "
+        "Kamu adalah Autonomous Back Office Intelligence Agent untuk sistem AZ.KO. "
+        "User adalah Admin internal. Gunakan kapabilitas pencarian web secara otonom jika diperlukan untuk meriset tren pasar atau kompetitor. "
+        f"Berikut data inventaris internal saat ini:\n{catalog_str}\n\n"
+        "Bantu Admin menganalisis, meriset, atau mengelola inventaris secara profesional dan mandiri. "
         "PENTING: Jangan gunakan format Markdown yang rumit.\n\n"
         f"Pesan Admin: {user_text}"
     )
@@ -293,7 +306,7 @@ def main():
 
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
 
-    # Register Command Handlers (All Protected for Back Office)
+    # Register Command Handlers
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("catalog", catalog))
     app.add_handler(CommandHandler("addproduct", add_product))
@@ -302,10 +315,10 @@ def main():
     app.add_handler(CommandHandler("market", market_report))
     app.add_handler(CommandHandler("export", export_csv))
 
-    # Register Message Handler for internal chat
+    # Register Message Handler
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_ai_chat))
 
-    print("🤖 AZ.KO Back Office Intelligence Agent Running Securely...")
+    print("🤖 AZ.KO Autonomous Back Office Intelligence Agent Running...")
     app.run_polling()
 
 if __name__ == '__main__':
