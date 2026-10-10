@@ -21,7 +21,7 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 ADMIN_ID = os.getenv("ADMIN_ID", "").strip()
 
-# Setup Gemini AI menggunakan gemini-1.5-flash yang jauh lebih stabil
+# Setup Gemini AI Client
 if GEMINI_API_KEY:
     client = genai.Client(api_key=GEMINI_API_KEY)
 else:
@@ -209,11 +209,11 @@ async def market_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     try:
-        # Menggunakan gemini-1.5-flash agar koneksi lebih stabil dan cepat
+        # Menggunakan model 'gemini-2.5-flash' yang didukung penuh oleh SDK google-genai
         response = await asyncio.wait_for(
             asyncio.to_thread(
                 client.models.generate_content,
-                model='gemini-1.5-flash',
+                model='gemini-2.5-flash',
                 contents=prompt
             ),
             timeout=30.0
@@ -296,7 +296,7 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         response = await asyncio.wait_for(
             asyncio.to_thread(
                 client.models.generate_content,
-                model='gemini-1.5-flash',
+                model='gemini-2.5-flash',
                 contents=prompt
             ),
             timeout=30.0
