@@ -21,7 +21,7 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 ADMIN_ID = os.getenv("ADMIN_ID")
 
-# Setup Gemini AI (Diperbarui ke gemini-3.8-flash)
+# Setup Gemini AI (Menggunakan gemini-3.8-flash)
 if GEMINI_API_KEY:
     genai.configure(api_key=GEMINI_API_KEY)
     model = genai.GenerativeModel('gemini-3.8-flash')
@@ -70,7 +70,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• `/updateprice Nama | Harga` - Ubah harga produk\n"
         f"• `/deleteproduct Nama` - Hapus produk\n"
         f"• `/export` - Unduh laporan database produk (.csv)\n\n"
-        f"💬 *Tips:* Kamu bisa kirim pesan teks biasa untuk mengobrol atau bertanya kepada Asisten AI!"
+        f"💬 *Tips:* Kamu bisa langsung kirim pesan teks bebas untuk mengobrol atau bertanya kepada Asisten AI!"
     )
     await update.message.reply_text(pesan, parse_mode="Markdown")
 
@@ -235,7 +235,7 @@ async def export_csv(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="Markdown"
     )
 
-# --- HANDLER CHAT BEBAS (ASISTEN AI CERDAS) ---
+# --- HANDLER CHAT BEBAS (ASISTEN AI CERDAS DENGAN AKSES DATABASE) ---
 async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_text = update.message.text
     if not model:
@@ -244,15 +244,31 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
 
+    # Ambil data produk dari database agar AI tahu isi katalog
+    conn = sqlite3.connect(DB_NAME)
+    cursor = conn.cursor()
+    cursor.execute("SELECT nama, harga FROM products ORDER BY nama ASC")
+    rows = cursor.fetchall()
+    conn.close()
+
+    catalog_str = "Katalog produk masih kosong."
+    if rows:
+        catalog_str = "\n".join([f"- {nama}: Rp {harga:,}" for nama, harga in rows])
+
     prompt = (
         "Kamu adalah Asisten AI Cerdas untuk AZ.KO Product Intelligence. "
+        "Berikut adalah data inventaris produk saat ini di database:\n"
+        f"{catalog_str}\n\n"
         "Jawablah pertanyaan atau ajakan ngobrol user berikut secara ramah, solutif, dan profesional "
-        f"dalam bahasa Indonesia:\n\n{user_text}"
+        "dalam bahasa Indonesia. Jika user menanyakan produk atau katalog, gunakan data di atas. "
+        "PENTING: Jangan gunakan format Markdown yang rumit.\n\n"
+        f"Pesan User: {user_text}"
     )
 
     try:
         response = model.generate_content(prompt)
-        await update.message.reply_text(response.text, parse_mode="Markdown")
+        # Mengirim sebagai teks biasa (tanpa parse_mode) agar aman dari error parsing entitas Telegram
+        await update.message.reply_text(response.text)
     except Exception as e:
         error_msg = str(e)
         logging.error(f"Error AI Chat: {error_msg}")
