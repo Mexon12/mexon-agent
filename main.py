@@ -11,6 +11,7 @@ from telegram.ext import Application, CommandHandler, MessageHandler, filters, C
 from google import genai
 from google.genai import types
 from apscheduler.schedulers.background import BackgroundScheduler
+import openpyxl
 
 # Setup Logging
 logging.basicConfig(
@@ -157,7 +158,7 @@ def send_daily_briefing(application: Application):
         alert_text = f"⚠️ **Stok Kritis:** {', '.join(low_stock_items)}" if low_stock_items else "✅ Aman"
 
         prompt = f"Buatkan Daily Briefing korporat singkat berdasarkan gudang ini:\nSKU: {total_sku}\nAset: Rp {total_aset:,}\n{catalog_summary}\n{alert_text}"
-        response = client.models.generate_content(model='gemini-3.8-flash', contents=prompt)
+        response = client.models.generate_content(model='gemini-2.5-flash', contents=prompt)
 
         asyncio.run_coroutine_threadsafe(
             application.bot.send_message(chat_id=int(ADMIN_ID), text=f"🏢 **ENTERPRISE DAILY BRIEFING**\n\n{response.text}", parse_mode="Markdown"),
@@ -172,9 +173,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await update.message.reply_text(
         "🏢 **AZ.KO Enterprise Intelligence Agent Aktif**\n\n"
-        "💬 *Silakan mengobrol santai untuk mengelola gudang:* Contoh:\n"
-        "• *'Tolong tambahkan produk Kemeja Flanel kategori Pakaian harga jual 150000 modal 90000 stok 50 min 5'*\n"
-        "• Atau gunakan perintah instan: `/catalog`, `/stock`, atau `/addproduct ...`",
+        "💬 *Silakan mengobrol santai untuk mengelola gudang atau gunakan perintah:* `/catalog`, `/stock`, `/export`",
         parse_mode="Markdown"
     )
 
@@ -215,6 +214,45 @@ async def stock_audit(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pesan += f"✅ **{nama}**: Stok `{stok}` (Aman)\n"
     await update.message.reply_text(pesan, parse_mode="Markdown")
 
+async def export_excel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_admin_access(update):
+        return
+
+    conn = sqlite3.connect(DB_NAME)
+    cursor = conn.cursor()
+    cursor.execute("SELECT id, nama, kategori, harga, modal, stok, min_stok FROM products ORDER BY id ASC")
+    rows = cursor.fetchall()
+    conn.close()
+
+    if not rows:
+        await update.message.reply_text("📁 Database kosong, belum ada data untuk diexport.")
+        return
+
+    # Membuat file Excel (.xlsx) menggunakan openpyxl
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Katalog AZ.KO"
+
+    # Header Kolom
+    headers = ['ID', 'Nama Produk', 'Kategori', 'Harga Jual (IDR)', 'Harga Modal (IDR)', 'Stok', 'Minimum Stok']
+    ws.append(headers)
+
+    # Masukkan Data Baris
+    for row in rows:
+        ws.append(row)
+
+    # Simpan ke buffer memori bytes
+    excel_buffer = io.BytesIO()
+    wb.save(excel_buffer)
+    excel_buffer.seek(0)
+    excel_buffer.name = "enterprise_audit_azko.xlsx"
+
+    await update.message.reply_document(
+        document=excel_buffer,
+        caption="📥 **Export Database ke Excel (.xlsx) Berhasil!**",
+        parse_mode="Markdown"
+    )
+
 # --- SMART NLP CHAT HANDLER DENGAN FUNCTION CALLING ---
 async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_admin_access(update):
@@ -249,7 +287,7 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         response = await asyncio.wait_for(
             asyncio.to_thread(
                 client.models.generate_content,
-                model='gemini-3.8-flash',
+                model='gemini-2.5-flash',
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     tools=my_tools,
@@ -300,9 +338,10 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("catalog", catalog))
     app.add_handler(CommandHandler("stock", stock_audit))
+    app.add_handler(CommandHandler("export", export_excel))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_ai_chat))
 
-    print("🏢 AZ.KO Enterprise Agent with Function Calling Running...")
+    print("🏢 AZ.KO Enterprise Agent with Excel Export Running...")
     app.run_polling(drop_pending_updates=True)
 
 if __name__ == '__main__':
