@@ -28,7 +28,9 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
 genai.configure(api_key=GEMINI_API_KEY)
-GEMINI_MODEL = "gemini-pro"
+
+# Daftar model prioritas untuk auto-switching/fallback
+FALLBACK_MODELS = ["gemini-1.5-flash", "gemini-1.5-pro", "gemini-pro"]
 
 # --- 2. DATABASE MIGRATION & MULTI-BRANCH INIT ---
 def get_db_connection():
@@ -140,7 +142,7 @@ def db_add_employee(owner_id: int, new_telegram_id: int, role: str, branch_id: i
         conn.close()
     return msg
 
-# --- 5. EKSTRAKTOR JSON ---
+# --- 5. EKSTRAKTOR JSON & AI FALLBACK RUNNER ---
 def extract_json(text):
     try:
         match = re.search(r'```(?:json)?(.*?)```', text, re.DOTALL)
@@ -148,6 +150,24 @@ def extract_json(text):
         return json.loads(text.strip())
     except:
         return None
+
+def generate_with_fallback(system_prompt, user_text):
+    """Mencoba beberapa model secara berurutan jika terjadi error pada model sebelumnya."""
+    last_error = None
+    for model_name in FALLBACK_MODELS:
+        try:
+            logger.info( mencoba menggunakan model Gemini: {model_name})
+            model = genai.GenerativeModel(
+                model_name=model_name,
+                system_instruction=system_prompt
+            )
+            response = model.generate_content(user_text)
+            return response.text
+        except Exception as e:
+            last_error = e
+            logger.warning(f"Model {model_name} gagal/tidak tersedia: {e}. Beralih ke model berikutnya...")
+            continue
+    raise Exception(f"Semua model Gemini gagal merespons. Error terakhir: {last_error}")
 
 # --- 6. TELEGRAM HANDLERS ---
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -177,13 +197,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         {"action": "chat", "params": {"reply": "Halo Bos, ada yang bisa saya bantu?"}}
         """
 
-        model = genai.GenerativeModel(
-            model_name=GEMINI_MODEL,
-            system_instruction=system_prompt
-        )
-        
-        response = model.generate_content(user_text)
-        ai_response_text = response.text
+        ai_response_text = generate_with_fallback(system_prompt, user_text)
         data = extract_json(ai_response_text)
         
         if not data:
@@ -210,11 +224,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(msg, parse_mode="Markdown")
 
     except Exception as fatal_err:
-        logger.error(f"SISTEM GEMINI ERROR: {fatal_err}")
+        logger.error(f"SISTEM GEMINI FALLBACK ERROR: {fatal_err}")
         await update.message.reply_text(f"🚨 **SYSTEM ERROR**\n`{fatal_err}`", parse_mode="Markdown")
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("🤖 **AZ.KO Enterprise Active (Gemini Pro Engine)**\n\nSistem manajemen operasional perusahaan siap digunakan.", parse_mode="Markdown")
+    await update.message.reply_text("🤖 **AZ.KO Enterprise Active (Auto-Fallback Engine)**\n\nSistem manajemen operasional perusahaan siap digunakan.", parse_mode="Markdown")
 
 # --- 7. MAIN APPLICATION RUNNER ---
 def main():
@@ -233,7 +247,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info(f"✅ Bot AZ.KO aktif menggunakan mesin Gemini: {GEMINI_MODEL}")
+    logger.info("✅ Bot AZ.KO aktif dengan fitur Automatic Model Fallback!")
     app.run_polling()
 
 if __name__ == "__main__":
