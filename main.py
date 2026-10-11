@@ -234,7 +234,7 @@ def log_audit(telegram_id: int, action: str, details: str, branch_id: int = None
     except Exception as e:
         logger.error(f"Gagal mencatat audit log: {e}")
 
-# --- 6. CORE LOGIC & FITUR KORPORAT v11.0 ---
+# --- 6. CORE LOGIC & FITUR KORPORAT v11.1 ---
 def db_get_master_consolidation():
     conn = get_db_connection()
     cur = conn.cursor()
@@ -245,7 +245,7 @@ def db_get_master_consolidation():
     df_exp_all = pd.read_sql_query("SELECT amount, branch_id FROM expenses;", conn)
     conn.close()
 
-    res = "👑 **MASTER CONSOLIDATED DASHBOARD (v11.0 Enterprise)**\n\n"
+    res = "👑 **MASTER CONSOLIDATED DASHBOARD (v11.1 Enterprise)**\n\n"
     grand_omset = 0
     grand_expense = 0
     grand_net = 0
@@ -315,27 +315,27 @@ def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: f
 def cart_add_item(user_id: int, branch_id: int, product_name: str, qty: int):
     conn = get_db_connection()
     cur = conn.cursor()
-    cur.execute("SELECT price, hpp, stok FROM products_enterprise WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (product_name, branch_id))
+    cur.execute("SELECT price, hpp, stok FROM products_enterprise WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (product_name.strip(), branch_id))
     row = cur.fetchone()
     cur.close()
     conn.close()
     if not row:
-        return f"❌ Produk '{product_name}' tidak ditemukan di cabang ini!"
+        return f"❌ Produk '{product_name.strip()}' tidak ditemukan di cabang ini!"
     
     price, hpp, stok = row
     if stok < qty:
-        return f"⚠️ Stok '{product_name}' tidak cukup! Sisa stok: {stok} unit."
+        return f"⚠️ Stok '{product_name.strip()}' tidak cukup! Sisa stok: {stok} unit."
 
     if user_id not in USER_CARTS:
         USER_CARTS[user_id] = []
     
     USER_CARTS[user_id].append({
-        "product_name": product_name,
+        "product_name": product_name.strip().title(),
         "qty": qty,
         "price": float(price),
         "hpp": float(hpp)
     })
-    return f"🛒 **Ditambahkan ke Keranjang**: {qty}x {product_name} (Rp {float(price)*qty:,.0f})"
+    return f"🛒 **Ditambahkan ke Keranjang**: {qty}x {product_name.strip().title()} (Rp {float(price)*qty:,.0f})"
 
 def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False, discount_pct: float = 0):
     if telegram_id not in USER_CARTS or not USER_CARTS[telegram_id]:
@@ -345,7 +345,7 @@ def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False, disco
     cur = conn.cursor()
     
     cart_items = USER_CARTS[telegram_id]
-    summary_msg = "🧾 **STRUK TRANSAKSI MULTI-ITEM v11.0**\n\n"
+    summary_msg = "🧾 **STRUK TRANSAKSI MULTI-ITEM v11.1**\n\n"
     grand_total_rev = 0
     low_stock_alerts = []
 
@@ -363,7 +363,6 @@ def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False, disco
             total_rev = rev_after_disc + tax_amount
             total_hpp = hpp * qty
 
-            # Kurangi stok & cek low stock real-time alert
             cur.execute("UPDATE products_enterprise SET stok = stok - %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s RETURNING stok;", (qty, p_name, branch_id))
             stok_row = cur.fetchone()
             sisa_stok = stok_row[0] if stok_row else 0
@@ -381,7 +380,6 @@ def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False, disco
         cur.close()
         conn.close()
 
-        # Kosongkan keranjang setelah checkout
         USER_CARTS[telegram_id] = []
         log_audit(telegram_id, "CART_CHECKOUT", f"Checkout multi-item total Rp {grand_total_rev:,.0f}", branch_id)
 
@@ -561,19 +559,19 @@ def db_get_sales_analytics(branch_id: int):
     categories = ['Omset', 'HPP Modal', 'Pajak', 'Pengeluaran', 'Laba Bersih']
     values = [float(total_omset), float(total_hpp), float(total_tax), float(total_expense), float(laba_bersih)]
     ax2.bar(categories, values, color=['green', 'orange', 'purple', 'red', 'blue'], edgecolor='black')
-    ax2.set_title('Komparasi v11.0')
+    ax2.set_title('Komparasi v11.1')
     plt.tight_layout()
-    chart_path = 'sales_analytics_prov110.png'
+    chart_path = 'sales_analytics_prov111.png'
     plt.savefig(chart_path)
     plt.close()
 
     summary_text = (
-        f"📊 **LAPORAN KEUANGAN PRO v11.0**\n\n"
+        f"📊 **LAPORAN KEUANGAN PRO v11.1**\n\n"
         f"• Total Terjual: `{total_terjual} unit`\n"
         f"• Total Omset: `Rp {total_omset:,.0f}`\n"
         f"• Total Pengeluaran: `Rp {total_expense:,.0f}`\n"
         f"• **Laba Bersih Akhir: Rp {laba_bersih:,.0f}**\n\n"
-        f"👑 *Enterprise Suite v11.0 (Advanced Cart & RBAC)*."
+        f"👑 *Enterprise Suite v11.1 (Multi-Line Cart Parser)*."
     )
     return summary_text, chart_path
 
@@ -588,7 +586,7 @@ def db_export_excel(branch_id: int):
     df_score = pd.read_sql_query("SELECT telegram_id, COUNT(id) as total_transaksi, SUM(total_revenue) as total_omset FROM sales_transactions WHERE branch_id = %s GROUP BY telegram_id;", conn, params=(branch_id,))
     conn.close()
 
-    excel_path = 'laporan_enterprise_v110.xlsx'
+    excel_path = 'laporan_enterprise_v111.xlsx'
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
 
@@ -649,7 +647,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
     reply_markup = InlineKeyboardMarkup(keyboard)
     await update.message.reply_text(
-        f"🤖 **AZ.KO Enterprise Suite v11.0 (Advanced Cart & RBAC)**\n"
+        f"🤖 **AZ.KO Enterprise Suite v11.1 (Multi-Line Parser)**\n"
         f"• Peran: `{role.upper()}` | Cabang Aktif: ID `{branch_id}`\n\n"
         f"Silakan pilih menu operasional korporat:",
         reply_markup=reply_markup,
@@ -681,7 +679,7 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
     elif data == "menu_excel":
         excel_path = db_export_excel(branch_id)
         with open(excel_path, 'rb') as doc:
-            await query.message.reply_document(document=InputFile(doc, filename="Laporan_Enterprise_v110.xlsx"), caption="📁 Laporan Excel v11.0 Korporat siap!")
+            await query.message.reply_document(document=InputFile(doc, filename="Laporan_Enterprise_v111.xlsx"), caption="📁 Laporan Excel v11.1 Korporat siap!")
     elif data == "menu_cashflow":
         await query.message.reply_text(db_get_predictive_cashflow(branch_id), parse_mode="Markdown")
     elif data == "menu_voice":
@@ -709,7 +707,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     role, branch_id = get_user_context(user_id)
-    await update.message.reply_text("📸 **OCR Vision Scanner v11.0**: Membaca nomor nota & total nominal...")
+    await update.message.reply_text("📸 **OCR Vision Scanner v11.1**: Membaca nomor nota & total nominal...")
 
     try:
         photo_file = await message.photo[-1].get_file()
@@ -739,7 +737,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⚠️ **ANTI-SPAM PROTECTOR**: Terlalu cepat mengirim pesan.")
         return
 
-    user_text = update.message.text.lower()
+    full_user_text = update.message.text
+    user_text = full_user_text.lower()
     role, branch_id = get_user_context(user_id)
 
     # --- KEYWORD INTERCEPTOR: VOID ---
@@ -763,7 +762,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(msg, parse_mode="Markdown")
         return
 
-    # --- KEYWORD INTERCEPTOR: SET ROLE (RBAC DINAMIS KHUSUS OWNER) ---
+    # --- KEYWORD INTERCEPTOR: SET ROLE (RBAC DINAMIS) ---
     if "set role" in user_text or "ubah role" in user_text:
         if role != 'owner':
             await update.message.reply_text("⛔ Hanya Owner yang dapat mengubah RBAC staf.")
@@ -780,16 +779,23 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("⚠️ Format salah. Contoh: `set role 12345678 cashier 2`", parse_mode="Markdown")
             return
 
-    # --- KEYWORD INTERCEPTOR: CART ADD ("tambah keranjang 2 Kopi Susu") ---
+    # --- KEYWORD INTERCEPTOR: CART ADD (Mendukung Multi-Line / Banyak Baris Sekaligus) ---
     if "tambah keranjang" in user_text or "masuk keranjang" in user_text:
         try:
-            numbers = re.findall(r'\d+', user_text.replace('.', '').replace(',', ''))
-            qty = int(numbers[0]) if numbers else 1
-            # Ekstrak nama produk setelah angka qty
-            prod_part = re.sub(r'tambah keranjang|masuk keranjang|\d+', '', user_text).strip().title()
-            msg = cart_add_item(user_id, branch_id, prod_part, qty)
-            await update.message.reply_text(msg, parse_mode="Markdown")
-            return
+            lines = full_user_text.split("\n")
+            response_msgs = []
+            for line in lines:
+                if "tambah keranjang" in line.lower() or "masuk keranjang" in line.lower():
+                    numbers = re.findall(r'\d+', line.replace('.', '').replace(',', ''))
+                    qty = int(numbers[0]) if numbers else 1
+                    prod_part = re.sub(r'tambah keranjang|masuk keranjang|\d+', '', line, flags=re.IGNORECASE).strip()
+                    if prod_part:
+                        res_msg = cart_add_item(user_id, branch_id, prod_part, qty)
+                        response_msgs.append(res_msg)
+            
+            if response_msgs:
+                await update.message.reply_text("\n".join(response_msgs), parse_mode="Markdown")
+                return
         except Exception as e:
             await update.message.reply_text(f"❌ Gagal tambah ke keranjang: {e}")
             return
@@ -848,7 +854,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         system_prompt = f"""
-        Anda adalah AZ.KO CFO v11.0. Role: {role}, Cabang: {branch_id}. Balas HANYA JSON valid.
+        Anda adalah AZ.KO CFO v11.1. Role: {role}, Cabang: {branch_id}. Balas HANYA JSON valid.
         Fungsi yang tersedia:
         1. db_add_product (params: product_name, price, hpp, stok)
         2. db_record_sale (params: product_name, qty, discount_pct, use_tax)
@@ -920,7 +926,7 @@ def main():
     app.add_handler(MessageHandler(filters.PHOTO | filters.Sticker.ALL, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise Ultimate v11.0 Berjalan Stabil!")
+    logger.info("✅ Bot AZ.KO Enterprise Ultimate v11.1 Berjalan Stabil!")
     app.run_polling()
 
 if __name__ == "__main__":
