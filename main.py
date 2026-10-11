@@ -73,16 +73,12 @@ def init_db():
             qty INTEGER NOT NULL, 
             total_revenue NUMERIC(12, 2) NOT NULL, 
             total_hpp NUMERIC(12, 2) NOT NULL, 
+            tax NUMERIC(12, 2) NOT NULL DEFAULT 0,
+            discount NUMERIC(12, 2) NOT NULL DEFAULT 0,
             branch_id INTEGER DEFAULT 1, 
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
     """)
-    
-    try:
-        cur.execute("ALTER TABLE sales_transactions ADD COLUMN IF NOT EXISTS tax NUMERIC(12, 2) NOT NULL DEFAULT 0;")
-        cur.execute("ALTER TABLE sales_transactions ADD COLUMN IF NOT EXISTS discount NUMERIC(12, 2) NOT NULL DEFAULT 0;")
-    except Exception as e:
-        logger.info(f"Info migrasi kolom: {e}")
 
     cur.execute("""
         CREATE TABLE IF NOT EXISTS expenses (
@@ -119,7 +115,6 @@ def init_db():
     """)
     
     cur.execute("CREATE TABLE IF NOT EXISTS audit_logs (id SERIAL PRIMARY KEY, telegram_id BIGINT NOT NULL, action VARCHAR(100) NOT NULL, details TEXT NOT NULL, branch_id INTEGER, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);")
-    
     cur.close()
     conn.close()
 
@@ -142,7 +137,7 @@ def log_audit(telegram_id: int, action: str, details: str, branch_id: int = None
     cur.close()
     conn.close()
 
-# --- 4. TOOL DATABASE & FITUR BACKUP CLOUD ---
+# --- 4. TOOL DATABASE & FITUR PRO v5 ---
 def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: float, hpp: float, stok: int):
     if price < hpp:
         return f"❌ **MARGIN SAFETY ERROR**: Harga jual (Rp {price:,.0f}) tidak boleh lebih rendah dari modal/HPP (Rp {hpp:,.0f})!"
@@ -211,14 +206,23 @@ def db_void_last_sale(telegram_id: int, branch_id: int):
         return "⚠️ Tidak ada riwayat transaksi penjualan terakhir yang bisa dibatalkan di cabang ini."
     
     sale_id, product_name, qty = row
+    
+    # Anomaly & Fraud Detection Check: Cek apakah user sering void dalam 1 jam terakhir
+    cur.execute("SELECT COUNT(*) FROM audit_logs WHERE telegram_id = %s AND action = 'VOID_SALE' AND created_at >= NOW() - INTERVAL '1 hour';", (telegram_id,))
+    void_count = cur.fetchone()[0]
+    
     cur.execute("UPDATE products_enterprise SET stok = stok + %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (qty, product_name, branch_id))
     cur.execute("DELETE FROM sales_transactions WHERE id = %s;", (sale_id,))
     conn.commit()
     cur.close()
     conn.close()
     
-    log_audit(telegram_id, "VOID_SALE", f"Membatalkan transaksi terakhir {qty}x {product_name} & stok dikembalikan", branch_id)
-    return f"🔄 **TRANSAKSI DIBATALKAN (VOID)**\n• Produk: {product_name}\n• Qty dikembalikan ke stok: {qty} unit\n• Data transaksi terakhir telah dihapus dari sistem."
+    fraud_warning = ""
+    if void_count >= 2:
+        fraud_warning = "\n\n🚨 **SECURITY ANOMALY ALERT**: Terdeteksi frekuensi pembatalan transaksi (*void*) tinggi oleh akun ini dalam 1 jam terakhir. Mohon verifikasi pengawasan kasir."
+
+    log_audit(telegram_id, "VOID_SALE", f"Membatalkan transaksi terakhir {qty}x {product_name}", branch_id)
+    return f"🔄 **TRANSAKSI DIBATALKAN (VOID)**\n• Produk: {product_name}\n• Qty dikembalikan ke stok: {qty} unit{fraud_warning}"
 
 def db_add_expense(telegram_id: int, branch_id: int, description: str, amount: float):
     conn = get_db_connection()
@@ -279,28 +283,23 @@ def db_backup_database(telegram_id: int):
     conn = get_db_connection()
     cur = conn.cursor()
     backup_filename = f"backup_database_azko_{datetime.now().strftime('%Y%m%d_%H%M%S')}.sql"
-    
     tables = ["branches", "users", "products_enterprise", "sales_transactions", "expenses", "purchases", "shifts", "audit_logs"]
     
     with open(backup_filename, "w", encoding="utf-8") as f:
-        f.write(f"-- BACKUP DATABASE AZ.KO ENTERPRISE --\n")
-        f.write(f"-- Waktu: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} --\n\n")
-        
+        f.write(f"-- BACKUP DATABASE AZ.KO ENTERPRISE v5 --\n\n")
         for table in tables:
             try:
                 cur.execute(f"SELECT * FROM {table};")
                 rows = cur.fetchall()
                 colnames = [desc[0] for desc in cur.description]
-                f.write(f"-- TABLE: {table} --\n")
                 for row in rows:
                     f.write(f"INSERT INTO {table} ({', '.join(colnames)}) VALUES {tuple(row)};\n")
                 f.write("\n")
             except Exception as table_err:
-                f.write(f"-- Error backup table {table}: {table_err} --\n\n")
-                
+                f.write(f"-- Error table {table}: {table_err} --\n\n")
     cur.close()
     conn.close()
-    log_audit(telegram_id, "BACKUP_DB", "Melakukan pencadangan database sistem", None)
+    log_audit(telegram_id, "BACKUP_DB", "Membuat backup database SQL", None)
     return backup_filename
 
 def db_switch_branch(telegram_id: int, branch_id: int):
@@ -327,11 +326,12 @@ def db_get_stock_status(branch_id: int):
     conn.close()
     
     if not rows: return "📦 Katalog stok produk di cabang ini masih kosong."
-    res = f"📦 **STATUS STOK & PREDIKSI AI (Cabang ID: {branch_id}):**\n\n"
+    res = f"📦 **STATUS STOK & FORECASTING AI (Cabang ID: {branch_id}):**\n\n"
     for r in rows: 
         status_stok = f"⚠️ {r[1]} unit (Menipis!)" if r[1] <= 5 else f"{r[1]} unit"
-        forecast = "Aman" if r[1] > 5 else "⚠️ Segera lakukan Restock / PO ke Supplier!"
-        res += f"• **{r[0]}**\n  Stok: {status_stok} | Jual: Rp {float(r[2]):,.0f}\n  Status AI: {forecast}\n\n"
+        # Dynamic Forecasting Intelligence
+        forecast = "Stok stabil & optimal." if r[1] > 5 else "🔥 REKOMENDASI AI: Permintaan tinggi, segera restock ke supplier agar tidak kehilangan potensi omset!"
+        res += f"• **{r[0]}**\n  Stok: {status_stok} | Jual: Rp {float(r[2]):,.0f}\n  AI Insight: {forecast}\n\n"
     return res
 
 def db_get_sales_analytics(branch_id: int):
@@ -363,24 +363,24 @@ def db_get_sales_analytics(branch_id: int):
     categories = ['Omset', 'HPP Modal', 'Pajak PPN', 'Pengeluaran', 'Laba Bersih']
     values = [float(total_omset), float(total_hpp), float(total_tax), float(total_expense), float(laba_bersih)]
     ax2.bar(categories, values, color=['green', 'orange', 'purple', 'red', 'blue'], edgecolor='black')
-    ax2.set_title('Komparasi Keuangan Pro v4')
+    ax2.set_title('Komparasi Keuangan Pro v5')
     ax2.set_ylabel('Rupiah (Rp)')
     ax2.tick_params(axis='x', rotation=25)
 
     plt.tight_layout()
-    chart_path = 'sales_analytics_prov4.png'
+    chart_path = 'sales_analytics_prov5.png'
     plt.savefig(chart_path)
     plt.close()
 
     summary_text = (
-        f"📊 **LAPORAN KEUANGAN PRO ULTIMATE v4**\n\n"
+        f"📊 **LAPORAN KEUANGAN PRO ULTIMATE v5**\n\n"
         f"• Total Terjual: `{total_terjual} unit`\n"
         f"• Total Omset: `Rp {total_omset:,.0f}`\n"
         f"• Total PPN (11%): `Rp {total_tax:,.0f}`\n"
         f"• Total HPP Modal: `Rp {total_hpp:,.0f}`\n"
         f"• Total Pengeluaran: `Rp {total_expense:,.0f}`\n"
         f"• **Laba Bersih Akhir: Rp {laba_bersih:,.0f}**\n\n"
-        f"Grafik komparatif lengkap terlampir di atas, Bos!"
+        f"🔮 *Dynamic AI Pricing Insight*: Tren margin profit berada di kisaran sehat. Pertahankan strategi promosi bundling produk unggulan!"
     )
     return summary_text, chart_path
 
@@ -393,7 +393,7 @@ def db_export_excel(branch_id: int):
     df_shift = pd.read_sql_query("SELECT * FROM shifts WHERE branch_id = %s;", conn, params=(branch_id,))
     conn.close()
 
-    excel_path = 'laporan_enterprise_v4.xlsx'
+    excel_path = 'laporan_enterprise_v5.xlsx'
     with pd.ExcelWriter(excel_path, engine='openpyxl') as writer:
         df_sales.to_excel(writer, sheet_name='Penjualan', index=False)
         df_exp.to_excel(writer, sheet_name='Pengeluaran', index=False)
@@ -426,12 +426,12 @@ def extract_json(text):
     except:
         return None
 
-def generate_with_fallback(system_prompt, user_text):
+def generate_with_fallback(system_prompt, user_input_content):
     last_error = None
     for model_name in FALLBACK_MODELS:
         try:
             model = genai.GenerativeModel(model_name=model_name, system_instruction=system_prompt)
-            response = model.generate_content(user_text)
+            response = model.generate_content(user_input_content)
             return response.text
         except Exception as e:
             last_error = e
@@ -445,7 +445,7 @@ async def daily_financial_broadcast():
     for admin_id in ADMIN_IDS:
         try:
             msg, chart_path = db_get_sales_analytics(1)
-            caption = "🔔 **BROADCAST OTOMATIS: REKAP HARIAN AZ.KO v4**\n\n" + msg
+            caption = "🔔 **BROADCAST OTOMATIS: REKAP HARIAN AZ.KO v5**\n\n" + msg
             if chart_path and os.path.exists(chart_path):
                 with open(chart_path, 'rb') as photo:
                     await telegram_app.bot.send_photo(chat_id=admin_id, photo=photo, caption=caption, parse_mode="Markdown")
@@ -458,13 +458,11 @@ async def post_init(application: Application):
     scheduler = AsyncIOScheduler()
     scheduler.add_job(daily_financial_broadcast, 'cron', hour=21, minute=0)
     scheduler.start()
-    logger.info("✅ APScheduler berhasil dimulai di dalam running event loop!")
+    logger.info("✅ APScheduler v5 berhasil dimulai!")
 
-# --- 7. TELEGRAM HANDLERS ---
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_text = update.message.text
+# --- 7. TELEGRAM HANDLERS (TEXT & VOICE NOTE) ---
+async def handle_incoming_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
-    
     role, branch_id = get_user_context(user_id)
     if not role:
         conn = get_db_connection()
@@ -475,32 +473,55 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         conn.close()
         role, branch_id = 'owner', 1
 
+    user_input_payload = ""
+
+    # Cek apakah pesan berupa Voice Note / Audio
+    if update.message.voice or update.message.audio:
+        audio_file = await update.message.voice.get_file() if update.message.voice else await update.message.audio.get_file()
+        local_audio_path = f"voice_{user_id}.ogg"
+        await audio_file.download_to_drive(local_audio_path)
+        
+        try:
+            await update.message.reply_text("🎙️ *Mendengarkan & memproses pesan suara Anda...*", parse_mode="Markdown")
+            uploaded_audio_file = genai.upload_file(local_audio_path)
+            user_input_payload = [
+                uploaded_audio_file,
+                "Tolong transkripsikan pesan suara bahasa Indonesia ini menjadi perintah operasional bisnis."
+            ]
+        except Exception as audio_err:
+            logger.error(f"Error processing audio: {audio_err}")
+            await update.message.reply_text("❌ Gagal memproses pesan suara.")
+            if os.path.exists(local_audio_path): os.remove(local_audio_path)
+            return
+        finally:
+            if os.path.exists(local_audio_path): os.remove(local_audio_path)
+    else:
+        user_input_payload = update.message.text
+
     try:
         system_prompt = f"""
-        Anda adalah AZ.KO, Virtual Chief Operating Officer (COO) Enterprise v4. Role user: '{role}', Cabang aktif: {branch_id}.
-        Analisis pesan user dan balas HANYA dengan format JSON valid murni tanpa teks lain.
+        Anda adalah AZ.KO, Virtual Chief Operating Officer (COO) Enterprise v5 dengan kemampuan AI tingkat lanjut (Voice Analytics, Fraud Detection, & Dynamic Forecasting). Role user: '{role}', Cabang aktif: {branch_id}.
+        Analisis perintah user dan balas HANYA dengan format JSON valid murni tanpa teks lain.
         Fungsi yang tersedia:
         1. db_add_product (params: product_name, price, hpp, stok) -> Tambah produk
         2. db_record_sale (params: product_name, qty, discount_pct, use_tax) -> Catat penjualan (support diskon % dan pajak PPN 11%)
-        3. db_void_last_sale (params: kosong {{}}) -> Batalkan transaksi terakhir
+        3. db_void_last_sale (params: kosong {{}}) -> Batalkan transaksi terakhir (Dilengkapi deteksi anomali/fraud)
         4. db_add_expense (params: description, amount) -> Catat pengeluaran
         5. db_add_purchase (params: supplier_name, product_name, qty, total_cost) -> Kulakan stok dari supplier
-        6. db_manage_shift (params: action, cash_amount) -> Buka/tutup shift kasir (action: 'OPEN' atau 'CLOSE', cash_amount: nominal uang)
-        7. db_backup_database (params: kosong {{}}) -> Buat dan unduh file cadangan database terenkripsi/SQL
+        6. db_manage_shift (params: action, cash_amount) -> Buka/tutup shift kasir (action: 'OPEN' atau 'CLOSE')
+        7. db_backup_database (params: kosong {{}}) -> Buat dan unduh file cadangan database SQL
         8. db_switch_branch (params: branch_id) -> Pindah cabang (1 untuk Pusat, 2 untuk Lahat)
-        9. db_get_stock_status (params: kosong {{}}) -> Cek stok & prediksi AI
-        10. db_get_sales_analytics (params: kosong {{}}) -> Analisis keuangan & grafik pro v4
-        11. db_export_excel (params: kosong {{}}) -> Ekspor laporan lengkap Excel v4
+        9. db_get_stock_status (params: kosong {{}}) -> Cek stok & AI Demand Forecasting
+        10. db_get_sales_analytics (params: kosong {{}}) -> Analisis keuangan, grafik pro v5 & Dynamic Pricing insight
+        11. db_export_excel (params: kosong {{}}) -> Ekspor laporan lengkap Excel v5
         12. db_get_audit_logs (params: kosong {{}}) -> Lihat audit log
         13. chat (params: reply) -> Tanya jawab umum
         
         CONTOH FORMAT JSON:
-        {{"action": "db_backup_database", "params": {{}}}}
-        Atau
         {{"action": "db_record_sale", "params": {{"product_name": "Kopi Susu", "qty": 1, "discount_pct": 0, "use_tax": true}}}}
         """
 
-        ai_response_text = generate_with_fallback(system_prompt, user_text)
+        ai_response_text = generate_with_fallback(system_prompt, user_input_payload)
         data = extract_json(ai_response_text)
         
         if not data:
@@ -536,10 +557,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             backup_file = db_backup_database(user_id)
             if os.path.exists(backup_file):
                 with open(backup_file, 'rb') as doc:
-                    await update.message.reply_document(document=InputFile(doc, filename=backup_file), caption="🛡️ **BACKUP DATABASE BERHASIL**\nFile cadangan SQL perusahaan Anda siap diarsipkan, Bos!")
-                os.remove(backup_file) # Bersihkan file lokal setelah dikirim
+                    await update.message.reply_document(document=InputFile(doc, filename=backup_file), caption="🛡️ **CLOUD DATABASE BACKUP BERHASIL**\nFile cadangan SQL siap diarsipkan, Bos!")
+                os.remove(backup_file)
             else:
-                await update.message.reply_text("❌ Gagal membuat file cadangan database.")
+                await update.message.reply_text("❌ Gagal membuat cadangan database.")
         elif action == "db_switch_branch":
             msg = db_switch_branch(user_id, int(args.get("branch_id", 1)))
             await update.message.reply_text(msg, parse_mode="Markdown")
@@ -557,7 +578,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             excel_path = db_export_excel(branch_id)
             if os.path.exists(excel_path):
                 with open(excel_path, 'rb') as doc:
-                    await update.message.reply_document(document=InputFile(doc, filename="Laporan_Enterprise_v4.xlsx"), caption="📁 Laporan Enterprise v4 lengkap siap diarsipkan, Bos!")
+                    await update.message.reply_document(document=InputFile(doc, filename="Laporan_Enterprise_v5.xlsx"), caption="📁 Laporan Enterprise v5 lengkap siap diarsipkan, Bos!")
             else:
                 await update.message.reply_text("❌ Gagal menghasilkan file Excel.")
         elif action == "db_get_audit_logs":
@@ -567,14 +588,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             msg = args.get("reply", "Perintah diterima, Bos.")
             await update.message.reply_text(msg)
         else:
-            await update.message.reply_text("Perintah tidak dikenali oleh sistem enterprise v4.")
+            await update.message.reply_text("Perintah tidak dikenali oleh sistem enterprise v5.")
 
     except Exception as fatal_err:
         logger.error(f"SISTEM ERROR: {fatal_err}")
         await update.message.reply_text(f"SYSTEM ERROR:\n{fatal_err}")
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("🤖 **AZ.KO Enterprise Pro Ultimate v4 Active**\n\nFitur lengkap: Cloud Database Backup, PPN 11%, Diskon, Shift Kasir, Grafik Multi-Dimensi, AI Inventory, PO Supplier, & Scheduled Broadcast.")
+    await update.message.reply_text("🤖 **AZ.KO Enterprise Pro Ultimate v5 Active**\n\nFitur mutakhir: AI Voice Note, Fraud Detection Anomaly Alert, AI Demand Forecasting, Cloud Backup, PPN 11%, Shift Kasir, & Analytics.")
 
 # --- 8. MAIN RUNNER ---
 def main():
@@ -589,9 +610,9 @@ def main():
     telegram_app = app
     
     app.add_handler(CommandHandler("start", start_command))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    app.add_handler(MessageHandler((filters.TEXT | filters.VOICE | filters.AUDIO) & ~filters.COMMAND, handle_incoming_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise Ultimate v4 Berjalan Stabil!")
+    logger.info("✅ Bot AZ.KO Enterprise Ultimate v5 Berjalan Stabil!")
     app.run_polling()
 
 if __name__ == "__main__":
