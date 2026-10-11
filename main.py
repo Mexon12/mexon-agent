@@ -29,7 +29,7 @@ if GEMINI_API_KEY:
 else:
     client = None
 
-# Database Setup (Enterprise Schema dengan Kolom Stok, Modal, & Kategori)
+# Database Setup
 DB_NAME = "/data/azko_intelligence.db"
 
 def init_db():
@@ -58,9 +58,19 @@ def is_admin(user_id: int) -> bool:
         return True
     return str(user_id).strip() == str(ADMIN_ID).strip()
 
-# --- LAPORAN OTOMATIS ENTERPRISE (PROACTIVE BRIEFING & LOW STOCK AUDIT) ---
+async def check_admin_access(update: Update) -> bool:
+    user = update.effective_user
+    if not is_admin(user.id):
+        await update.message.reply_text(
+            f"🚫 **Akses Ditolak.**\n\n"
+            f"Telegram User ID Anda: `{user.id}` belum terdaftar sebagai Admin di variabel environment Railway (`ADMIN_ID`).",
+            parse_mode="Markdown"
+        )
+        return False
+    return True
+
+# --- LAPORAN OTOMATIS ENTERPRISE ---
 def send_daily_briefing(application: Application):
-    """Fungsi otomatis jam 08:00 pagi dengan Audit Stok Kritis & Valuasi"""
     if not ADMIN_ID or not ADMIN_ID.isdigit():
         logging.warning("ADMIN_ID belum diatur atau bukan angka valid, laporan otomatis dilewati.")
         return
@@ -73,7 +83,7 @@ def send_daily_briefing(application: Application):
         conn.close()
 
         total_sku = len(rows)
-        total_aset = sum(r[4] * r[3] for r in rows) # Stok * Modal
+        total_aset = sum(r[4] * r[3] for r in rows)
         low_stock_items = [r[0] for r in rows if r[4] <= r[5]]
 
         catalog_summary = "Belum ada data inventaris."
@@ -87,8 +97,7 @@ def send_daily_briefing(application: Application):
             f"Ringkasan Gudang:\n- Total SKU: {total_sku}\n- Total Valuasi Aset Modal: Rp {total_aset:,}\n"
             f"Detail Produk:\n{catalog_summary}\n\n"
             f"Status Stok: {alert_text}\n\n"
-            "Buatkan Daily Executive Briefing tingkat korporat yang profesional, menyoroti efisiensi modal, "
-            "status stok kritis, dan arahan operasional hari ini secara ringkas dan padat."
+            "Buatkan Daily Executive Briefing tingkat korporat yang profesional."
         )
 
         response = client.models.generate_content(
@@ -106,19 +115,16 @@ def send_daily_briefing(application: Application):
             application.bot.send_message(chat_id=int(ADMIN_ID), text=pesan_briefing, parse_mode="Markdown"),
             application.loop
         )
-        logging.info("Enterprise daily briefing berhasil dikirim ke Admin.")
-
     except Exception as e:
         logging.error(f"Gagal mengirim enterprise briefing: {str(e)}")
 
 # --- COMMAND HANDLERS ENTERPRISE ---
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    if not is_admin(user.id):
-        await update.message.reply_text(f"🚫 Akses ditolak. Telegram User ID Anda ({user.id}) belum terdaftar sebagai Admin.")
+    if not await check_admin_access(update):
         return
 
+    user = update.effective_user
     pesan = (
         f"🏢 **AZ.KO Enterprise Intelligence Agent (Back Office)**\n"
         f"Halo, {user.first_name}! Sistem ERP & Manajemen Gudang Aktif.\n\n"
@@ -131,14 +137,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• `/updateprice Nama | HargaBaru` - Ubah harga jual\n"
         f"• `/deleteproduct Nama` - Hapus produk\n"
         f"• `/market <nama>` - Analisis intelijen pasar & margin\n"
-        f"• `/export` - Unduh laporan audit database lengkap (.csv)\n\n"
-        f"💬 *Tips:* Gunakan perintah terstruktur dengan awalan garis miring (`/`) untuk mengeksekusi perubahan ke database."
+        f"• `/export` - Unduh laporan audit database lengkap (.csv)"
     )
     await update.message.reply_text(pesan, parse_mode="Markdown")
 
 async def catalog(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        await update.message.reply_text("🚫 Akses ditolak.")
+    if not await check_admin_access(update):
         return
 
     conn = sqlite3.connect(DB_NAME)
@@ -160,8 +164,7 @@ async def catalog(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(pesan, parse_mode="Markdown")
 
 async def stock_audit(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        await update.message.reply_text("🚫 Akses ditolak.")
+    if not await check_admin_access(update):
         return
 
     conn = sqlite3.connect(DB_NAME)
@@ -187,8 +190,7 @@ async def stock_audit(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(pesan, parse_mode="Markdown")
 
 async def add_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        await update.message.reply_text("🚫 Akses ditolak.")
+    if not await check_admin_access(update):
         return
 
     text = " ".join(context.args)
@@ -235,8 +237,7 @@ async def add_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⚠️ Harga, Modal, Stok, dan MinStok harus berupa angka valid.")
 
 async def restock_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        await update.message.reply_text("🚫 Akses ditolak.")
+    if not await check_admin_access(update):
         return
 
     text = " ".join(context.args)
@@ -266,8 +267,7 @@ async def restock_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⚠️ Jumlah penambahan stok harus berupa angka valid.")
 
 async def outbound_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        await update.message.reply_text("🚫 Akses ditolak.")
+    if not await check_admin_access(update):
         return
 
     text = " ".join(context.args)
@@ -305,8 +305,7 @@ async def outbound_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⚠️ Jumlah keluar harus berupa angka valid.")
 
 async def update_price(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        await update.message.reply_text("🚫 Akses ditolak.")
+    if not await check_admin_access(update):
         return
 
     text = " ".join(context.args)
@@ -334,8 +333,7 @@ async def update_price(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⚠️ Harga harus berupa angka valid.")
 
 async def delete_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        await update.message.reply_text("🚫 Akses ditolak.")
+    if not await check_admin_access(update):
         return
 
     nama = " ".join(context.args).strip().title()
@@ -356,8 +354,7 @@ async def delete_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"❌ Produk **{nama}** tidak ditemukan.")
 
 async def market_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        await update.message.reply_text("🚫 Akses ditolak.")
+    if not await check_admin_access(update):
         return
 
     raw_query = " ".join(context.args).strip()
@@ -412,8 +409,7 @@ async def market_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"⚠️ Gagal mendapatkan analisis: {str(e)}")
 
 async def export_csv(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        await update.message.reply_text("🚫 Akses ditolak.")
+    if not await check_admin_access(update):
         return
 
     conn = sqlite3.connect(DB_NAME)
@@ -443,9 +439,7 @@ async def export_csv(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    if not is_admin(user.id):
-        await update.message.reply_text(f"🚫 Akses ditolak. User ID Anda: {user.id}")
+    if not await check_admin_access(update):
         return
 
     user_text = update.message.text
@@ -469,11 +463,7 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         prompt = (
             "Kamu adalah Asisten AI Enterprise Back Office sistem AZ.KO. "
             f"Katalog Gudang & Finansial:\n{catalog_str}\n\n"
-            f"Pesan Admin: {user_text}\n\n"
-            "Catatan Penting: Jika Admin meminta menambah, mengubah, atau memperbarui produk secara langsung lewat pesan percakapan, ingatkan Admin untuk menggunakan format perintah resmi berikut agar data tersimpan permanen ke database SQLite:\n"
-            "• Tambah Produk: `/addproduct Nama | Kategori | HargaJual | HargaModal | Stok | MinStok`\n"
-            "• Restock: `/restock Nama | Jumlah`\n"
-            "• Barang Keluar: `/outbound Nama | Jumlah`"
+            f"Pesan Admin: {user_text}"
         )
 
         response = await asyncio.wait_for(
@@ -498,12 +488,10 @@ def main():
 
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
 
-    # Scheduler Background untuk Briefing Enterprise Jam 08:00 WIB
     scheduler = BackgroundScheduler(timezone="Asia/Jakarta")
     scheduler.add_job(send_daily_briefing, 'cron', hour=8, minute=0, args=[app])
     scheduler.start()
 
-    # Command Handlers Enterprise
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("catalog", catalog))
     app.add_handler(CommandHandler("stock", stock_audit))
