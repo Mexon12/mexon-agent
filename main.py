@@ -31,9 +31,10 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
 genai.configure(api_key=GEMINI_API_KEY)
-FALLBACK_MODELS = ["gemini-3.5-flash", "gemini-1.5-flash"]
+# Memperbarui daftar model AI yang valid dan stabil
+FALLBACK_MODELS = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash"]
 
-# --- 2. KONEKSI & INISIALISASI DATABASE ENTERPRISE ---
+# --- 2. KONEKSI & INISIALISASI DATABASE BERSIH ---
 def get_db_connection():
     return psycopg2.connect(DATABASE_URL)
 
@@ -73,8 +74,10 @@ def init_db():
         );
     """)
 
+    # RESET TOTAL: Menghapus dan membuat ulang tabel expenses agar bersih tanpa error kolom
+    cur.execute("DROP TABLE IF EXISTS expenses CASCADE;")
     cur.execute("""
-        CREATE TABLE IF NOT EXISTS expenses (
+        CREATE TABLE expenses (
             id SERIAL PRIMARY KEY, 
             description TEXT NOT NULL, 
             amount NUMERIC(12, 2) NOT NULL, 
@@ -146,7 +149,6 @@ def db_record_sale(telegram_id: int, branch_id: int, product_name: str, qty: int
     cur.execute("INSERT INTO sales_transactions (product_name, qty, total_revenue, total_hpp, branch_id) VALUES (%s, %s, %s, %s, %s);", (product_name, qty, total_rev, total_hpp, branch_id))
     conn.commit()
     
-    # Fitur Pro: Peringatan Stok Menipis (Low Stock Alert) jika stok < 5
     sisa_stok = stok - qty
     alert_msg = ""
     if sisa_stok <= 5:
@@ -284,7 +286,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     role, branch_id = get_user_context(user_id)
     if not role:
-        # Auto-daftar user pertama sebagai owner jika belum ada
         conn = get_db_connection()
         cur = conn.cursor()
         cur.execute("INSERT INTO users (telegram_id, role, branch_id) VALUES (%s, 'owner', 1) ON CONFLICT (telegram_id) DO NOTHING;", (user_id,))
