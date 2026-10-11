@@ -57,12 +57,11 @@ def is_admin(user_id: int) -> bool:
 # --- FUNGSI KIRIM LAPORAN OTOMATIS (PROACTIVE BRIEFING) ---
 async def send_daily_briefing(application: Application):
     """Fungsi yang dipanggil otomatis setiap jam 08:00 pagi"""
-    if not ADMIN_ID:
-        logging.warning("ADMIN_ID belum diatur, laporan otomatis tidak dapat dikirim.")
+    if not ADMIN_ID or not ADMIN_ID.isdigit():
+        logging.warning("ADMIN_ID belum diatur atau bukan angka valid, laporan otomatis dilewati.")
         return
 
     try:
-        # Ambil data produk dari database
         conn = sqlite3.connect(DB_NAME)
         cursor = conn.cursor()
         cursor.execute("SELECT nama, harga FROM products ORDER BY nama ASC")
@@ -74,7 +73,6 @@ async def send_daily_briefing(application: Application):
         if rows:
             catalog_str = "\n".join([f"- {nama}: Rp {harga:,}" for nama, harga in rows])
 
-        # Buat ringkasan menggunakan AI
         prompt = (
             "Bertindaklah sebagai Head of AI untuk sistem AZ.KO. "
             f"Berikut adalah inventaris saat ini ({total_produk} produk):\n{catalog_str}\n\n"
@@ -82,7 +80,9 @@ async def send_daily_briefing(application: Application):
             "memberikan evaluasi operasional singkat, dan menyemangati hari kerja. Buat padat dan ringkas."
         )
 
-        response = client.models.generate_content(
+        # Menjalankan pemanggilan AI secara asinkron agar tidak memblokir event loop
+        response = await asyncio.to_thread(
+            client.models.generate_content,
             model='gemini-3.8-flash',
             contents=prompt
         )
@@ -93,7 +93,6 @@ async def send_daily_briefing(application: Application):
             f"{response.text}"
         )
 
-        # Kirim pesan otomatis ke Chat ID Admin
         await application.bot.send_message(chat_id=int(ADMIN_ID), text=pesan_briefing, parse_mode="Markdown")
         logging.info("Daily briefing berhasil dikirim ke Admin.")
 
@@ -325,63 +324,3 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
 
         conn = sqlite3.connect(DB_NAME)
-        cursor = conn.cursor()
-        cursor.execute("SELECT nama, harga FROM products ORDER BY nama ASC")
-        rows = cursor.fetchall()
-        conn.close()
-
-        catalog_str = "Katalog produk masih kosong."
-        if rows:
-            catalog_str = "\n".join([f"- {nama}: Rp {harga:,}" for nama, harga in rows])
-
-        prompt = (
-            "Kamu adalah Asisten AI Back Office internal sistem AZ.KO. "
-            f"Katalog produk:\n{catalog_str}\n\n"
-            f"Pesan Admin: {user_text}"
-        )
-
-        response = await asyncio.wait_for(
-            asyncio.to_thread(
-                client.models.generate_content,
-                model='gemini-3.8-flash',
-                contents=prompt
-            ),
-            timeout=45.0
-        )
-        await update.message.reply_text(response.text)
-    except asyncio.TimeoutError:
-        await update.message.reply_text("⚠️ Waktu habis: Server AI sedang sibuk merespons.")
-    except Exception as e:
-        error_msg = str(e)
-        logging.error(f"Error AI Chat: {error_msg}")
-        await update.message.reply_text(f"⚠️ Error Sistem: {error_msg}")
-
-def main():
-    if not TELEGRAM_BOT_TOKEN:
-        print("❌ TELEGRAM_BOT_TOKEN tidak ditemukan di .env")
-        return
-
-    app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
-
-    # Inisialisasi Penjadwal Otomatis (APScheduler)
-    scheduler = AsyncIOScheduler(timezone="Asia/Jakarta")
-    
-    # Daftarkan tugas agar berjalan setiap hari jam 08:00 pagi
-    scheduler.add_job(send_daily_briefing, 'cron', hour=8, minute=0, args=[app])
-    scheduler.start()
-
-    # Daftarkan Command Handlers
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("catalog", catalog))
-    app.add_handler(CommandHandler("addproduct", add_product))
-    app.add_handler(CommandHandler("updateprice", update_price))
-    app.add_handler(CommandHandler("deleteproduct", delete_product))
-    app.add_handler(CommandHandler("market", market_report))
-    app.add_handler(CommandHandler("export", export_csv))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_ai_chat))
-
-    print("🤖 AZ.KO Back Office Intelligence Agent Running with Scheduler...")
-    app.run_polling(drop_pending_updates=True)
-
-if __name__ == '__main__':
-    main()
