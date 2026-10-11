@@ -131,7 +131,6 @@ def db_add_employee(owner_id: int, new_telegram_id: int, role: str, branch_id: i
     return msg
 
 # --- 5. AI FUNCTION DECLARATION (PYTHONIC WRAPPERS) ---
-# Alih-alih pakai JSON manual yang rawan error, kita biarkan SDK Google yang membuat JSON-nya dari fungsi kosong ini.
 def db_record_sale_tool(product_name: str, qty: int):
     """Mencatat penjualan produk dan memotong stok gudang cabang pengirim."""
     pass
@@ -144,7 +143,6 @@ def db_add_employee_tool(new_telegram_id: int, role: str, branch_id: int):
     """Menambahkan, merekrut, atau mendaftarkan pegawai/karyawan baru ke sistem."""
     pass
 
-# SDK akan otomatis mengenali struktur dari fungsi di atas
 tools_list = [db_record_sale_tool, db_get_stock_status_tool, db_add_employee_tool]
 
 # --- 6. TELEGRAM HANDLERS ---
@@ -158,16 +156,24 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     try:
-        # Kembali menggunakan model utama 1.5 flash yang cepat
+        # --- AI AUTO-SCANNER ---
+        active_model = "gemini-1.5-flash" # Default
+        try:
+            available_models = [m.name.replace("models/", "") for m in genai.list_models() if 'generateContent' in m.supported_generation_methods]
+            if available_models:
+                active_model = next((m for m in available_models if '1.5-flash' in m), available_models[0])
+        except Exception as scan_err:
+            logger.warning(f"Gagal scan model: {scan_err}")
+
         client_ai = genai.GenerativeModel(
-            model_name="gemini-1.5-flash", 
+            model_name=active_model, 
             tools=tools_list,
             system_instruction="Anda adalah AZ.KO, asisten bisnis Enterprise. Analisis pesan user dan panggil fungsi database yang sesuai."
         )
         response = client_ai.generate_content(user_text)
     except Exception as e:
         logger.error(f"Error AI Sistem: {e}")
-        await update.message.reply_text(f"⚠️ Sistem AI gagal memproses format: {e}") 
+        await update.message.reply_text(f"⚠️ Sistem AI gagal memproses: {e}") 
         return
         
     if response.candidates and response.candidates[0].content.parts:
@@ -177,7 +183,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             func_name = fc.name
             args = dict(fc.args)
             
-            # Cocokkan nama fungsi wrapper dengan fungsi database asli
             if func_name == "db_record_sale_tool":
                 if role not in ['owner', 'manager', 'cashier']:
                     await update.message.reply_text("⛔ Akses Ditolak: Hanya Kasir/Manajer yang bisa mencatat penjualan.")
