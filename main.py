@@ -27,6 +27,9 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 DATABASE_URL = os.getenv("DATABASE_URL")
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
+# KUNCI UTAMA: Wajib pakai versi ini sesuai instruksi Google!
+TARGET_MODEL = "gemini-3.8-flash"
+
 genai.configure(api_key=GEMINI_API_KEY)
 
 # --- 2. DATABASE MIGRATION & MULTI-BRANCH INIT ---
@@ -164,9 +167,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     try:
-        # PLAN A: Coba jalur API resmi (Lebih Cepat)
+        # PLAN A: Coba jalur API resmi menggunakan TARGET_MODEL
         client_ai = genai.GenerativeModel(
-            model_name="gemini-1.5-flash", 
+            model_name=TARGET_MODEL, 
             tools=tools_list,
             system_instruction="Anda adalah AZ.KO, asisten bisnis Enterprise."
         )
@@ -199,9 +202,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         logger.warning(f"Jalur Resmi Google Error ({e}). Beralih ke Jalur Belakang (Manual JSON)...")
         
-        # PLAN B: JALUR BELAKANG BULLETPROOF (Tidak Bergantung pada Tools Google)
+        # PLAN B: JALUR BELAKANG BULLETPROOF menggunakan TARGET_MODEL
         try:
-            fallback_client = genai.GenerativeModel("gemini-1.5-flash")
+            fallback_client = genai.GenerativeModel(TARGET_MODEL)
             prompt = f"""
             Anda adalah AZ.KO, asisten bisnis Enterprise. Analisis pesan user: "{user_text}"
             
@@ -268,7 +271,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot aktif dengan perlindungan Anti-Crash JSON Fallback.")
+    logger.info(f"✅ Bot aktif dengan perlindungan Anti-Crash JSON Fallback menggunakan {TARGET_MODEL}.")
     app.run_polling()
 
 if __name__ == "__main__":
