@@ -247,7 +247,7 @@ async def restock_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         parts = text.split("|")
         nama = parts[0].strip().title()
-         jumlah = int(parts[1].strip())
+        jumlah = int(parts[1].strip())
 
         conn = sqlite3.connect(DB_NAME)
         cursor = conn.cursor()
