@@ -186,17 +186,6 @@ def db_set_user_role_branch(admin_id: int, target_id: int, new_role: str, branch
         cur.close()
         conn.close()
 
-def log_audit(telegram_id: int, action: str, details: str, branch_id: int = None):
-    try:
-        conn = get_db_connection()
-        cur = conn.cursor()
-        cur.execute("INSERT INTO audit_logs (telegram_id, action, details, branch_id) VALUES (%s, %s, %s, %s);", (telegram_id, action, details, branch_id))
-        conn.commit()
-        cur.close()
-        conn.close()
-    except Exception as e:
-        logger.error(f"Gagal mencatat audit log: {e}")
-
 # --- 5. CORE LOGIC ---
 def db_get_master_consolidation():
     conn = get_db_connection()
@@ -208,7 +197,7 @@ def db_get_master_consolidation():
     df_exp_all = pd.read_sql_query("SELECT amount, branch_id FROM expenses;", conn)
     conn.close()
 
-    res = "👑 **MASTER CONSOLIDATED DASHBOARD (v11.6)**\n\n"
+    res = "👑 **MASTER CONSOLIDATED DASHBOARD (v11.7)**\n\n"
     grand_omset = 0
     grand_expense = 0
     grand_net = 0
@@ -248,7 +237,6 @@ def db_void_last_sale_direct(telegram_id: int, branch_id: int):
     conn.commit()
     cur.close()
     conn.close()
-    log_audit(telegram_id, "VOID_SALE", f"Void {qty}x {product_name}", branch_id)
     return f"✅ **TRANSAKSI DI-VOID**\n• Produk: {qty}x {product_name}"
 
 def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: float, hpp: float, stok: int):
@@ -267,30 +255,40 @@ def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: f
         cur.close()
         conn.close()
 
-# --- SMART ILIKE MULTI-KEYWORD MATCHER UNTUK KERANJANG ---
+# --- HOLISTIC CART ENGINE & AUTO-DIAGNOSTIC (v11.7) ---
 def cart_add_item(user_id: int, branch_id: int, product_query: str, qty: int):
-    words = product_query.strip().split()
-    if not words:
-        return "❌ Nama produk tidak valid."
-
     conn = get_db_connection()
     cur = conn.cursor()
-    
-    # Bangun query dinamis agar mengabaikan salah ketik spasi/kapital
-    query_conditions = " AND ".join(["product_name ILIKE %s" for _ in words])
-    params = [f"%{w}%" for w in words]
-    params.append(branch_id)
-    
-    sql = f"SELECT product_name, price, hpp, stok FROM products_enterprise WHERE ({query_conditions}) AND branch_id = %s LIMIT 1;"
-    cur.execute(sql, tuple(params))
-    row = cur.fetchone()
+    cur.execute("SELECT product_name, price, hpp, stok FROM products_enterprise WHERE branch_id = %s;", (branch_id,))
+    all_products = cur.fetchall()
     cur.close()
     conn.close()
 
-    if not row:
-        return f"❌ Produk '{product_query.strip()}' tidak ditemukan di cabang ini!"
+    query_clean = product_query.strip().lower()
+    matched_prod = None
     
-    db_prod_name, price, hpp, stok = row
+    # 1. Exact Match Check
+    for prod in all_products:
+        if prod[0].strip().lower() == query_clean:
+            matched_prod = prod
+            break
+            
+    # 2. Partial/Fuzzy Match Check (Mengabaikan spasi berlebih)
+    if not matched_prod:
+        words = query_clean.split()
+        for prod in all_products:
+            db_name_lower = prod[0].strip().lower()
+            if all(w in db_name_lower for w in words):
+                matched_prod = prod
+                break
+    
+    # Auto-Diagnostic jika tidak ketemu
+    if not matched_prod:
+        avail = [p[0] for p in all_products]
+        avail_str = ", ".join(avail) if avail else "Kosong/Belum ada produk"
+        return f"❌ Produk '{product_query.strip()}' tidak ditemukan.\n📋 **Produk Tersedia di Cabang Ini:**\n{avail_str}"
+        
+    db_prod_name, price, hpp, stok = matched_prod
     if stok < qty:
         return f"⚠️ Stok '{db_prod_name}' kurang! Sisa: {stok} unit."
 
@@ -313,7 +311,7 @@ def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False):
     cur = conn.cursor()
     
     cart_items = USER_CARTS[telegram_id]
-    summary_msg = "🧾 **STRUK TRANSAKSI v11.6**\n\n"
+    summary_msg = "🧾 **STRUK TRANSAKSI v11.7**\n\n"
     grand_total_rev = 0
     low_stock_alerts = []
 
@@ -423,7 +421,7 @@ def db_export_excel(branch_id: int):
     df_shift = pd.read_sql_query("SELECT * FROM shifts WHERE branch_id = %s;", conn, params=(branch_id,))
     conn.close()
 
-    excel_path = 'laporan_enterprise_v116.xlsx'
+    excel_path = 'laporan_enterprise_v117.xlsx'
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
 
@@ -451,7 +449,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if role == 'owner':
         keyboard.append([InlineKeyboardButton("👑 Master Konsolidasi", callback_data="menu_master")])
         
-    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite v11.6**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite v11.7**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
 
 async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -522,6 +520,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(db_set_user_role_branch(user_id, int(parts[-3]), parts[-2], int(parts[-1])), parse_mode="Markdown")
             return
 
+    # --- PENANGANAN KERANJANG HOLISTIK (v11.7) ---
     if "tambah keranjang" in user_text or "masuk keranjang" in user_text:
         try:
             msgs = []
@@ -530,7 +529,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     nums = re.findall(r'\d+', line.replace('.', '').replace(',', ''))
                     qty = int(nums[0]) if nums else 1
                     
-                    # Potong kata kunci & angka untuk dapatkan nama produk murni
                     prod_raw = re.sub(r'tambah|masuk|keranjang', '', line, flags=re.IGNORECASE)
                     prod_clean = re.sub(r'^\s*\d+\s*', '', prod_raw.strip()).strip()
                     
@@ -575,13 +573,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except:
             pass
 
-    # --- KEMBALIKAN FITUR AI UNTUK CHAT BEBAS ---
+    # --- CHAT AI ---
     try:
         model = genai.GenerativeModel("gemini-1.5-flash")
-        res = model.generate_content(f"Kamu adalah AZ.KO CFO v11.6. Jawab profesional dan ringkas. User bilang: {full_text}")
+        res = model.generate_content(f"Kamu adalah AZ.KO CFO v11.7. Jawab ringkas. User bilang: {full_text}")
         await update.message.reply_text(res.text)
     except Exception as e:
-        await update.message.reply_text("Ketik /start untuk membuka menu utama interaktif.")
+        await update.message.reply_text("Ketik /start untuk menu utama.")
 
 # --- 7. MAIN RUNNER ---
 def main():
@@ -598,7 +596,7 @@ def main():
     app.add_handler(CallbackQueryHandler(menu_callback_handler, pattern="^menu_"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise Ultimate v11.6 Berjalan Stabil!")
+    logger.info("✅ Bot AZ.KO Enterprise Ultimate v11.7 Berjalan Stabil!")
     app.run_polling()
 
 if __name__ == "__main__":
