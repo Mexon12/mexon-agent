@@ -25,6 +25,13 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 DATABASE_URL = os.getenv("DATABASE_URL")
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
+# DAFTAR 3 MODEL BERTINGKAT (PRIMARY -> BACKUP 1 -> BACKUP 2)
+CANDIDATE_MODELS = [
+    "gemini-3.8-flash",
+    "gemini-2.5-flash",
+    "gemini-1.5-flash"
+]
+
 genai.configure(api_key=GEMINI_API_KEY)
 
 # --- 2. DATABASE MIGRATION & MULTI-BRANCH INIT ---
@@ -155,25 +162,28 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⛔ Akses Ditolak: Anda belum terdaftar di sistem pegawai AZ.KO.")
         return
 
-    try:
-        # --- AI AUTO-SCANNER ---
-        active_model = "gemini-1.5-flash" # Default
-        try:
-            available_models = [m.name.replace("models/", "") for m in genai.list_models() if 'generateContent' in m.supported_generation_methods]
-            if available_models:
-                active_model = next((m for m in available_models if '1.5-flash' in m), available_models[0])
-        except Exception as scan_err:
-            logger.warning(f"Gagal scan model: {scan_err}")
+    # SISTEM MULTI-TIER (MENCOBA MODEL 1, 2, LALU 3)
+    response = None
+    last_error = ""
 
-        client_ai = genai.GenerativeModel(
-            model_name=active_model, 
-            tools=tools_list,
-            system_instruction="Anda adalah AZ.KO, asisten bisnis Enterprise. Analisis pesan user dan panggil fungsi database yang sesuai."
-        )
-        response = client_ai.generate_content(user_text)
-    except Exception as e:
-        logger.error(f"Error AI Sistem: {e}")
-        await update.message.reply_text(f"⚠️ Sistem AI gagal memproses: {e}") 
+    for model_name in CANDIDATE_MODELS:
+        try:
+            client_ai = genai.GenerativeModel(
+                model_name=model_name, 
+                tools=tools_list,
+                system_instruction="Anda adalah AZ.KO, asisten bisnis Enterprise. Analisis pesan user dan panggil fungsi database yang sesuai."
+            )
+            response = client_ai.generate_content(user_text)
+            if response:
+                logger.info(f"Berhasil menggunakan model: {model_name}")
+                break
+        except Exception as e:
+            logger.warning(f"Model {model_name} gagal, mencoba cadangan berikutnya... Error: {e}")
+            last_error = str(e)
+            continue
+
+    if not response:
+        await update.message.reply_text(f"⚠️ Semua 3 model AI cadangan gagal dihubungi. Detail: {last_error}")
         return
         
     if response.candidates and response.candidates[0].content.parts:
@@ -222,7 +232,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Semua variabel aman. Bot Enterprise berjalan...")
+    logger.info("✅ Bot aktif dengan perlindungan Triple-Model Fallback.")
     app.run_polling()
 
 if __name__ == "__main__":
