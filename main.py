@@ -106,7 +106,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS shifts (
             id SERIAL PRIMARY KEY,
             telegram_id BIGINT NOT NULL,
-            status VARCHAR(20) NOT NULL, -- 'OPEN' atau 'CLOSED'
+            status VARCHAR(20) NOT NULL,
             start_cash NUMERIC(12, 2) DEFAULT 0,
             end_cash NUMERIC(12, 2) DEFAULT 0,
             branch_id INTEGER DEFAULT 1,
@@ -193,7 +193,7 @@ def db_record_sale(telegram_id: int, branch_id: int, product_name: str, qty: int
     cur.close()
     conn.close()
     
-    log_audit(telegram_id, "RECORD_SALE", f"Terjual {qty}x {product_name} (Omset: Rp {total_rev:,.0f}, Diskon: {discount_pct}%, PPN: {use_tax})", branch_id)
+    log_audit(telegram_id, "RECORD_SALE", f"Terjual {qty}x {product_name} (Omset: Rp {total_rev:,.0f})", branch_id)
     return f"✅ Berhasil mencatat penjualan {qty}x {product_name}.\n• Subtotal: Rp {base_rev:,.0f}\n• Diskon ({discount_pct}%): -Rp {disc_amount:,.0f}\n• Pajak PPN (11%): Rp {tax_amount:,.0f}\n• **Total Omset Bersih: Rp {total_rev:,.0f}**{alert_msg}"
 
 def db_void_last_sale(telegram_id: int, branch_id: int):
@@ -406,7 +406,7 @@ def generate_with_fallback(system_prompt, user_text):
             continue
     raise Exception(f"Semua model Gemini gagal: {last_error}")
 
-# --- 6. SCHEDULED BROADCAST ---
+# --- 6. SCHEDULED BROADCAST & POST-INIT SCHEDULER ---
 async def daily_financial_broadcast():
     if not telegram_app or not ADMIN_IDS:
         return
@@ -421,6 +421,12 @@ async def daily_financial_broadcast():
                 await telegram_app.bot.send_message(chat_id=admin_id, text=caption, parse_mode="Markdown")
         except Exception as e:
             logger.error(f"Gagal broadcast: {e}")
+
+async def post_init(application: Application):
+    scheduler = AsyncIOScheduler()
+    scheduler.add_job(daily_financial_broadcast, 'cron', hour=21, minute=0)
+    scheduler.start()
+    logger.info("✅ APScheduler berhasil dimulai di dalam running event loop!")
 
 # --- 7. TELEGRAM HANDLERS ---
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -538,15 +544,11 @@ def main():
         
     init_db()
     
-    app = Application.builder().token(TELEGRAM_TOKEN).build()
+    app = Application.builder().token(TELEGRAM_TOKEN).post_init(post_init).build()
     telegram_app = app
     
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
-    
-    scheduler = AsyncIOScheduler()
-    scheduler.add_job(daily_financial_broadcast, 'cron', hour=21, minute=0)
-    scheduler.start()
     
     logger.info("✅ Bot AZ.KO Enterprise Ultimate v3 Berjalan Stabil!")
     app.run_polling()
