@@ -9,3 +9,4 @@ openpyxl
 psycopg2-binary
 pandas
 google-generativeai
+gtts
