@@ -80,7 +80,6 @@ async def send_daily_briefing(application: Application):
             "memberikan evaluasi operasional singkat, dan menyemangati hari kerja. Buat padat dan ringkas."
         )
 
-        # Menjalankan pemanggilan AI secara asinkron agar tidak memblokir event loop
         response = await asyncio.to_thread(
             client.models.generate_content,
             model='gemini-3.8-flash',
@@ -324,3 +323,61 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
 
         conn = sqlite3.connect(DB_NAME)
+        cursor = conn.cursor()
+        cursor.execute("SELECT nama, harga FROM products ORDER BY nama ASC")
+        rows = cursor.fetchall()
+        conn.close()
+
+        catalog_str = "Katalog produk masih kosong."
+        if rows:
+            catalog_str = "\n".join([f"- {nama}: Rp {harga:,}" for nama, harga in rows])
+
+        prompt = (
+            "Kamu adalah Asisten AI Back Office internal sistem AZ.KO. "
+            f"Katalog produk:\n{catalog_str}\n\n"
+            f"Pesan Admin: {user_text}"
+        )
+
+        response = await asyncio.wait_for(
+            asyncio.to_thread(
+                client.models.generate_content,
+                model='gemini-3.8-flash',
+                contents=prompt
+            ),
+            timeout=45.0
+        )
+        await update.message.reply_text(response.text)
+    except asyncio.TimeoutError:
+        await update.message.reply_text("⚠️ Waktu habis: Server AI sedang sibuk merespons.")
+    except Exception as e:
+        error_msg = str(e)
+        logging.error(f"Error AI Chat: {error_msg}")
+        await update.message.reply_text(f"⚠️ Error Sistem: {error_msg}")
+
+def main():
+    if not TELEGRAM_BOT_TOKEN:
+        print("❌ TELEGRAM_BOT_TOKEN tidak ditemukan di .env")
+        return
+
+    app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
+
+    # Inisialisasi Penjadwal Otomatis (APScheduler)
+    scheduler = AsyncIOScheduler(timezone="Asia/Jakarta")
+    scheduler.add_job(send_daily_briefing, 'cron', hour=8, minute=0, args=[app])
+    scheduler.start()
+
+    # Daftarkan Command Handlers
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("catalog", catalog))
+    app.add_handler(CommandHandler("addproduct", add_product))
+    app.add_handler(CommandHandler("updateprice", update_price))
+    app.add_handler(CommandHandler("deleteproduct", delete_product))
+    app.add_handler(CommandHandler("market", market_report))
+    app.add_handler(CommandHandler("export", export_csv))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_ai_chat))
+
+    print("🤖 AZ.KO Back Office Intelligence Agent Running with Scheduler...")
+    app.run_polling(drop_pending_updates=True)
+
+if __name__ == '__main__':
+    main()
