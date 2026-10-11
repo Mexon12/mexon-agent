@@ -245,14 +245,17 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     try:
+        # PERBAIKAN: Menggunakan model gemini-1.5-flash
         client_ai = genai.GenerativeModel(
-            model_name="gemini-2.5-flash",
+            model_name="gemini-1.5-flash", 
             tools=tools_declaration,
             system_instruction="Anda adalah AZ.KO, asisten bisnis Enterprise. Analisis pesan user dan panggil fungsi database yang sesuai."
         )
         response = client_ai.generate_content(user_text)
     except Exception as e:
-        await update.message.reply_text("⚠️ Koneksi AI terganggu.")
+        # PERBAIKAN: Log error yang lebih mendetail
+        logger.error(f"Error Gemini API: {e}")
+        await update.message.reply_text(f"⚠️ Koneksi AI terganggu. Detail: {e}") 
         return
         
     if response.candidates and response.candidates[0].content.parts:
