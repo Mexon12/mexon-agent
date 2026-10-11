@@ -5,6 +5,8 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import pandas as pd
+import json
+import re
 
 from telegram import Update
 from telegram.ext import (
@@ -24,13 +26,6 @@ TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 DATABASE_URL = os.getenv("DATABASE_URL")
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
-
-# DAFTAR 3 MODEL BERTINGKAT (PRIMARY -> BACKUP 1 -> BACKUP 2)
-CANDIDATE_MODELS = [
-    "gemini-3.8-flash",
-    "gemini-2.5-flash",
-    "gemini-1.5-flash"
-]
 
 genai.configure(api_key=GEMINI_API_KEY)
 
@@ -137,22 +132,28 @@ def db_add_employee(owner_id: int, new_telegram_id: int, role: str, branch_id: i
         conn.close()
     return msg
 
-# --- 5. AI FUNCTION DECLARATION (PYTHONIC WRAPPERS) ---
+# --- 5. NATIVE TOOLS WRAPPER ---
 def db_record_sale_tool(product_name: str, qty: int):
     """Mencatat penjualan produk dan memotong stok gudang cabang pengirim."""
     pass
-
 def db_get_stock_status_tool():
     """Melihat sisa stok barang di cabang pengirim."""
     pass
-
 def db_add_employee_tool(new_telegram_id: int, role: str, branch_id: int):
     """Menambahkan, merekrut, atau mendaftarkan pegawai/karyawan baru ke sistem."""
     pass
-
 tools_list = [db_record_sale_tool, db_get_stock_status_tool, db_add_employee_tool]
 
-# --- 6. TELEGRAM HANDLERS ---
+# --- 6. EKSTRAKTOR JSON (PENYELAMAT ANTI-ERROR) ---
+def extract_json(text):
+    try:
+        match = re.search(r'```(?:json)?(.*?)```', text, re.DOTALL)
+        if match: return json.loads(match.group(1).strip())
+        return json.loads(text.strip())
+    except:
+        return None
+
+# --- 7. TELEGRAM HANDLERS ---
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_text = update.message.text
     user_id = update.effective_user.id
@@ -162,55 +163,90 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⛔ Akses Ditolak: Anda belum terdaftar di sistem pegawai AZ.KO.")
         return
 
-    # SISTEM MULTI-TIER (MENCOBA MODEL 1, 2, LALU 3)
-    response = None
-    last_error = ""
-
-    for model_name in CANDIDATE_MODELS:
-        try:
-            client_ai = genai.GenerativeModel(
-                model_name=model_name, 
-                tools=tools_list,
-                system_instruction="Anda adalah AZ.KO, asisten bisnis Enterprise. Analisis pesan user dan panggil fungsi database yang sesuai."
-            )
-            response = client_ai.generate_content(user_text)
-            if response:
-                logger.info(f"Berhasil menggunakan model: {model_name}")
-                break
-        except Exception as e:
-            logger.warning(f"Model {model_name} gagal, mencoba cadangan berikutnya... Error: {e}")
-            last_error = str(e)
-            continue
-
-    if not response:
-        await update.message.reply_text(f"⚠️ Semua 3 model AI cadangan gagal dihubungi. Detail: {last_error}")
-        return
+    try:
+        # PLAN A: Coba jalur API resmi (Lebih Cepat)
+        client_ai = genai.GenerativeModel(
+            model_name="gemini-1.5-flash", 
+            tools=tools_list,
+            system_instruction="Anda adalah AZ.KO, asisten bisnis Enterprise."
+        )
+        response = client_ai.generate_content(user_text)
         
-    if response.candidates and response.candidates[0].content.parts:
-        part = response.candidates[0].content.parts[0]
-        if hasattr(part, 'function_call') and part.function_call:
-            fc = part.function_call
-            func_name = fc.name
-            args = dict(fc.args)
+        if response.candidates and response.candidates[0].content.parts:
+            part = response.candidates[0].content.parts[0]
+            if hasattr(part, 'function_call') and part.function_call:
+                fc = part.function_call
+                func_name = fc.name
+                args = dict(fc.args)
+                
+                if func_name == "db_record_sale_tool":
+                    if role not in ['owner', 'manager', 'cashier']:
+                        await update.message.reply_text("⛔ Akses Ditolak.")
+                        return
+                    msg = db_record_sale(user_id, branch_id, args.get("product_name"), int(args.get("qty")))
+                elif func_name == "db_get_stock_status_tool":
+                    msg = db_get_stock_status(branch_id)
+                elif func_name == "db_add_employee_tool":
+                    msg = db_add_employee(user_id, int(args.get("new_telegram_id")), args.get("role"), int(args.get("branch_id")))
+                else:
+                    msg = "Fungsi tidak dikenali."
+                
+                await update.message.reply_text(msg, parse_mode="Markdown")
+                return
+                
+        await update.message.reply_text(response.text)
+
+    except Exception as e:
+        logger.warning(f"Jalur Resmi Google Error ({e}). Beralih ke Jalur Belakang (Manual JSON)...")
+        
+        # PLAN B: JALUR BELAKANG BULLETPROOF (Tidak Bergantung pada Tools Google)
+        try:
+            fallback_client = genai.GenerativeModel("gemini-1.5-flash")
+            prompt = f"""
+            Anda adalah AZ.KO, asisten bisnis Enterprise. Analisis pesan user: "{user_text}"
             
-            if func_name == "db_record_sale_tool":
+            Pilih tindakan yang tepat dan balas HANYA dengan format JSON valid murni (tanpa penjelasan).
+            Pilihan fungsi:
+            1. db_record_sale (params: product_name, qty)
+            2. db_get_stock_status (params: tidak ada)
+            3. db_add_employee (params: new_telegram_id, role, branch_id)
+            4. chat (params: reply) -> Gunakan ini jika user hanya menyapa atau tanya jawab biasa.
+            
+            CONTOH BALASAN WAJIB (Pilih salah satu):
+            {{"action": "db_record_sale", "params": {{"product_name": "Kopi", "qty": 2}}}}
+            Atau
+            {{"action": "chat", "params": {{"reply": "Halo! Sisa stok barang aman, Bos!"}}}}
+            """
+            
+            fb_response = fallback_client.generate_content(prompt)
+            data = extract_json(fb_response.text)
+            
+            if not data:
+                await update.message.reply_text("⚠️ Koneksi sinkronisasi terganggu, mohon kirim ulang pesan Anda.")
+                return
+                
+            action = data.get("action")
+            args = data.get("params", {})
+            
+            if action == "db_record_sale":
                 if role not in ['owner', 'manager', 'cashier']:
-                    await update.message.reply_text("⛔ Akses Ditolak: Hanya Kasir/Manajer yang bisa mencatat penjualan.")
+                    await update.message.reply_text("⛔ Akses Ditolak.")
                     return
-                msg = db_record_sale(user_id, branch_id, args.get("product_name"), int(args.get("qty")))
-                
-            elif func_name == "db_get_stock_status_tool":
+                msg = db_record_sale(user_id, branch_id, args.get("product_name"), int(args.get("qty", 1)))
+            elif action == "db_get_stock_status":
                 msg = db_get_stock_status(branch_id)
-                
-            elif func_name == "db_add_employee_tool":
+            elif action == "db_add_employee":
                 msg = db_add_employee(user_id, int(args.get("new_telegram_id")), args.get("role"), int(args.get("branch_id")))
+            elif action == "chat":
+                msg = args.get("reply", "Perintah diterima, Bos.")
             else:
-                msg = "Fungsi tidak dikenali."
-            
+                msg = "Instruksi tidak dipahami."
+                
             await update.message.reply_text(msg, parse_mode="Markdown")
-            return
             
-    await update.message.reply_text(response.text)
+        except Exception as fatal_err:
+            logger.error(f"SISTEM LUMPUH: {fatal_err}")
+            await update.message.reply_text("🚨 Sistem pusat Google sedang *down*. Mohon coba 1 menit lagi.")
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("🤖 **AZ.KO Enterprise Active**\n\nSistem otorisasi pegawai & jejak audit telah diaktifkan.", parse_mode="Markdown")
@@ -232,7 +268,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot aktif dengan perlindungan Triple-Model Fallback.")
+    logger.info("✅ Bot aktif dengan perlindungan Anti-Crash JSON Fallback.")
     app.run_polling()
 
 if __name__ == "__main__":
