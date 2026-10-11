@@ -29,7 +29,6 @@ ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
 genai.configure(api_key=GEMINI_API_KEY)
 
-# Menggunakan model Gemini 3.5 Flash dengan fallback ke 1.5 jika diperlukan
 FALLBACK_MODELS = ["gemini-3.5-flash", "gemini-1.5-flash"]
 
 # --- 2. DATABASE MIGRATION & MULTI-BRANCH INIT ---
@@ -48,17 +47,14 @@ def init_db():
     for admin_id in ADMIN_IDS:
         cur.execute("INSERT INTO users (telegram_id, role, branch_id) VALUES (%s, 'owner', 1) ON CONFLICT (telegram_id) DO NOTHING;", (admin_id,))
 
-    cur.execute("CREATE TABLE IF NOT EXISTS products (id SERIAL PRIMARY KEY, product_name VARCHAR(255) NOT NULL, price NUMERIC(12, 2) NOT NULL, hpp NUMERIC(12, 2) NOT NULL, stock INTEGER NOT NULL DEFAULT 0, branch_id INTEGER DEFAULT 1);")
+    cur.execute("CREATE TABLE IF NOT EXISTS products (id SERIAL PRIMARY KEY, product_name VARCHAR(255) NOT NULL, price NUMERIC(12, 2) NOT NULL, hpp NUMERIC(12, 2) NOT NULL, stok INTEGER NOT NULL DEFAULT 0, branch_id INTEGER DEFAULT 1);")
     
-    # Auto-Migration Database
-    cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name='products' AND column_name='product_name';")
-    if not cur.fetchone():
-        cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name='products' AND column_name='name';")
-        if cur.fetchone():
-            cur.execute("ALTER TABLE products RENAME COLUMN name TO product_name;")
-        else:
-            cur.execute("ALTER TABLE products ADD COLUMN product_name VARCHAR(255) NOT NULL DEFAULT 'Produk';")
+    # Auto-Migration Database (Menyesuaikan stok vs stock)
+    cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name='products' AND column_name='stock';")
+    if cur.fetchone():
+        cur.execute("ALTER TABLE products RENAME COLUMN stock TO stok;")
 
+    cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS stok INTEGER DEFAULT 0;")
     cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS branch_id INTEGER DEFAULT 1;")
     cur.execute("CREATE TABLE IF NOT EXISTS sales_transactions (id SERIAL PRIMARY KEY, product_name VARCHAR(255) NOT NULL, qty INTEGER NOT NULL, total_revenue NUMERIC(12, 2) NOT NULL, total_hpp NUMERIC(12, 2) NOT NULL, branch_id INTEGER DEFAULT 1, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);")
     cur.execute("ALTER TABLE sales_transactions ADD COLUMN IF NOT EXISTS branch_id INTEGER DEFAULT 1;")
@@ -92,15 +88,15 @@ def log_audit(telegram_id: int, action: str, details: str, branch_id: int = None
 def db_record_sale(telegram_id: int, branch_id: int, product_name: str, qty: int):
     conn = get_db_connection()
     cur = conn.cursor()
-    cur.execute("SELECT price, hpp, stock FROM products WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (product_name, branch_id))
+    cur.execute("SELECT price, hpp, stok FROM products WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (product_name, branch_id))
     row = cur.fetchone()
     if not row: return f"❌ Produk '{product_name}' tidak ditemukan di katalog cabang ini!"
     
-    price, hpp, stock = row
-    if stock < qty: return f"⚠️ Stok '{product_name}' tidak cukup! Sisa stok cabang ini: {stock}."
+    price, hpp, stok = row
+    if stok < qty: return f"⚠️ Stok '{product_name}' tidak cukup! Sisa stok cabang ini: {stok}."
     
     total_rev, total_hpp = price * qty, hpp * qty
-    cur.execute("UPDATE products SET stock = stock - %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (qty, product_name, branch_id))
+    cur.execute("UPDATE products SET stok = stok - %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (qty, product_name, branch_id))
     cur.execute("INSERT INTO sales_transactions (product_name, qty, total_revenue, total_hpp, branch_id) VALUES (%s, %s, %s, %s, %s);", (product_name, qty, total_rev, total_hpp, branch_id))
     conn.commit()
     cur.close()
@@ -112,7 +108,7 @@ def db_record_sale(telegram_id: int, branch_id: int, product_name: str, qty: int
 def db_get_stock_status(branch_id: int):
     conn = get_db_connection()
     cur = conn.cursor()
-    cur.execute("SELECT product_name, stock, price FROM products WHERE branch_id = %s;", (branch_id,))
+    cur.execute("SELECT product_name, stok, price FROM products WHERE branch_id = %s;", (branch_id,))
     rows = cur.fetchall()
     conn.close()
     
@@ -227,7 +223,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"🚨 **SYSTEM ERROR**\n`{fatal_err}`", parse_mode="Markdown")
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("🤖 **AZ.KO Enterprise Active (Gemini 3.5 & 1.5 Flash Fallback)**\n\nSistem manajemen operasional perusahaan siap digunakan.", parse_mode="Markdown")
+    await update.message.reply_text("🤖 **AZ.KO Enterprise Active (Database Column Fixed)**\n\nSistem manajemen operasional perusahaan siap digunakan.", parse_mode="Markdown")
 
 # --- 7. MAIN APPLICATION RUNNER ---
 def main():
@@ -246,7 +242,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO aktif dengan mesin Gemini 3.5 Flash!")
+    logger.info("✅ Bot AZ.KO aktif dengan database kolom yang disesuaikan!")
     app.run_polling()
 
 if __name__ == "__main__":
