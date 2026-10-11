@@ -29,25 +29,44 @@ if GEMINI_API_KEY:
 else:
     client = None
 
-# Database Setup
+# Database Setup dengan Auto-Migration kolom Enterprise
 DB_NAME = "/data/azko_intelligence.db"
 
 def init_db():
     os.makedirs(os.path.dirname(DB_NAME), exist_ok=True)
     conn = sqlite3.connect(DB_NAME)
     cursor = conn.cursor()
+    
+    # Buat tabel dasar jika belum ada
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS products (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             nama TEXT UNIQUE NOT NULL,
-            kategori TEXT DEFAULT 'Umum',
-            harga INTEGER NOT NULL,
-            modal INTEGER DEFAULT 0,
-            stok INTEGER DEFAULT 0,
-            min_stok INTEGER DEFAULT 5
+            harga INTEGER NOT NULL
         )
     ''')
     conn.commit()
+
+    # Periksa dan tambahkan kolom enterprise secara otomatis jika belum ada (Migrasi aman)
+    columns_to_add = {
+        "kategori": "TEXT DEFAULT 'Umum'",
+        "modal": "INTEGER DEFAULT 0",
+        "stok": "INTEGER DEFAULT 0",
+        "min_stok": "INTEGER DEFAULT 5"
+    }
+
+    cursor.execute("PRAGMA table_info(products)")
+    existing_columns = [col[1] for col in cursor.fetchall()]
+
+    for col_name, col_type in columns_to_add.items():
+        if col_name not in existing_columns:
+            try:
+                cursor.execute(f"ALTER TABLE products ADD COLUMN {col_name} {col_type}")
+                conn.commit()
+                logging.info(f"Kolom baru '{col_name}' berhasil ditambahkan ke database.")
+            except Exception as e:
+                logging.error(f"Gagal menambahkan kolom {col_name}: {e}")
+
     conn.close()
 
 init_db()
@@ -127,13 +146,16 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     pesan = (
         f"🏢 **AZ.KO Enterprise Intelligence Agent (Back Office)**\n"
         f"Halo, {user.first_name}! Sistem ERP & Manajemen Gudang Aktif.\n\n"
-        f"💡 **Cara Mudah Berinteraksi:**\n"
-        f"Kamu bisa mengetik langsung dengan bahasa sehari-hari untuk mengelola gudang!\n"
-        f"Contoh:\n"
-        f"• *'Tambah produk Sepatu Running A1 kategori Footwear harga 350000 modal 200000 stok 15 min 5'*\n"
-        f"• *'Lihat katalog gudang'* atau ketik `/catalog`\n"
-        f"• *'Cek stok kritis'* atau ketik `/stock`\n"
-        f"• *'Analisis pasar Sepatu Running A1'* atau ketik `/market Sepatu Running A1`"
+        f"🔐 **Daftar Perintah Operasional Enterprise:**\n"
+        f"• `/catalog` - Lihat ringkasan inventaris & total valuasi\n"
+        f"• `/stock` - Audit stok gudang & peringatan barang menipis\n"
+        f"• `/addproduct Nama | Kategori | HargaJual | HargaModal | Stok | MinStok` - Tambah produk\n"
+        f"• `/restock Nama | Jumlah` - Tambah stok barang masuk\n"
+        f"• `/outbound Nama | Jumlah` - Kurangi stok barang keluar\n"
+        f"• `/updateprice Nama | HargaBaru` - Ubah harga jual\n"
+        f"• `/deleteproduct Nama` - Hapus produk\n"
+        f"• `/market <nama>` - Analisis intelijen pasar & margin\n"
+        f"• `/export` - Unduh laporan audit database lengkap (.csv)"
     )
     await update.message.reply_text(pesan, parse_mode="Markdown")
 
@@ -185,7 +207,6 @@ async def stock_audit(update: Update, context: ContextTypes.DEFAULT_TYPE):
     pesan += f"\n📌 **Ringkasan:** {kritis_count} produk memerlukan restock segera."
     await update.message.reply_text(pesan, parse_mode="Markdown")
 
-# Fungsi Tambah Produk via Command Lama (/addproduct)
 async def add_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_admin_access(update):
         return
@@ -195,8 +216,9 @@ async def add_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     if len(parts) < 6:
         await update.message.reply_text(
-            "⚠️ **Format Salah!** Gunakan format:\n"
-            "`/addproduct Nama | Kategori | HargaJual | HargaModal | StokAwal | MinStok`",
+            "⚠️ **Format Salah!** Gunakan format enterprise berikut:\n"
+            "`/addproduct Nama | Kategori | HargaJual | HargaModal | StokAwal | MinStok`\n\n"
+            "Contoh: `/addproduct Kemeja Flanel | Pakaian | 150000 | 90000 | 50 | 10`",
             parse_mode="Markdown"
         )
         return
@@ -219,13 +241,135 @@ async def add_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
         conn.close()
 
         await update.message.reply_text(
-            f"✅ **Berhasil Mendaftarkan Produk Enterprise!**\n\n🏷️ Produk: **{nama}**\n📂 Kategori: {kategori}\n💰 Jual: Rp {harga:,}\n📉 Modal: Rp {modal:,}\n📦 Stok: {stok}",
+            f"✅ **Berhasil Mendaftarkan Produk Enterprise!**\n\n"
+            f"🏷️ Produk: **{nama}**\n"
+            f"📂 Kategori: {kategori}\n"
+            f"💰 Harga Jual: Rp {harga:,}\n"
+            f"📉 Harga Modal: Rp {modal:,}\n"
+            f"📦 Stok Awal: {stok} unit (Min: {min_stok})",
             parse_mode="Markdown"
         )
     except sqlite3.IntegrityError:
-        await update.message.reply_text(f"⚠️ Produk **{parts[0]}** sudah terdaftar.")
+        await update.message.reply_text(f"⚠️ Produk **{parts[0]}** sudah terdaftar di database.")
     except ValueError:
-        await update.message.reply_text("⚠️ Angka harga/stok harus valid.")
+        await update.message.reply_text("⚠️ Harga, Modal, Stok, dan MinStok harus berupa angka valid.")
+
+async def restock_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_admin_access(update):
+        return
+
+    text = " ".join(context.args)
+    if "|" not in text:
+        await update.message.reply_text("⚠️ Format salah! Gunakan: `/restock Nama Produk | Jumlah Tambahan`", parse_mode="Markdown")
+        return
+
+    try:
+        parts = text.split("|")
+        nama = parts[0].strip().title()
+        jumlah = int(parts[1].strip())
+
+        conn = sqlite3.connect(DB_NAME)
+        cursor = conn.cursor()
+        cursor.execute("UPDATE products SET stok = stok + ? WHERE nama = ?", (jumlah, nama))
+        updated = cursor.rowcount
+        cursor.execute("SELECT stok FROM products WHERE nama = ?", (nama,))
+        row = cursor.fetchone()
+        conn.commit()
+        conn.close()
+
+        if updated > 0:
+            await update.message.reply_text(f"📥 **Restock Berhasil!**\n📦 Produk: **{nama}** bertambah `{jumlah}` unit.\n📊 Stok Saat Ini: **{row[0]}** unit.", parse_mode="Markdown")
+        else:
+            await update.message.reply_text(f"❌ Produk **{nama}** tidak ditemukan di database.")
+    except ValueError:
+        await update.message.reply_text("⚠️ Jumlah penambahan stok harus berupa angka valid.")
+
+async def outbound_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_admin_access(update):
+        return
+
+    text = " ".join(context.args)
+    if "|" not in text:
+        await update.message.reply_text("⚠️ Format salah! Gunakan: `/outbound Nama Produk | Jumlah Keluar`", parse_mode="Markdown")
+        return
+
+    try:
+        parts = text.split("|")
+        nama = parts[0].strip().title()
+        jumlah = int(parts[1].strip())
+
+        conn = sqlite3.connect(DB_NAME)
+        cursor = conn.cursor()
+        cursor.execute("SELECT stok FROM products WHERE nama = ?", (nama,))
+        row = cursor.fetchone()
+        
+        if not row:
+            conn.close()
+            await update.message.reply_text(f"❌ Produk **{nama}** tidak ditemukan.")
+            return
+
+        stok_sekarang = row[0]
+        if stok_sekarang < jumlah:
+            conn.close()
+            await update.message.reply_text(f"⚠️ **Stok Tidak Cukup!** Stok **{nama}** saat ini hanya tersisa `{stok_sekarang}` unit.")
+            return
+
+        cursor.execute("UPDATE products SET stok = stok - ? WHERE nama = ?", (jumlah, nama))
+        conn.commit()
+        conn.close()
+
+        await update.message.reply_text(f"📤 **Barang Keluar (Outbound) Dicatat!**\n📦 Produk: **{nama}** keluar `{jumlah}` unit.\n📊 Sisa Stok: **{stok_sekarang - jumlah}** unit.", parse_mode="Markdown")
+    except ValueError:
+        await update.message.reply_text("⚠️ Jumlah keluar harus berupa angka valid.")
+
+async def update_price(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_admin_access(update):
+        return
+
+    text = " ".join(context.args)
+    if "|" not in text:
+        await update.message.reply_text("⚠️ Format salah! Gunakan: `/updateprice Nama Produk | Harga Baru`", parse_mode="Markdown")
+        return
+
+    try:
+        parts = text.split("|")
+        nama = parts[0].strip().title()
+        harga = int(parts[1].strip())
+
+        conn = sqlite3.connect(DB_NAME)
+        cursor = conn.cursor()
+        cursor.execute("UPDATE products SET harga = ? WHERE nama = ?", (harga, nama))
+        updated = cursor.rowcount
+        conn.commit()
+        conn.close()
+
+        if updated > 0:
+            await update.message.reply_text(f"✏️ Harga jual produk **{nama}** diperbarui menjadi **Rp {harga:,}**!", parse_mode="Markdown")
+        else:
+            await update.message.reply_text(f"❌ Produk **{nama}** tidak ditemukan.")
+    except ValueError:
+        await update.message.reply_text("⚠️ Harga harus berupa angka valid.")
+
+async def delete_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_admin_access(update):
+        return
+
+    nama = " ".join(context.args).strip().title()
+    if not nama:
+        await update.message.reply_text("⚠️ Format salah! Gunakan: `/deleteproduct Nama Produk`", parse_mode="Markdown")
+        return
+
+    conn = sqlite3.connect(DB_NAME)
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM products WHERE nama = ?", (nama,))
+    deleted = cursor.rowcount
+    conn.commit()
+    conn.close()
+
+    if deleted > 0:
+        await update.message.reply_text(f"🗑️ Produk **{nama}** berhasil dihapus.", parse_mode="Markdown")
+    else:
+        await update.message.reply_text(f"❌ Produk **{nama}** tidak ditemukan.")
 
 async def market_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_admin_access(update):
@@ -233,7 +377,7 @@ async def market_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     raw_query = " ".join(context.args).strip()
     if not raw_query:
-        await update.message.reply_text("⚠️ Sertakan nama produk. Contoh: `/market Sepatu Running A1`", parse_mode="Markdown")
+        await update.message.reply_text("⚠️ Sertakan nama produk. Contoh: `/market Kemeja Flanel`", parse_mode="Markdown")
         return
 
     clean_query = f"%{raw_query.replace(' ', '')}%"
@@ -251,19 +395,36 @@ async def market_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
     nama_produk, kategori, harga_jual, harga_modal, stok = row
     margin = ((harga_jual - harga_modal) / harga_jual * 100) if harga_jual > 0 else 0
 
-    await update.message.reply_text(f"🔍 *Menganalisis intelijen pasar untuk {nama_produk}...*", parse_mode="Markdown")
+    await update.message.reply_text(f"🔍 *Menganalisis intelijen pasar & margin untuk {nama_produk}...*", parse_mode="Markdown")
 
     prompt = (
         f"Berikan analisis pasar dan strategi bisnis ringkas untuk produk '{nama_produk}' "
         f"(Kategori: {kategori}, Harga Jual: Rp {harga_jual:,}, Harga Modal: Rp {harga_modal:,}, Margin: {margin:.1f}%, Stok Gudang: {stok}). "
-        "Format 3 poin to the point."
+        "Format 3 poin to the point: 1. Estimasi Daya Saing Pasar, 2. Evaluasi Margin Keuntungan, 3. Rekomendasi Strategis."
     )
 
     try:
-        response = client.models.generate_content(model='gemini-3.8-flash', contents=prompt)
-        await update.message.reply_text(f"📊 **INTELLIGENCE REPORT**\n🏷️ **{nama_produk}**\n\n{response.text}")
+        response = await asyncio.wait_for(
+            asyncio.to_thread(
+                client.models.generate_content,
+                model='gemini-3.8-flash',
+                contents=prompt
+            ),
+            timeout=45.0
+        )
+        pesan_laporan = (
+            f"📊 **ENTERPRISE INTELLIGENCE REPORT**\n"
+            f"🏷️ Produk: **{nama_produk}** *({kategori})*\n"
+            f"💰 Jual: Rp {harga_jual:,} | Modal: Rp {harga_modal:,} `({margin:.1f}% Margin)`\n"
+            f"📦 Stok Tersedia: {stok} unit\n\n"
+            f"🧠 **Analisis AI:**\n{response.text}"
+        )
+        await update.message.reply_text(pesan_laporan)
+    except asyncio.TimeoutError:
+        await update.message.reply_text("⚠️ Waktu habis: Server AI sedang sibuk.")
     except Exception as e:
-        await update.message.reply_text(f"⚠️ Error: {str(e)}")
+        logging.error(f"Error Market Report: {str(e)}")
+        await update.message.reply_text(f"⚠️ Gagal mendapatkan analisis: {str(e)}")
 
 async def export_csv(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_admin_access(update):
@@ -281,7 +442,7 @@ async def export_csv(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(['ID', 'Nama Produk', 'Kategori', 'Harga Jual', 'Harga Modal', 'Stok', 'Min Stok'])
+    writer.writerow(['ID', 'Nama Produk', 'Kategori', 'Harga Jual (IDR)', 'Harga Modal (IDR)', 'Stok', 'Minimum Stok'])
     for row in rows:
         writer.writerow(row)
 
@@ -289,16 +450,19 @@ async def export_csv(update: Update, context: ContextTypes.DEFAULT_TYPE):
     byte_output = io.BytesIO(output.getvalue().encode('utf-8'))
     byte_output.name = "enterprise_audit_azko.csv"
 
-    await update.message.reply_document(document=byte_output, caption="📥 **Export Audit Selesai!**", parse_mode="Markdown")
+    await update.message.reply_document(
+        document=byte_output,
+        caption="📥 **Export Audit Database Enterprise Berhasil!**",
+        parse_mode="Markdown"
+    )
 
-# --- SMART NLP CHAT HANDLER (Mendukung Perintah Bahasa Sehari-hari) ---
 async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_admin_access(update):
         return
 
     user_text = update.message.text
     if not client:
-        await update.message.reply_text("⚠️ Gemini API belum dikonfigurasi.")
+        await update.message.reply_text("⚠️ Klien Gemini belum dikonfigurasi.")
         return
 
     try:
@@ -315,11 +479,9 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             catalog_str = "\n".join([f"- {r[0]} ({r[1]}): Stok {r[4]} | Jual: Rp {r[2]:,} | Modal: Rp {r[3]:,}" for r in rows])
 
         prompt = (
-            "Kamu adalah Head of AI Enterprise untuk sistem gudang AZ.KO. "
-            f"Katalog Gudang Saat Ini:\n{catalog_str}\n\n"
-            f"Pesan Admin: {user_text}\n\n"
-            "Tugasmu: Jawablah dengan profesional dan cerdas. Jika Admin ingin melihat katalog atau stok, arahkan untuk mengetik /catalog atau /stock. "
-            "Jika Admin meminta menambah produk lewat kalimat bebas, berikan format SQL/perintah yang jelas atau bantu catat informasinya."
+            "Kamu adalah Asisten AI Enterprise Back Office sistem AZ.KO. "
+            f"Katalog Gudang & Finansial:\n{catalog_str}\n\n"
+            f"Pesan Admin: {user_text}"
         )
 
         response = await asyncio.wait_for(
@@ -331,13 +493,15 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             timeout=45.0
         )
         await update.message.reply_text(response.text)
+    except asyncio.TimeoutError:
+        await update.message.reply_text("⚠️ Waktu habis: Server AI sibuk.")
     except Exception as e:
         logging.error(f"Error AI Chat: {str(e)}")
         await update.message.reply_text(f"⚠️ Error: {str(e)}")
 
 def main():
     if not TELEGRAM_BOT_TOKEN:
-        print("❌ TELEGRAM_BOT_TOKEN tidak ditemukan")
+        print("❌ TELEGRAM_BOT_TOKEN tidak ditemukan di .env")
         return
 
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
@@ -350,11 +514,15 @@ def main():
     app.add_handler(CommandHandler("catalog", catalog))
     app.add_handler(CommandHandler("stock", stock_audit))
     app.add_handler(CommandHandler("addproduct", add_product))
+    app.add_handler(CommandHandler("restock", restock_product))
+    app.add_handler(CommandHandler("outbound", outbound_product))
+    app.add_handler(CommandHandler("updateprice", update_price))
+    app.add_handler(CommandHandler("deleteproduct", delete_product))
     app.add_handler(CommandHandler("market", market_report))
     app.add_handler(CommandHandler("export", export_csv))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_ai_chat))
 
-    print("🏢 AZ.KO Enterprise Agent Running...")
+    print("🏢 AZ.KO Enterprise Back Office Agent Running...")
     app.run_polling(drop_pending_updates=True)
 
 if __name__ == '__main__':
