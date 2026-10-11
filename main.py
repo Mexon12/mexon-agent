@@ -47,7 +47,6 @@ def init_db():
     for admin_id in ADMIN_IDS:
         cur.execute("INSERT INTO users (telegram_id, role, branch_id) VALUES (%s, 'owner', 1) ON CONFLICT (telegram_id) DO NOTHING;", (admin_id,))
 
-    # Buat tabel products standar jika belum ada
     cur.execute("""
         CREATE TABLE IF NOT EXISTS products (
             id SERIAL PRIMARY KEY, 
@@ -59,7 +58,7 @@ def init_db():
         );
     """)
     
-    # Auto-Migration: Menyesuaikan kolom lama jika ada perbedaan nama
+    # Auto-Migration
     columns_map = {
         'name': 'product_name',
         'harga': 'price',
@@ -71,7 +70,6 @@ def init_db():
         if cur.fetchone():
             cur.execute(f"ALTER TABLE products RENAME COLUMN {old_col} TO {new_col};")
 
-    # Memastikan semua kolom wajib benar-benar ada
     cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS product_name VARCHAR(255) NOT NULL DEFAULT 'Produk';")
     cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS price NUMERIC(12, 2) NOT NULL DEFAULT 0;")
     cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS hpp NUMERIC(12, 2) NOT NULL DEFAULT 0;")
@@ -107,6 +105,24 @@ def log_audit(telegram_id: int, action: str, details: str, branch_id: int = None
     conn.close()
 
 # --- 4. DATABASE TOOLS (REAL FUNCTIONS) ---
+def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: float, hpp: float, stok: int):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "INSERT INTO products (product_name, price, hpp, stok, branch_id) VALUES (%s, %s, %s, %s, %s);",
+            (product_name, price, hpp, stok, branch_id)
+        )
+        conn.commit()
+        log_audit(telegram_id, "ADD_PRODUCT", f"Menambah produk {product_name} (Jual: {price}, Stok: {stok})", branch_id)
+        msg = f"✅ Berhasil mendaftarkan produk baru: **{product_name}**\nHarga Jual: `Rp {price:,.0f}` | Modal: `Rp {hpp:,.0f}` | Stok: `{stok} unit`"
+    except Exception as e:
+        msg = f"❌ Gagal menambah produk: {e}"
+    finally:
+        cur.close()
+        conn.close()
+    return msg
+
 def db_record_sale(telegram_id: int, branch_id: int, product_name: str, qty: int):
     conn = get_db_connection()
     cur = conn.cursor()
@@ -201,15 +217,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         Anda adalah AZ.KO, asisten Virtual Chief Operating Officer (COO) berstandar Enterprise. Analisis pesan user.
         Pilih tindakan database yang tepat dan balas HANYA dengan format JSON valid murni (tanpa teks lain).
         Pilihan fungsi:
-        1. db_record_sale (params: product_name, qty) -> Mencatat penjualan barang
-        2. db_get_stock_status (params: kosong {}) -> Melihat sisa stok barang
-        3. db_add_employee (params: new_telegram_id, role, branch_id) -> Mendaftarkan pegawai
-        4. chat (params: reply) -> Tanya jawab atau sapaan biasa.
+        1. db_add_product (params: product_name, price, hpp, stok) -> Menambah produk baru ke katalog
+        2. db_record_sale (params: product_name, qty) -> Mencatat penjualan barang
+        3. db_get_stock_status (params: kosong {}) -> Melihat sisa stok barang
+        4. db_add_employee (params: new_telegram_id, role, branch_id) -> Mendaftarkan pegawai
+        5. chat (params: reply) -> Tanya jawab atau sapaan biasa.
         
         CONTOH FORMAT JSON WAJIB:
         {"action": "db_get_stock_status", "params": {}}
         Atau
-        {"action": "db_record_sale", "params": {"product_name": "Kopi", "qty": 1}}
+        {"action": "db_add_product", "params": {"product_name": "Kopi Susu", "price": 15000, "hpp": 10000, "stok": 50}}
         Atau
         {"action": "chat", "params": {"reply": "Halo Bos, ada yang bisa saya bantu?"}}
         """
@@ -224,7 +241,19 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         action = data.get("action")
         args = data.get("params", {})
         
-        if action == "db_record_sale":
+        if action == "db_add_product":
+            if role not in ['owner', 'manager']:
+                await update.message.reply_text("⛔ Akses Ditolak: Hanya Owner atau Manager yang bisa menambah produk.")
+                return
+            msg = db_add_product(
+                user_id, 
+                branch_id, 
+                args.get("product_name"), 
+                float(args.get("price", 0)), 
+                float(args.get("hpp", 0)), 
+                int(args.get("stok", 0))
+            )
+        elif action == "db_record_sale":
             if role not in ['owner', 'manager', 'cashier']:
                 await update.message.reply_text("⛔ Akses Ditolak.")
                 return
@@ -245,7 +274,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"🚨 **SYSTEM ERROR**\n`{fatal_err}`", parse_mode="Markdown")
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("🤖 **AZ.KO Enterprise Active (Auto-Migration Fixed)**\n\nSistem manajemen operasional perusahaan siap digunakan.", parse_mode="Markdown")
+    await update.message.reply_text("🤖 **AZ.KO Enterprise Active (Add Product Feature Enabled)**\n\nSistem manajemen operasional perusahaan siap digunakan.", parse_mode="Markdown")
 
 # --- 7. MAIN APPLICATION RUNNER ---
 def main():
@@ -264,7 +293,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO aktif dengan auto-migrasi kolom database yang sempurna!")
+    logger.info("✅ Bot AZ.KO aktif dengan fitur penambahan produk baru!")
     app.run_polling()
 
 if __name__ == "__main__":
