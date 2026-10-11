@@ -5,10 +5,11 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import pandas as pd
+import openpyxl
 import json
 import re
 
-from telegram import Update
+from telegram import Update, InputFile
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -31,10 +32,9 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
 genai.configure(api_key=GEMINI_API_KEY)
-# Menggunakan model Gemini 3.5 Flash Lite sebagai utama dan 1.5 Flash sebagai cadangan
 FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-1.5-flash"]
 
-# --- 2. KONEKSI & INISIALISASI DATABASE BERSIH ---
+# --- 2. KONEKSI & INISIALISASI DATABASE ---
 def get_db_connection():
     return psycopg2.connect(DATABASE_URL)
 
@@ -83,13 +83,25 @@ def init_db():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
     """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS purchases (
+            id SERIAL PRIMARY KEY, 
+            supplier_name VARCHAR(255) NOT NULL, 
+            product_name VARCHAR(255) NOT NULL, 
+            qty INTEGER NOT NULL, 
+            total_cost NUMERIC(12, 2) NOT NULL, 
+            branch_id INTEGER DEFAULT 1, 
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+    """)
     
     cur.execute("CREATE TABLE IF NOT EXISTS audit_logs (id SERIAL PRIMARY KEY, telegram_id BIGINT NOT NULL, action VARCHAR(100) NOT NULL, details TEXT NOT NULL, branch_id INTEGER, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);")
     
     cur.close()
     conn.close()
 
-# --- 3. FUNGSI KONTROL AKSES & AUDIT ---
+# --- 3. KONTROL AKSES & AUDIT ---
 def get_user_context(telegram_id):
     conn = get_db_connection()
     cur = conn.cursor()
@@ -108,7 +120,7 @@ def log_audit(telegram_id: int, action: str, details: str, branch_id: int = None
     cur.close()
     conn.close()
 
-# --- 4. TOOL DATABASE & FITUR PROFESSIONAL ---
+# --- 4. TOOL DATABASE & FITUR ENTERPRISE ---
 def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: float, hpp: float, stok: int):
     conn = get_db_connection()
     cur = conn.cursor()
@@ -192,6 +204,29 @@ def db_add_expense(telegram_id: int, branch_id: int, description: str, amount: f
         cur.close()
         conn.close()
 
+def db_add_purchase(telegram_id: int, branch_id: int, supplier_name: str, product_name: str, qty: int, total_cost: float):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        # Cek apakah produk sudah ada di cabang ini, jika belum buat otomatis
+        cur.execute("SELECT id FROM products_enterprise WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (product_name, branch_id))
+        if not cur.fetchone():
+            cur.execute("INSERT INTO products_enterprise (product_name, price, hpp, stok, branch_id) VALUES (%s, %s, %s, 0, %s);", 
+                        (product_name, total_cost/qty if qty > 0 else 0, total_cost/qty if qty > 0 else 0, branch_id))
+        
+        # Tambah stok produk dan catat pembelian
+        cur.execute("UPDATE products_enterprise SET stok = stok + %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (qty, product_name, branch_id))
+        cur.execute("INSERT INTO purchases (supplier_name, product_name, qty, total_cost, branch_id) VALUES (%s, %s, %s, %s, %s);", 
+                    (supplier_name, product_name, qty, total_cost, branch_id))
+        conn.commit()
+        log_audit(telegram_id, "ADD_PURCHASE", f"Kulakan {qty}x {product_name} dari {supplier_name} (Rp {total_cost:,.0f})", branch_id)
+        return f"✅ **PEMBELIAN STOK (PO) BERHASIL**\n• Supplier: {supplier_name}\n• Produk: {product_name}\n• Qty Masuk: {qty} unit\n• Total Biaya: Rp {total_cost:,.0f}"
+    except Exception as e:
+        return f"❌ Gagal mencatat pembelian: {e}"
+    finally:
+        cur.close()
+        conn.close()
+
 def db_switch_branch(telegram_id: int, branch_id: int):
     conn = get_db_connection()
     cur = conn.cursor()
@@ -262,6 +297,21 @@ def db_get_sales_analytics(branch_id: int):
     )
     return summary_text, chart_path
 
+def db_export_excel(branch_id: int):
+    conn = get_db_connection()
+    df_sales = pd.read_sql_query("SELECT * FROM sales_transactions WHERE branch_id = %s;", conn, params=(branch_id,))
+    df_exp = pd.read_sql_query("SELECT * FROM expenses WHERE branch_id = %s;", conn, params=(branch_id,))
+    df_prod = pd.read_sql_query("SELECT * FROM products_enterprise WHERE branch_id = %s;", conn, params=(branch_id,))
+    conn.close()
+
+    excel_path = 'laporan_enterprise.xlsx'
+    with pd.ExcelWriter(excel_path, engine='openpyxl') as writer:
+        df_sales.to_excel(writer, sheet_name='Penjualan', index=False)
+        df_exp.to_excel(writer, sheet_name='Pengeluaran', index=False)
+        df_prod.to_excel(writer, sheet_name='Stok Produk', index=False)
+
+    return excel_path
+
 def db_get_audit_logs():
     conn = get_db_connection()
     cur = conn.cursor()
@@ -319,18 +369,20 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         Pilihan fungsi yang tersedia:
         1. db_add_product (params: product_name, price, hpp, stok) -> Tambah produk
         2. db_record_sale (params: product_name, qty) -> Catat penjualan
-        3. db_void_last_sale (params: kosong {{}}) -> Batalkan transaksi penjualan terakhir / void sale
+        3. db_void_last_sale (params: kosong {{}}) -> Batalkan transaksi penjualan terakhir
         4. db_add_expense (params: description, amount) -> Catat pengeluaran operasional
-        5. db_switch_branch (params: branch_id) -> Pindah cabang (1 untuk Pusat, 2 untuk Lahat)
-        6. db_get_stock_status (params: kosong {{}}) -> Cek stok
-        7. db_get_sales_analytics (params: kosong {{}}) -> Analisis keuangan & grafik visual
-        8. db_get_audit_logs (params: kosong {{}}) -> Lihat audit log
-        9. chat (params: reply) -> Sapaan atau tanya jawab umum
+        5. db_add_purchase (params: supplier_name, product_name, qty, total_cost) -> Kulakan/beli stok dari supplier
+        6. db_switch_branch (params: branch_id) -> Pindah cabang (1 untuk Pusat, 2 untuk Lahat)
+        7. db_get_stock_status (params: kosong {{}}) -> Cek stok
+        8. db_get_sales_analytics (params: kosong {{}}) -> Analisis keuangan & grafik visual
+        9. db_export_excel (params: kosong {{}}) -> Ekspor laporan ke file Excel
+        10. db_get_audit_logs (params: kosong {{}}) -> Lihat audit log
+        11. chat (params: reply) -> Sapaan atau tanya jawab umum
         
         CONTOH FORMAT JSON:
-        {{"action": "db_record_sale", "params": {{"product_name": "Kopi Susu Aren", "qty": 1}}}}
+        {{"action": "db_export_excel", "params": {{}}}}
         Atau
-        {{"action": "db_get_sales_analytics", "params": {{}}}}
+        {{"action": "db_add_purchase", "params": {{"supplier_name": "Toko Grosir", "product_name": "Kopi Susu Aren", "qty": 50, "total_cost": 450000}}}}
         """
 
         ai_response_text = generate_with_fallback(system_prompt, user_text)
@@ -343,7 +395,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         action = data.get("action")
         args = data.get("params", {})
         
-        if action in ["db_add_product", "db_get_sales_analytics", "db_get_audit_logs"] and role not in ['owner', 'manager']:
+        if action in ["db_add_product", "db_get_sales_analytics", "db_export_excel", "db_get_audit_logs"] and role not in ['owner', 'manager']:
             await update.message.reply_text("⛔ **Akses Ditolak**: Perintah ini memerlukan hak akses tingkat Manager atau Owner.")
             return
 
@@ -359,6 +411,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif action == "db_add_expense":
             msg = db_add_expense(user_id, branch_id, args.get("description"), float(args.get("amount", 0)))
             await update.message.reply_text(msg)
+        elif action == "db_add_purchase":
+            msg = db_add_purchase(user_id, branch_id, args.get("supplier_name"), args.get("product_name"), int(args.get("qty", 0)), float(args.get("total_cost", 0)))
+            await update.message.reply_text(msg, parse_mode="Markdown")
         elif action == "db_switch_branch":
             msg = db_switch_branch(user_id, int(args.get("branch_id", 1)))
             await update.message.reply_text(msg, parse_mode="Markdown")
@@ -372,6 +427,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await update.message.reply_photo(photo=photo, caption=msg, parse_mode="Markdown")
             else:
                 await update.message.reply_text(msg)
+        elif action == "db_export_excel":
+            excel_path = db_export_excel(branch_id)
+            if os.path.exists(excel_path):
+                with open(excel_path, 'rb') as doc:
+                    await update.message.reply_document(document=InputFile(doc, filename="Laporan_AZKO_Enterprise.xlsx"), caption="📁 Berikut file Laporan Keuangan & Stok berformat Excel, Bos!")
+            else:
+                await update.message.reply_text("❌ Gagal menghasilkan file Excel.")
         elif action == "db_get_audit_logs":
             msg = db_get_audit_logs()
             await update.message.reply_text(msg, parse_mode="Markdown")
@@ -386,7 +448,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"SYSTEM ERROR:\n{fatal_err}")
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("🤖 **AZ.KO Enterprise Pro Active**\n\nSistem manajemen operasional, analitik grafik, multi-cabang, pengeluaran, void, dan RBAC aktif.")
+    await update.message.reply_text("🤖 **AZ.KO Enterprise Pro Ultimate Active**\n\nSistem manajemen operasional lengkap dengan Grafik, Excel Export, Purchase Order, Void, dan RBAC.")
 
 # --- 7. MAIN RUNNER ---
 def main():
@@ -400,7 +462,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise Advanced berjalan menggunakan Gemini 3.5 Flash Lite!")
+    logger.info("✅ Bot AZ.KO Enterprise Ultimate berjalan stabil!")
     app.run_polling()
 
 if __name__ == "__main__":
