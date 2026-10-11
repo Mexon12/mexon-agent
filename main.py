@@ -44,7 +44,7 @@ FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-1.5-flash"]
 
 telegram_app = None
 
-# --- 2. FITUR 2: RATE LIMITING & ANTI-SPAM ---
+# --- 2. FITUR 2: RATE LIMITING & ANTI-SPAM TEGAS ---
 USER_LAST_ACTION = {}
 SPAM_COOLDOWN_SECONDS = 2.0
 
@@ -219,7 +219,7 @@ def log_audit(telegram_id: int, action: str, details: str, branch_id: int = None
     except Exception as e:
         logger.error(f"Gagal mencatat audit log: {e}")
 
-# --- 6. CORE LOGIC & FITUR LENGKAP KORPORAT ---
+# --- 6. CORE LOGIC & FITUR KORPORAT ---
 def db_get_master_consolidation():
     conn = get_db_connection()
     cur = conn.cursor()
@@ -230,7 +230,7 @@ def db_get_master_consolidation():
     df_exp_all = pd.read_sql_query("SELECT amount, branch_id FROM expenses;", conn)
     conn.close()
 
-    res = "👑 **MASTER CONSOLIDATED DASHBOARD (v10.2 Enterprise)**\n\n"
+    res = "👑 **MASTER CONSOLIDATED DASHBOARD (v10.3 Enterprise)**\n\n"
     grand_omset = 0
     grand_expense = 0
     grand_net = 0
@@ -506,10 +506,10 @@ def db_get_staff_scorecard(branch_id: int):
 def db_backup_database(telegram_id: int):
     conn = get_db_connection()
     cur = conn.cursor()
-    backup_filename = f"backup_azko_v102_{datetime.now().strftime('%Y%m%d_%H%M%S')}.sql"
+    backup_filename = f"backup_azko_v103_{datetime.now().strftime('%Y%m%d_%H%M%S')}.sql"
     tables = ["branches", "users", "products_enterprise", "sales_transactions", "expenses", "purchases", "shifts", "pending_approvals", "audit_logs"]
     with open(backup_filename, "w", encoding="utf-8") as f:
-        f.write("-- BACKUP DATABASE AZ.KO ENTERPRISE v10.2 --\n\n")
+        f.write("-- BACKUP DATABASE AZ.KO ENTERPRISE v10.3 --\n\n")
         for table in tables:
             try:
                 cur.execute(f"SELECT * FROM {table};")
@@ -550,19 +550,19 @@ def db_get_sales_analytics(branch_id: int):
     categories = ['Omset', 'HPP Modal', 'Pajak', 'Pengeluaran', 'Laba Bersih']
     values = [float(total_omset), float(total_hpp), float(total_tax), float(total_expense), float(laba_bersih)]
     ax2.bar(categories, values, color=['green', 'orange', 'purple', 'red', 'blue'], edgecolor='black')
-    ax2.set_title('Komparasi v10.2')
+    ax2.set_title('Komparasi v10.3')
     plt.tight_layout()
-    chart_path = 'sales_analytics_prov102.png'
+    chart_path = 'sales_analytics_prov103.png'
     plt.savefig(chart_path)
     plt.close()
 
     summary_text = (
-        f"📊 **LAPORAN KEUANGAN PRO v10.2**\n\n"
+        f"📊 **LAPORAN KEUANGAN PRO v10.3**\n\n"
         f"• Total Terjual: `{total_terjual} unit`\n"
         f"• Total Omset: `Rp {total_omset:,.0f}`\n"
         f"• Total Pengeluaran (OCR Nota): `Rp {total_expense:,.0f}`\n"
         f"• **Laba Bersih Akhir: Rp {laba_bersih:,.0f}**\n\n"
-        f"👑 *Enterprise Suite v10.2 Complete & Secure*."
+        f"👑 *Enterprise Suite v10.3 (Smart Media & Anti-Spam Active)*."
     )
     return summary_text, chart_path
 
@@ -577,7 +577,7 @@ def db_export_excel(branch_id: int):
     df_score = pd.read_sql_query("SELECT telegram_id, COUNT(id) as total_transaksi, SUM(total_revenue) as total_omset FROM sales_transactions WHERE branch_id = %s GROUP BY telegram_id;", conn, params=(branch_id,))
     conn.close()
 
-    excel_path = 'laporan_enterprise_v102.xlsx'
+    excel_path = 'laporan_enterprise_v103.xlsx'
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
 
@@ -651,7 +651,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
     reply_markup = InlineKeyboardMarkup(keyboard)
     await update.message.reply_text(
-        f"🤖 **AZ.KO Enterprise Suite v10.2 (Full Features Complete)**\n"
+        f"🤖 **AZ.KO Enterprise Suite v10.3 (Smart Media & Security)**\n"
         f"• Peran: `{role.upper()}` | Cabang Aktif: ID `{branch_id}`\n\n"
         f"Silakan pilih menu operasional korporat:",
         reply_markup=reply_markup,
@@ -683,7 +683,7 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
     elif data == "menu_excel":
         excel_path = db_export_excel(branch_id)
         with open(excel_path, 'rb') as doc:
-            await query.message.reply_document(document=InputFile(doc, filename="Laporan_Enterprise_v102.xlsx"), caption="📁 Laporan Excel v10.2 Korporat siap!")
+            await query.message.reply_document(document=InputFile(doc, filename="Laporan_Enterprise_v103.xlsx"), caption="📁 Laporan Excel v10.3 Korporat siap!")
     elif data == "menu_cashflow":
         await query.message.reply_text(db_get_predictive_cashflow(branch_id), parse_mode="Markdown")
     elif data == "menu_voice":
@@ -702,15 +702,22 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
+    
+    # Validasi Rate Limiting Tegas dengan Respon Teks
     if not check_rate_limit(user_id):
-        await update.message.reply_text("⚠️ **ANTI-SPAM**: Harap tunggu beberapa detik.")
+        await update.message.reply_text("⚠️ **ANTI-SPAM PROTECTOR**: Harap tunggu beberapa detik sebelum mengirim gambar atau pesan berikutnya.")
         return
 
+    # Validasi Smart Media Filter: Abaikan Stiker Telegram (Stiker tidak memiliki file_size atau berformat khusus webp/tgs tanpa caption nota)
+    message = update.message
+    if message.sticker:
+        return  # Abaikan total stiker agar tidak memicu OCR
+
     role, branch_id = get_user_context(user_id)
-    await update.message.reply_text("📸 **OCR Vision Scanner v10.2**: Membaca nomor nota & total nominal...")
+    await update.message.reply_text("📸 **OCR Vision Scanner v10.3**: Membaca nomor nota & total nominal...")
 
     try:
-        photo_file = await update.message.photo[-1].get_file()
+        photo_file = await message.photo[-1].get_file()
         photo_bytes = await photo_file.download_as_bytearray()
 
         vision_model = genai.GenerativeModel("gemini-3.5-flash-lite")
@@ -733,8 +740,10 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
+    
+    # Validasi Rate Limiting Tegas dengan Respon Teks
     if not check_rate_limit(user_id):
-        await update.message.reply_text("⚠️ **ANTI-SPAM**: Terlalu cepat mengirim pesan.")
+        await update.message.reply_text("⚠️ **ANTI-SPAM PROTECTOR**: Terlalu cepat mengirim pesan. Harap tunggu sebentar.")
         return
 
     user_text = update.message.text
@@ -742,7 +751,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         system_prompt = f"""
-        Anda adalah AZ.KO CFO v10.2. Role: {role}, Cabang: {branch_id}. Balas HANYA JSON valid.
+        Anda adalah AZ.KO CFO v10.3. Role: {role}, Cabang: {branch_id}. Balas HANYA JSON valid.
         Fungsi yang tersedia:
         1. db_add_product (params: product_name, price, hpp, stok)
         2. db_record_sale (params: product_name, qty, discount_pct, use_tax)
@@ -829,10 +838,11 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CallbackQueryHandler(menu_callback_handler, pattern="^menu_"))
     app.add_handler(CallbackQueryHandler(button_callback_handler, pattern="^(app|rej)_"))
-    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+    # Menambahkan handler untuk stiker agar tertangkap dan difilter dengan aman
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Sticker.ALL, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise Ultimate v10.2 Berjalan Stabil!")
+    logger.info("✅ Bot AZ.KO Enterprise Ultimate v10.3 Berjalan Stabil!")
     app.run_polling()
 
 if __name__ == "__main__":
