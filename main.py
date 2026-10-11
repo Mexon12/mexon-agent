@@ -70,6 +70,16 @@ def init_local_sqlite():
     conn.commit()
     conn.close()
 
+def save_to_local_queue(action_type: str, payload: dict):
+    try:
+        conn = sqlite3.connect(LOCAL_DB_FILE)
+        cur = conn.cursor()
+        cur.execute("INSERT INTO local_offline_queue (action_type, payload) VALUES (?, ?);", (action_type, json.dumps(payload)))
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        logger.error(f"Gagal simpan ke antrean lokal: {e}")
+
 # --- 3. DATABASE POSTGRESQL ---
 def get_db_connection():
     return psycopg2.connect(DATABASE_URL)
@@ -155,6 +165,18 @@ def init_db():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
     """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS pending_approvals (
+            id SERIAL PRIMARY KEY,
+            requester_id BIGINT NOT NULL,
+            branch_id INTEGER NOT NULL,
+            action_type VARCHAR(50) NOT NULL,
+            action_data TEXT NOT NULL,
+            status VARCHAR(20) DEFAULT 'PENDING',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+    """)
     
     cur.execute("CREATE TABLE IF NOT EXISTS audit_logs (id SERIAL PRIMARY KEY, telegram_id BIGINT NOT NULL, action VARCHAR(100) NOT NULL, details TEXT NOT NULL, branch_id INTEGER, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);")
     cur.close()
@@ -179,6 +201,7 @@ def db_set_user_role_branch(admin_id: int, target_id: int, new_role: str, branch
         cur.execute("INSERT INTO users (telegram_id, role, branch_id) VALUES (%s, %s, %s) ON CONFLICT (telegram_id) DO UPDATE SET role = %s, branch_id = %s;", 
                     (target_id, new_role.lower(), branch_id, new_role.lower(), branch_id))
         conn.commit()
+        log_audit(admin_id, "SET_USER_RBAC", f"Mengubah user {target_id} jadi {new_role} di Cabang {branch_id}", branch_id)
         return f"✅ **RBAC BERHASIL**\n• User ID: `{target_id}`\n• Peran: `{new_role.upper()}`\n• Cabang: ID `{branch_id}`"
     except Exception as e:
         return f"❌ Gagal update RBAC: {e}"
@@ -186,7 +209,18 @@ def db_set_user_role_branch(admin_id: int, target_id: int, new_role: str, branch
         cur.close()
         conn.close()
 
-# --- 5. CORE LOGIC ---
+def log_audit(telegram_id: int, action: str, details: str, branch_id: int = None):
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("INSERT INTO audit_logs (telegram_id, action, details, branch_id) VALUES (%s, %s, %s, %s);", (telegram_id, action, details, branch_id))
+        conn.commit()
+        cur.close()
+        conn.close()
+    except Exception as e:
+        logger.error(f"Gagal mencatat audit log: {e}")
+
+# --- 5. CORE LOGIC (TERMASUK APPROVAL) ---
 def db_get_master_consolidation():
     conn = get_db_connection()
     cur = conn.cursor()
@@ -197,7 +231,7 @@ def db_get_master_consolidation():
     df_exp_all = pd.read_sql_query("SELECT amount, branch_id FROM expenses;", conn)
     conn.close()
 
-    res = "👑 **MASTER CONSOLIDATED DASHBOARD (v11.7)**\n\n"
+    res = "👑 **MASTER CONSOLIDATED DASHBOARD (v11.8)**\n\n"
     grand_omset = 0
     grand_expense = 0
     grand_net = 0
@@ -237,6 +271,7 @@ def db_void_last_sale_direct(telegram_id: int, branch_id: int):
     conn.commit()
     cur.close()
     conn.close()
+    log_audit(telegram_id, "VOID_SALE", f"Void {qty}x {product_name}", branch_id)
     return f"✅ **TRANSAKSI DI-VOID**\n• Produk: {qty}x {product_name}"
 
 def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: float, hpp: float, stok: int):
@@ -255,7 +290,7 @@ def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: f
         cur.close()
         conn.close()
 
-# --- HOLISTIC CART ENGINE & AUTO-DIAGNOSTIC (v11.7) ---
+# SMART ILIKE CART MATCHER + DIAGNOSTIC (Dari v11.7)
 def cart_add_item(user_id: int, branch_id: int, product_query: str, qty: int):
     conn = get_db_connection()
     cur = conn.cursor()
@@ -267,13 +302,11 @@ def cart_add_item(user_id: int, branch_id: int, product_query: str, qty: int):
     query_clean = product_query.strip().lower()
     matched_prod = None
     
-    # 1. Exact Match Check
     for prod in all_products:
         if prod[0].strip().lower() == query_clean:
             matched_prod = prod
             break
             
-    # 2. Partial/Fuzzy Match Check (Mengabaikan spasi berlebih)
     if not matched_prod:
         words = query_clean.split()
         for prod in all_products:
@@ -282,7 +315,6 @@ def cart_add_item(user_id: int, branch_id: int, product_query: str, qty: int):
                 matched_prod = prod
                 break
     
-    # Auto-Diagnostic jika tidak ketemu
     if not matched_prod:
         avail = [p[0] for p in all_products]
         avail_str = ", ".join(avail) if avail else "Kosong/Belum ada produk"
@@ -311,7 +343,7 @@ def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False):
     cur = conn.cursor()
     
     cart_items = USER_CARTS[telegram_id]
-    summary_msg = "🧾 **STRUK TRANSAKSI v11.7**\n\n"
+    summary_msg = "🧾 **STRUK TRANSAKSI v11.8**\n\n"
     grand_total_rev = 0
     low_stock_alerts = []
 
@@ -398,6 +430,40 @@ def db_manage_shift(telegram_id: int, branch_id: int, action: str, cash_amount: 
         cur.close()
         conn.close()
 
+def request_approval_for_expense(telegram_id: int, branch_id: int, description: str, amount: float):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    action_data = json.dumps({"description": description, "amount": amount, "telegram_id": telegram_id})
+    cur.execute("INSERT INTO pending_approvals (requester_id, branch_id, action_type, action_data) VALUES (%s, %s, 'ADD_EXPENSE', %s) RETURNING id;", 
+                (telegram_id, branch_id, action_data))
+    approval_id = cur.fetchone()[0]
+    conn.commit()
+    cur.close()
+    conn.close()
+    return approval_id
+
+def execute_approved_expense(approval_id: int):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT action_data, branch_id FROM pending_approvals WHERE id = %s AND status = 'PENDING';", (approval_id,))
+    row = cur.fetchone()
+    if not row:
+        cur.close()
+        conn.close()
+        return False, "Permintaan tidak ditemukan."
+    data = json.loads(row[0])
+    branch_id = row[1]
+    desc = data["description"]
+    amount = data["amount"]
+    tg_id = data.get("telegram_id")
+    
+    cur.execute("INSERT INTO expenses (telegram_id, invoice_no, description, amount, branch_id) VALUES (%s, '-', %s, %s, %s);", (tg_id, desc, amount, branch_id))
+    cur.execute("UPDATE pending_approvals SET status = 'APPROVED' WHERE id = %s;", (approval_id,))
+    conn.commit()
+    cur.close()
+    conn.close()
+    return True, f"Pengeluaran '{desc}' sebesar Rp {amount:,.0f} disetujui & dicatat."
+
 def db_generate_gtts_audio(branch_id: int):
     conn = get_db_connection()
     df_sales = pd.read_sql_query("SELECT SUM(total_revenue) as omset, SUM(qty) as qty FROM sales_transactions WHERE branch_id = %s AND status = 'ACTIVE';", conn, params=(branch_id,))
@@ -421,7 +487,7 @@ def db_export_excel(branch_id: int):
     df_shift = pd.read_sql_query("SELECT * FROM shifts WHERE branch_id = %s;", conn, params=(branch_id,))
     conn.close()
 
-    excel_path = 'laporan_enterprise_v117.xlsx'
+    excel_path = 'laporan_enterprise_v118.xlsx'
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
 
@@ -437,7 +503,17 @@ def db_export_excel(branch_id: int):
     wb.save(excel_path)
     return excel_path
 
-# --- 6. HANDLERS ---
+def db_process_ocr_expense(telegram_id: int, branch_id: int, invoice_no: str, description: str, amount: float):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("INSERT INTO expenses (telegram_id, invoice_no, description, amount, branch_id) VALUES (%s, %s, %s, %s, %s);", 
+                (telegram_id, invoice_no, description, amount, branch_id))
+    conn.commit()
+    cur.close()
+    conn.close()
+    return f"✅ **OCR NOTA TERCATAT!**\n• No. Nota: `{invoice_no}`\n• Keterangan: {description}\n• Nominal: Rp {amount:,.0f}"
+
+# --- 6. HANDLERS TELEGRAM ---
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     role, branch_id = get_user_context(user_id)
@@ -449,7 +525,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if role == 'owner':
         keyboard.append([InlineKeyboardButton("👑 Master Konsolidasi", callback_data="menu_master")])
         
-    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite v11.7**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite v11.8 (ULTIMATE)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
 
 async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -469,7 +545,7 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
     elif data == "menu_excel":
         path = db_export_excel(branch_id)
         with open(path, 'rb') as doc:
-            await query.message.reply_document(document=InputFile(doc, filename="Laporan.xlsx"), caption="📁 Excel siap!")
+            await query.message.reply_document(document=InputFile(doc, filename="Laporan_Ultimate.xlsx"), caption="📁 Excel siap!")
     elif data == "menu_voice":
         audio, text = db_generate_gtts_audio(branch_id)
         if os.path.exists(audio):
@@ -480,6 +556,48 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
         if role == 'owner':
             await query.message.reply_text(db_get_master_consolidation(), parse_mode="Markdown")
 
+async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    data = query.data
+    parts = data.split("_")
+    if parts[0] == "app":
+        approval_id = int(parts[2])
+        success, msg = execute_approved_expense(approval_id)
+        await query.edit_message_text(text=f"✅ **DISETUJUI**\n{msg}")
+    elif parts[0] == "rej":
+        await query.edit_message_text(text="❌ Pengeluaran Ditolak.")
+
+async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if not check_rate_limit(user_id):
+        return
+
+    if update.message.sticker:
+        return
+
+    role, branch_id = get_user_context(user_id)
+    await update.message.reply_text("📸 **OCR Vision Scanner**: Menganalisa struk/nota...")
+
+    try:
+        photo_file = await update.message.photo[-1].get_file()
+        photo_bytes = await photo_file.download_as_bytearray()
+
+        vision_model = genai.GenerativeModel("gemini-1.5-flash")
+        prompt = (
+            "Analisis gambar nota ini. Balas HANYA JSON: "
+            "{\"invoice_no\": \"nomor\", \"description\": \"keterangan barang/toko\", \"amount\": angka_total_tanpa_titik}"
+        )
+        response = vision_model.generate_content([prompt, {"mime_type": "image/jpeg", "data": bytes(photo_bytes)}])
+        match = re.search(r'```(?:json)?(.*?)```', response.text, re.DOTALL)
+        data = json.loads(match.group(1).strip() if match else response.text.strip())
+
+        msg = db_process_ocr_expense(user_id, branch_id, str(data.get("invoice_no", "-")), data.get("description", "Nota"), float(data.get("amount", 0)))
+        await update.message.reply_text(msg, parse_mode="Markdown")
+    except Exception as e:
+        logger.error(f"OCR ERROR: {e}")
+        await update.message.reply_text(f"❌ Gagal memproses gambar nota: {e}")
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     if not check_rate_limit(user_id):
@@ -489,10 +607,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_text = full_text.lower()
     role, branch_id = get_user_context(user_id)
 
+    # 1. VOID TRANSAKSI
     if "batalkan" in user_text or "void" in user_text:
         await update.message.reply_text(db_void_last_sale_direct(user_id, branch_id), parse_mode="Markdown")
         return
 
+    # 2. SHIFT (BUKA / TUTUP)
     if "buka shift" in user_text:
         nums = re.findall(r'\d+', user_text.replace('.', '').replace(',', ''))
         await update.message.reply_text(db_manage_shift(user_id, branch_id, "OPEN", float(nums[0]) if nums else 0), parse_mode="Markdown")
@@ -503,6 +623,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(db_manage_shift(user_id, branch_id, "CLOSE", float(nums[0]) if nums else 0), parse_mode="Markdown")
         return
 
+    # 3. TAMBAH PRODUK BARU
     if "tambah produk" in user_text or "buat produk" in user_text:
         try:
             nums = [float(n.replace('.', '').replace(',', '')) for n in re.findall(r'\d+(?:[.,]\d+)?', user_text)]
@@ -514,13 +635,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except:
             pass
 
+    # 4. RBAC (GANTI ROLE)
     if "set role" in user_text:
         if role == 'owner':
             parts = user_text.split()
             await update.message.reply_text(db_set_user_role_branch(user_id, int(parts[-3]), parts[-2], int(parts[-1])), parse_mode="Markdown")
             return
 
-    # --- PENANGANAN KERANJANG HOLISTIK (v11.7) ---
+    # 5. CART ENGINE (KERANJANG MULTI-ITEM)
     if "tambah keranjang" in user_text or "masuk keranjang" in user_text:
         try:
             msgs = []
@@ -541,11 +663,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(f"❌ Error keranjang: {e}")
             return
 
+    # 6. CHECKOUT KERANJANG
     if "checkout" in user_text or "bayar" in user_text:
         use_tax = "pajak" in user_text or "ppn" in user_text
         await update.message.reply_text(cart_checkout(user_id, branch_id, use_tax=use_tax), parse_mode="Markdown")
         return
 
+    # 7. PEMBELIAN PO DARI SUPPLIER
     if "pembelian" in user_text or "supplier" in user_text:
         try:
             nums = re.findall(r'\d+', user_text.replace('.', '').replace(',', ''))
@@ -557,11 +681,22 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except:
             pass
 
+    # 8. PENGELUARAN & APPROVAL (Lebih dari 100k)
     if "pengeluaran" in user_text or "beli" in user_text:
         try:
             nums = re.findall(r'\d+', user_text.replace('.', '').replace(',', ''))
             amount = float(nums[0]) if nums else 0
             desc = user_text.replace("catat", "").replace("pengeluaran", "").replace("beli", "").strip().title()
+            
+            # TRIGGER APPROVAL
+            if amount > 100000 and role == 'cashier':
+                approval_id = request_approval_for_expense(user_id, branch_id, desc, amount)
+                keyboard = [[InlineKeyboardButton("✅ Setujui", callback_data=f"app_exp_{approval_id}"), InlineKeyboardButton("❌ Tolak", callback_data=f"rej_exp_{approval_id}")]]
+                for admin_id in ADMIN_IDS:
+                    await context.bot.send_message(chat_id=admin_id, text=f"⚠️ **Persetujuan Pengeluaran**\nCabang {branch_id}: {desc} (Rp {amount:,.0f})", reply_markup=InlineKeyboardMarkup(keyboard))
+                await update.message.reply_text("⏳ Pengeluaran > Rp 100rb memerlukan persetujuan Owner.")
+                return
+            
             conn = get_db_connection()
             cur = conn.cursor()
             cur.execute("INSERT INTO expenses (telegram_id, invoice_no, description, amount, branch_id) VALUES (%s, '-', %s, %s, %s);", (user_id, desc, amount, branch_id))
@@ -573,15 +708,15 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except:
             pass
 
-    # --- CHAT AI ---
+    # 9. AI CHAT FALLBACK (MENGGUNAKAN GEMINI 1.5 FLASH)
     try:
         model = genai.GenerativeModel("gemini-1.5-flash")
-        res = model.generate_content(f"Kamu adalah AZ.KO CFO v11.7. Jawab ringkas. User bilang: {full_text}")
+        res = model.generate_content(f"Kamu adalah AZ.KO CFO v11.8. Jawab profesional dan ringkas. User bilang: {full_text}")
         await update.message.reply_text(res.text)
     except Exception as e:
-        await update.message.reply_text("Ketik /start untuk menu utama.")
+        await update.message.reply_text("Ketik /start untuk membuka menu utama interaktif.")
 
-# --- 7. MAIN RUNNER ---
+# --- 8. MAIN RUNNER ---
 def main():
     if not TELEGRAM_TOKEN or not GEMINI_API_KEY or not DATABASE_URL:
         logger.error("❌ Environment belum lengkap!")
@@ -594,9 +729,11 @@ def main():
     
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CallbackQueryHandler(menu_callback_handler, pattern="^menu_"))
+    app.add_handler(CallbackQueryHandler(button_callback_handler, pattern="^(app|rej)_"))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Sticker.ALL, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise Ultimate v11.7 Berjalan Stabil!")
+    logger.info("✅ Bot AZ.KO Enterprise ULTIMATE v11.8 Berjalan 100% Lengkap!")
     app.run_polling()
 
 if __name__ == "__main__":
