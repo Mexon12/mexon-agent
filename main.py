@@ -519,7 +519,7 @@ def db_generate_gtts_audio(branch_id: int):
     tts.save(audio_filename)
     return audio_filename, script_text
 
-# --- EXCEL PRO RESTORED ---
+# --- EXCEL PRO (7 SHEETS) ---
 def db_export_excel(branch_id: int):
     conn = get_db_connection()
     df_sales = pd.read_sql_query("SELECT * FROM sales_transactions WHERE branch_id = %s;", conn, params=(branch_id,))
@@ -559,14 +559,12 @@ def db_export_excel(branch_id: int):
         headers = list(df.columns)
         ws.append(headers)
         
-        # Format Header
         for col_num in range(1, len(headers) + 1):
             cell = ws.cell(row=1, column=col_num)
             cell.fill = header_fill
             cell.font = header_font
             cell.border = border_thin
             
-        # Format Data Row & Rupiah
         for row_idx, row in enumerate(df.itertuples(index=False, name=None), start=2):
             ws.append(row)
             for col_num in range(1, len(row) + 1):
@@ -577,7 +575,6 @@ def db_export_excel(branch_id: int):
                     if isinstance(cell.value, (int, float)):
                         cell.number_format = '"Rp"#,##0'
                         
-        # Auto Column Width
         for col in ws.columns:
             max_len = max(len(str(cell.value or '')) for cell in col)
             ws.column_dimensions[get_column_letter(col[0].column)].width = max(max_len + 4, 15)
@@ -608,7 +605,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if role == 'owner':
         keyboard.append([InlineKeyboardButton("👑 Master Konsolidasi 250+ Cabang", callback_data="menu_master")])
         
-    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite (v12.3)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\nSilakan pilih menu operasional:", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite (v12.4 ULTIMATE)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\nSilakan pilih menu operasional:", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
 
 async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -719,6 +716,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         except: pass
 
+    # FITUR SET ROLE (RBAC)
     if user_text.startswith("set role"):
         if role == 'owner':
             try:
@@ -735,6 +733,28 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_text(f"⚠️ Error memproses RBAC: {e}")
         else:
             await update.message.reply_text("⛔ Hanya Owner yang bisa mengatur RBAC.")
+        return
+
+    # FITUR REMOVE USER / HAPUS AKSES KASIR
+    if user_text.startswith("remove user") or user_text.startswith("hapus user"):
+        if role == 'owner':
+            try:
+                match = re.search(r'(?:remove|hapus)\s+user\s+(\d+)', user_text)
+                if match:
+                    target_id = int(match.group(1))
+                    conn = get_db_connection()
+                    cur = conn.cursor()
+                    cur.execute("DELETE FROM users WHERE telegram_id = %s;", (target_id,))
+                    conn.commit()
+                    cur.close()
+                    conn.close()
+                    await update.message.reply_text(f"✅ **USER BERHASIL DIHAPUS**\n• User ID `{target_id}` telah dicabut aksesnya dari sistem.", parse_mode="Markdown")
+                else:
+                    await update.message.reply_text("⚠️ Format salah. Contoh: `remove user 11223344`", parse_mode="Markdown")
+            except Exception as e:
+                await update.message.reply_text(f"⚠️ Error menghapus user: {e}")
+        else:
+            await update.message.reply_text("⛔ Hanya Owner yang bisa menghapus user.")
         return
 
     if "tambah keranjang" in user_text or "masuk keranjang" in user_text:
@@ -817,7 +837,7 @@ def main():
     app.add_handler(MessageHandler(filters.PHOTO | filters.Sticker.ALL, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise v12.3 Berjalan dengan Excel Pro!")
+    logger.info("✅ Bot AZ.KO Enterprise v12.4 ULTIMATE Berjalan!")
     app.run_polling()
 
 if __name__ == "__main__":
