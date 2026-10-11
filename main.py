@@ -70,6 +70,7 @@ def init_db():
     cur.execute("""
         CREATE TABLE IF NOT EXISTS sales_transactions (
             id SERIAL PRIMARY KEY, 
+            telegram_id BIGINT,
             product_name VARCHAR(255) NOT NULL, 
             qty INTEGER NOT NULL, 
             total_revenue NUMERIC(12, 2) NOT NULL, 
@@ -80,16 +81,26 @@ def init_db():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
     """)
+    
+    try:
+        cur.execute("ALTER TABLE sales_transactions ADD COLUMN IF NOT EXISTS telegram_id BIGINT;")
+    except:
+        pass
 
     cur.execute("""
         CREATE TABLE IF NOT EXISTS expenses (
             id SERIAL PRIMARY KEY, 
+            telegram_id BIGINT,
             description TEXT NOT NULL, 
             amount NUMERIC(12, 2) NOT NULL, 
             branch_id INTEGER DEFAULT 1, 
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
     """)
+    try:
+        cur.execute("ALTER TABLE expenses ADD COLUMN IF NOT EXISTS telegram_id BIGINT;")
+    except:
+        pass
 
     cur.execute("""
         CREATE TABLE IF NOT EXISTS purchases (
@@ -150,7 +161,7 @@ def log_audit(telegram_id: int, action: str, details: str, branch_id: int = None
     cur.close()
     conn.close()
 
-# --- 4. TOOL DATABASE & APPROVAL WORKFLOW ---
+# --- 4. TOOL DATABASE & SCORECARD ---
 def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: float, hpp: float, stok: int):
     if price < hpp:
         return f"❌ **MARGIN SAFETY ERROR**: Harga jual (Rp {price:,.0f}) tidak boleh lebih rendah dari modal/HPP (Rp {hpp:,.0f})!"
@@ -195,8 +206,8 @@ def db_record_sale(telegram_id: int, branch_id: int, product_name: str, qty: int
     total_hpp = float(hpp) * qty
 
     cur.execute("UPDATE products_enterprise SET stok = stok - %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (qty, product_name, branch_id))
-    cur.execute("INSERT INTO sales_transactions (product_name, qty, total_revenue, total_hpp, tax, discount, branch_id) VALUES (%s, %s, %s, %s, %s, %s, %s);", 
-                (product_name, qty, total_rev, total_hpp, tax_amount, disc_amount, branch_id))
+    cur.execute("INSERT INTO sales_transactions (telegram_id, product_name, qty, total_revenue, total_hpp, tax, discount, branch_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s);", 
+                (telegram_id, product_name, qty, total_rev, total_hpp, tax_amount, disc_amount, branch_id))
     conn.commit()
     
     sisa_stok = stok - qty
@@ -206,7 +217,7 @@ def db_record_sale(telegram_id: int, branch_id: int, product_name: str, qty: int
     conn.close()
     
     log_audit(telegram_id, "RECORD_SALE", f"Terjual {qty}x {product_name} (Omset: Rp {total_rev:,.0f})", branch_id)
-    return f"✅ Berhasil mencatat penjualan {qty}x {product_name}.\n• Subtotal: Rp {base_rev:,.0f}\n• Diskon ({discount_pct}%): -Rp {disc_amount:,.0f}\n• Pajak PPN (11%): Rp {tax_amount:,.0f}\n• **Total Omset Bersih: Rp {total_rev:,.0f}**{alert_msg}"
+    return f"✅ Berhasil mencatat penjualan {qty}x {product_name}.\n• Kasir ID: `{telegram_id}`\n• Subtotal: Rp {base_rev:,.0f}\n• Diskon ({discount_pct}%): -Rp {disc_amount:,.0f}\n• Pajak PPN (11%): Rp {tax_amount:,.0f}\n• **Total Omset Bersih: Rp {total_rev:,.0f}**{alert_msg}"
 
 def request_approval_for_void(telegram_id: int, branch_id: int):
     conn = get_db_connection()
@@ -256,7 +267,7 @@ def execute_approved_void(approval_id: int):
 def request_approval_for_expense(telegram_id: int, branch_id: int, description: str, amount: float):
     conn = get_db_connection()
     cur = conn.cursor()
-    action_data = json.dumps({"description": description, "amount": amount})
+    action_data = json.dumps({"description": description, "amount": amount, "telegram_id": telegram_id})
     cur.execute("INSERT INTO pending_approvals (requester_id, branch_id, action_type, action_data) VALUES (%s, %s, 'ADD_EXPENSE', %s) RETURNING id;", 
                 (telegram_id, branch_id, action_data))
     approval_id = cur.fetchone()[0]
@@ -279,8 +290,9 @@ def execute_approved_expense(approval_id: int):
     branch_id = row[1]
     desc = data["description"]
     amount = data["amount"]
+    tg_id = data.get("telegram_id")
     
-    cur.execute("INSERT INTO expenses (description, amount, branch_id) VALUES (%s, %s, %s);", (desc, amount, branch_id))
+    cur.execute("INSERT INTO expenses (telegram_id, description, amount, branch_id) VALUES (%s, %s, %s, %s);", (tg_id, desc, amount, branch_id))
     cur.execute("UPDATE pending_approvals SET status = 'APPROVED' WHERE id = %s;", (approval_id,))
     conn.commit()
     cur.close()
@@ -328,6 +340,24 @@ def db_manage_shift(telegram_id: int, branch_id: int, action: str, cash_amount: 
         cur.close()
         conn.close()
 
+def db_get_staff_scorecard(branch_id: int):
+    conn = get_db_connection()
+    df_score = pd.read_sql_query("""
+        SELECT telegram_id, COUNT(id) as total_transaksi, SUM(total_revenue) as total_omset 
+        FROM sales_transactions WHERE branch_id = %s GROUP BY telegram_id;
+    """, conn, params=(branch_id,))
+    conn.close()
+
+    if df_score.empty:
+        return "👤 Belum ada data catatan transaksi staf/kasir di cabang ini."
+    
+    res = f"🏆 **RAPOR KINERJA KASIR (Staff Scorecard - Cabang {branch_id}):**\n\n"
+    for _, row in df_score.iterrows():
+        res += f"• **Kasir ID**: `{int(row['telegram_id'])}`\n"
+        res += f"  - Total Transaksi: `{int(row['total_transaksi'])} nota`\n"
+        res += f"  - Kontribusi Omset: `Rp {float(row['total_omset']):,.0f}`\n\n"
+    return res
+
 def db_backup_database(telegram_id: int):
     conn = get_db_connection()
     cur = conn.cursor()
@@ -335,7 +365,7 @@ def db_backup_database(telegram_id: int):
     tables = ["branches", "users", "products_enterprise", "sales_transactions", "expenses", "purchases", "shifts", "pending_approvals", "audit_logs"]
     
     with open(backup_filename, "w", encoding="utf-8") as f:
-        f.write(f"-- BACKUP DATABASE AZ.KO ENTERPRISE v6 --\n\n")
+        f.write(f"-- BACKUP DATABASE AZ.KO ENTERPRISE v7 --\n\n")
         for table in tables:
             try:
                 cur.execute(f"SELECT * FROM {table};")
@@ -411,24 +441,24 @@ def db_get_sales_analytics(branch_id: int):
     categories = ['Omset', 'HPP Modal', 'Pajak PPN', 'Pengeluaran', 'Laba Bersih']
     values = [float(total_omset), float(total_hpp), float(total_tax), float(total_expense), float(laba_bersih)]
     ax2.bar(categories, values, color=['green', 'orange', 'purple', 'red', 'blue'], edgecolor='black')
-    ax2.set_title('Komparasi Keuangan Pro v6')
+    ax2.set_title('Komparasi Keuangan Pro v7')
     ax2.set_ylabel('Rupiah (Rp)')
     ax2.tick_params(axis='x', rotation=25)
 
     plt.tight_layout()
-    chart_path = 'sales_analytics_prov6.png'
+    chart_path = 'sales_analytics_prov7.png'
     plt.savefig(chart_path)
     plt.close()
 
     summary_text = (
-        f"📊 **LAPORAN KEUANGAN PRO ULTIMATE v6**\n\n"
+        f"📊 **LAPORAN KEUANGAN PRO ULTIMATE v7**\n\n"
         f"• Total Terjual: `{total_terjual} unit`\n"
         f"• Total Omset: `Rp {total_omset:,.0f}`\n"
         f"• Total PPN (11%): `Rp {total_tax:,.0f}`\n"
         f"• Total HPP Modal: `Rp {total_hpp:,.0f}`\n"
         f"• Total Pengeluaran: `Rp {total_expense:,.0f}`\n"
         f"• **Laba Bersih Akhir: Rp {laba_bersih:,.0f}**\n\n"
-        f"🛡️ *Managerial Override Active*: Seluruh transaksi void & pengeluaran besar terproteksi ketat."
+        f"🏆 *Scorecard Active*: Rapor kinerja staf & kasir siap dipantau."
     )
     return summary_text, chart_path
 
@@ -440,9 +470,10 @@ def db_export_excel(branch_id: int):
     df_pur = pd.read_sql_query("SELECT * FROM purchases WHERE branch_id = %s;", conn, params=(branch_id,))
     df_shift = pd.read_sql_query("SELECT * FROM shifts WHERE branch_id = %s;", conn, params=(branch_id,))
     df_app = pd.read_sql_query("SELECT * FROM pending_approvals WHERE branch_id = %s;", conn, params=(branch_id,))
+    df_score = pd.read_sql_query("SELECT telegram_id, COUNT(id) as total_transaksi, SUM(total_revenue) as total_omset FROM sales_transactions WHERE branch_id = %s GROUP BY telegram_id;", conn, params=(branch_id,))
     conn.close()
 
-    excel_path = 'laporan_enterprise_v6.xlsx'
+    excel_path = 'laporan_enterprise_v7.xlsx'
     with pd.ExcelWriter(excel_path, engine='openpyxl') as writer:
         df_sales.to_excel(writer, sheet_name='Penjualan', index=False)
         df_exp.to_excel(writer, sheet_name='Pengeluaran', index=False)
@@ -450,6 +481,7 @@ def db_export_excel(branch_id: int):
         df_pur.to_excel(writer, sheet_name='Pembelian PO', index=False)
         df_shift.to_excel(writer, sheet_name='Shift Kasir', index=False)
         df_app.to_excel(writer, sheet_name='Approval Log', index=False)
+        df_score.to_excel(writer, sheet_name='Rapor Kasir', index=False)
 
     return excel_path
 
@@ -495,7 +527,7 @@ async def daily_financial_broadcast():
     for admin_id in ADMIN_IDS:
         try:
             msg, chart_path = db_get_sales_analytics(1)
-            caption = "🔔 **BROADCAST OTOMATIS: REKAP HARIAN AZ.KO v6**\n\n" + msg
+            caption = "🔔 **BROADCAST OTOMATIS: REKAP HARIAN AZ.KO v7**\n\n" + msg
             if chart_path and os.path.exists(chart_path):
                 with open(chart_path, 'rb') as photo:
                     await telegram_app.bot.send_photo(chat_id=admin_id, photo=photo, caption=caption, parse_mode="Markdown")
@@ -508,7 +540,7 @@ async def post_init(application: Application):
     scheduler = AsyncIOScheduler()
     scheduler.add_job(daily_financial_broadcast, 'cron', hour=21, minute=0)
     scheduler.start()
-    logger.info("✅ APScheduler v6 berhasil dimulai!")
+    logger.info("✅ APScheduler v7 berhasil dimulai!")
 
 # --- 7. TELEGRAM HANDLERS & APPROVAL CALLBACK ---
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -527,27 +559,28 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         system_prompt = f"""
-        Anda adalah AZ.KO, Virtual Chief Operating Officer (COO) Enterprise v6 dengan sistem Managerial Approval. Role user: '{role}', Cabang aktif: {branch_id}.
+        Anda adalah AZ.KO, Virtual Chief Operating Officer (COO) Enterprise v7 dengan Staff Performance Scorecard. Role user: '{role}', Cabang aktif: {branch_id}.
         Analisis pesan user dan balas HANYA dengan format JSON valid murni tanpa teks lain.
         Fungsi yang tersedia:
         1. db_add_product (params: product_name, price, hpp, stok) -> Tambah produk
         2. db_record_sale (params: product_name, qty, discount_pct, use_tax) -> Catat penjualan
-        3. db_void_last_sale (params: kosong {{}}) -> Ajukan pembatalan transaksi terakhir untuk disetujui Owner
-        4. db_add_expense (params: description, amount) -> Catat pengeluaran (jika > 100000 akan meminta approval Owner)
-        5. db_add_purchase (params: supplier_name, product_name, qty, total_cost) -> Kulakan stok dari supplier
-        6. db_manage_shift (params: action, cash_amount) -> Buka/tutup shift kasir (action: 'OPEN' atau 'CLOSE')
-        7. db_backup_database (params: kosong {{}}) -> Buat dan unduh file cadangan database SQL
-        8. db_switch_branch (params: branch_id) -> Pindah cabang (1 untuk Pusat, 2 untuk Lahat)
-        9. db_get_stock_status (params: kosong {{}}) -> Cek stok & AI Forecasting
-        10. db_get_sales_analytics (params: kosong {{}}) -> Analisis keuangan & grafik pro v6
-        11. db_export_excel (params: kosong {{}}) -> Ekspor laporan lengkap Excel v6
-        12. db_get_audit_logs (params: kosong {{}}) -> Lihat audit log
-        13. chat (params: reply) -> Tanya jawab umum
+        3. db_void_last_sale (params: kosong {{}}) -> Ajukan void transaksi terakhir
+        4. db_add_expense (params: description, amount) -> Catat pengeluaran (jika > 100000 minta approval Owner)
+        5. db_add_purchase (params: supplier_name, product_name, qty, total_cost) -> Kulakan stok
+        6. db_manage_shift (params: action, cash_amount) -> Buka/tutup shift kasir
+        7. db_get_staff_scorecard (params: kosong {{}}) -> Lihat rapor kinerja kasir / staf
+        8. db_backup_database (params: kosong {{}}) -> Buat file backup database SQL
+        9. db_switch_branch (params: branch_id) -> Pindah cabang (1 atau 2)
+        10. db_get_stock_status (params: kosong {{}}) -> Cek stok & AI Forecasting
+        11. db_get_sales_analytics (params: kosong {{}}) -> Analisis keuangan & grafik pro v7
+        12. db_export_excel (params: kosong {{}}) -> Ekspor laporan lengkap Excel v7 (lengkap dengan sheet Rapor Kasir)
+        13. db_get_audit_logs (params: kosong {{}}) -> Lihat audit log
+        14. chat (params: reply) -> Tanya jawab umum
         
         CONTOH FORMAT JSON:
-        {{"action": "db_void_last_sale", "params": {{}}}}
+        {{"action": "db_get_staff_scorecard", "params": {{}}}}
         Atau
-        {{"action": "db_add_expense", "params": {{"description": "Beli Bahan Baku", "amount": 250000}}}}
+        {{"action": "db_record_sale", "params": {{"product_name": "Kopi Susu", "qty": 1, "discount_pct": 0, "use_tax": true}}}}
         """
 
         ai_response_text = generate_with_fallback(system_prompt, user_text)
@@ -566,7 +599,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_text(approval_id)
                 return
             
-            # Kirim tombol approval ke ADMIN_IDS
             keyboard = [
                 [
                     InlineKeyboardButton("✅ Setujui Void", callback_data=f"app_void_{approval_id}"),
@@ -581,7 +613,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     reply_markup=reply_markup,
                     parse_mode="Markdown"
                 )
-            await update.message.reply_text("⏳ Permintaan pembatalan transaksi (*void*) telah dikirim ke Manager/Owner untuk mendapatkan persetujuan.")
+            await update.message.reply_text("⏳ Permintaan pembatalan transaksi (*void*) telah dikirim ke Manager/Owner.")
             return
 
         elif action == "db_add_expense":
@@ -599,18 +631,23 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 for admin_id in ADMIN_IDS:
                     await context.bot.send_message(
                         chat_id=admin_id,
-                        text=f"⚠️ **PERSETUJUAN PENGELUARAN BESAR**\n• Cabang: {branch_id}\n• Keterangan: {desc}\n• Jumlah: Rp {amount:,.0f}\n\nMohon otorisasi:",
+                        text=f"⚠️ **PERSETUJUAN PENGELUARAN BESAR**\n• Cabang: {branch_id}\n• Kasir ID: `{user_id}`\n• Keterangan: {desc}\n• Jumlah: Rp {amount:,.0f}\n\nMohon otorisasi:",
                         reply_markup=reply_markup,
                         parse_mode="Markdown"
                     )
-                await update.message.reply_text(f"⏳ Pengeluaran di atas Rp 100.000 memerlukan persetujuan Owner. Permintaan telah dikirim.")
+                await update.message.reply_text(f"⏳ Pengeluaran di atas Rp 100.000 memerlukan persetujuan Owner.")
                 return
             else:
-                msg = db_add_expense(user_id, branch_id, desc, amount)
-                await update.message.reply_text(msg)
+                conn = get_db_connection()
+                cur = conn.cursor()
+                cur.execute("INSERT INTO expenses (telegram_id, description, amount, branch_id) VALUES (%s, %s, %s, %s);", (user_id, desc, amount, branch_id))
+                conn.commit()
+                cur.close()
+                conn.close()
+                await update.message.reply_text(f"✅ Berhasil mencatat pengeluaran:\n• Keterangan: {desc}\n• Jumlah: Rp {amount:,.0f}")
                 return
 
-        if action in ["db_add_product", "db_get_sales_analytics", "db_export_excel", "db_backup_database", "db_get_audit_logs"] and role not in ['owner', 'manager']:
+        if action in ["db_add_product", "db_get_sales_analytics", "db_export_excel", "db_backup_database", "db_get_audit_logs", "db_get_staff_scorecard"] and role not in ['owner', 'manager']:
             await update.message.reply_text("⛔ **Akses Ditolak**: Perintah ini memerlukan hak akses tingkat Manager atau Owner.")
             return
 
@@ -625,6 +662,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(msg, parse_mode="Markdown")
         elif action == "db_manage_shift":
             msg = db_manage_shift(user_id, branch_id, args.get("action", "OPEN"), float(args.get("cash_amount", 0)))
+            await update.message.reply_text(msg, parse_mode="Markdown")
+        elif action == "db_get_staff_scorecard":
+            msg = db_get_staff_scorecard(branch_id)
             await update.message.reply_text(msg, parse_mode="Markdown")
         elif action == "db_backup_database":
             backup_file = db_backup_database(user_id)
@@ -651,7 +691,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             excel_path = db_export_excel(branch_id)
             if os.path.exists(excel_path):
                 with open(excel_path, 'rb') as doc:
-                    await update.message.reply_document(document=InputFile(doc, filename="Laporan_Enterprise_v6.xlsx"), caption="📁 Laporan Enterprise v6 lengkap siap diarsipkan, Bos!")
+                    await update.message.reply_document(document=InputFile(doc, filename="Laporan_Enterprise_v7.xlsx"), caption="📁 Laporan Enterprise v7 lengkap dengan Rapor Kasir siap diarsipkan, Bos!")
             else:
                 await update.message.reply_text("❌ Gagal menghasilkan file Excel.")
         elif action == "db_get_audit_logs":
@@ -661,7 +701,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             msg = args.get("reply", "Perintah diterima, Bos.")
             await update.message.reply_text(msg)
         else:
-            await update.message.reply_text("Perintah tidak dikenali oleh sistem enterprise v6.")
+            await update.message.reply_text("Perintah tidak dikenali oleh sistem enterprise v7.")
 
     except Exception as fatal_err:
         logger.error(f"SISTEM ERROR: {fatal_err}")
@@ -673,8 +713,8 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
     data = query.data
     
     parts = data.split("_")
-    action_status = parts[0] # app atau rej
-    target_type = parts[1]   # void atau exp
+    action_status = parts[0]
+    target_type = parts[1]
     approval_id = int(parts[2])
     
     if action_status == "app":
@@ -694,7 +734,7 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         await query.edit_message_text(text="❌ **DITOLAK OLEH OWNER**\nPermintaan telah dibatalkan.", parse_mode="Markdown")
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("🤖 **AZ.KO Enterprise Pro Ultimate v6 Active**\n\nFitur lengkap: Managerial Approval Workflow (Void & Pengeluaran Besar), Cloud Backup, PPN 11%, Shift Kasir, Grafik, & Analytics.")
+    await update.message.reply_text("🤖 **AZ.KO Enterprise Pro Ultimate v7 Active**\n\nFitur lengkap: Staff Performance Scorecard, Managerial Approval, Cloud Backup, PPN 11%, Shift Kasir, Grafik, & Analytics.")
 
 # --- 8. MAIN RUNNER ---
 def main():
@@ -712,7 +752,7 @@ def main():
     app.add_handler(CallbackQueryHandler(button_callback_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise Ultimate v6 Berjalan Stabil!")
+    logger.info("✅ Bot AZ.KO Enterprise Ultimate v7 Berjalan Stabil!")
     app.run_polling()
 
 if __name__ == "__main__":
