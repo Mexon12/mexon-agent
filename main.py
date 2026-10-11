@@ -40,7 +40,6 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
 genai.configure(api_key=GEMINI_API_KEY)
-telegram_app = None
 
 USER_CARTS = {}
 USER_LAST_ACTION = {}
@@ -210,7 +209,7 @@ def db_get_master_consolidation():
     df_exp_all = pd.read_sql_query("SELECT amount, branch_id FROM expenses;", conn)
     conn.close()
 
-    res = "👑 **MASTER CONSOLIDATED DASHBOARD (v12.1)**\n\n"
+    res = "👑 **MASTER CONSOLIDATED DASHBOARD**\n\n"
     grand_omset = 0
     grand_expense = 0
     grand_net = 0
@@ -322,7 +321,7 @@ def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False):
     conn = get_db_connection()
     cur = conn.cursor()
     cart_items = USER_CARTS[telegram_id]
-    summary_msg = "🧾 **STRUK TRANSAKSI (LITE AI v12.1)**\n\n"
+    summary_msg = "🧾 **STRUK TRANSAKSI**\n\n"
     grand_total_rev = 0
     low_stock_alerts = []
 
@@ -438,6 +437,74 @@ def execute_approved_expense(approval_id: int):
     conn.close()
     return True, f"Pengeluaran '{desc}' sebesar Rp {amount:,.0f} disetujui & dicatat."
 
+def db_get_predictive_cashflow(branch_id: int):
+    conn = get_db_connection()
+    df_sales = pd.read_sql_query("SELECT total_revenue, total_hpp, tax FROM sales_transactions WHERE branch_id = %s AND status = 'ACTIVE';", conn, params=(branch_id,))
+    df_exp = pd.read_sql_query("SELECT amount FROM expenses WHERE branch_id = %s;", conn, params=(branch_id,))
+    conn.close()
+    if df_sales.empty:
+        return f"🔮 **AI PREDICTIVE CASH FLOW (Cabang {branch_id})**: Belum cukup data."
+    total_omset = df_sales['total_revenue'].sum()
+    total_hpp = df_sales['total_hpp'].sum()
+    total_tax = df_sales['tax'].sum() if 'tax' in df_sales.columns else 0
+    net_inflow = total_omset - total_hpp - total_tax
+    total_expense = df_exp['amount'].sum() if not df_exp.empty else 0
+    projected_net = net_inflow - total_expense
+    status = "🟢 Sehat & Surplus" if projected_net >= 0 else "🔴 Defisit / Perlu Perhatian"
+    return f"🔮 **AI PREDICTIVE CASH FLOW**:\n• Omset Bersih: `Rp {total_omset:,.0f}`\n• Pengeluaran: `Rp {total_expense:,.0f}`\n• Proyeksi Net: `Rp {projected_net:,.0f}`\n• Status: **{status}**"
+
+def db_get_staff_scorecard(branch_id: int):
+    conn = get_db_connection()
+    df_score = pd.read_sql_query("SELECT telegram_id, COUNT(id) as total_transaksi, SUM(total_revenue) as total_omset FROM sales_transactions WHERE branch_id = %s AND status = 'ACTIVE' GROUP BY telegram_id;", conn, params=(branch_id,))
+    conn.close()
+    if df_score.empty:
+        return "👤 Belum ada data transaksi staf."
+    res = f"🏆 **RAPOR KINERJA KASIR (Cabang {branch_id}):**\n\n"
+    for _, row in df_score.iterrows():
+        tg_id = row['telegram_id']
+        res += f"• Kasir ID `{int(tg_id) if pd.notna(tg_id) else 'Sistem'}`:\n  - {int(row['total_transaksi'])} nota | Rp {float(row['total_omset']):,.0f}\n\n"
+    return res
+
+def db_get_sales_analytics(branch_id: int):
+    conn = get_db_connection()
+    df_sales = pd.read_sql_query("SELECT product_name, qty, total_revenue, total_hpp, tax FROM sales_transactions WHERE branch_id = %s AND status = 'ACTIVE';", conn, params=(branch_id,))
+    df_exp = pd.read_sql_query("SELECT amount FROM expenses WHERE branch_id = %s;", conn, params=(branch_id,))
+    conn.close()
+
+    if df_sales.empty:
+        return "Belum ada data transaksi aktif.", None
+
+    total_omset = df_sales['total_revenue'].sum()
+    total_hpp = df_sales['total_hpp'].sum()
+    total_tax = df_sales['tax'].sum() if 'tax' in df_sales.columns else 0
+    total_laba_kotor = total_omset - total_hpp - total_tax
+    total_expense = df_exp['amount'].sum() if not df_exp.empty else 0
+    laba_bersih = total_laba_kotor - total_expense
+    total_terjual = df_sales['qty'].sum()
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 5))
+    product_summary = df_sales.groupby('product_name')['qty'].sum()
+    product_summary.plot(kind='bar', ax=ax1, color='skyblue', edgecolor='black')
+    ax1.set_title(f'Qty Terjual (Cabang {branch_id})')
+
+    categories = ['Omset', 'HPP Modal', 'Pajak', 'Pengeluaran', 'Laba']
+    values = [float(total_omset), float(total_hpp), float(total_tax), float(total_expense), float(laba_bersih)]
+    ax2.bar(categories, values, color=['green', 'orange', 'purple', 'red', 'blue'], edgecolor='black')
+    ax2.set_title('Komparasi Keuangan')
+    plt.tight_layout()
+    chart_path = 'sales_analytics_chart.png'
+    plt.savefig(chart_path)
+    plt.close()
+
+    summary_text = (
+        f"📊 **LAPORAN KEUANGAN LENGKAP**\n\n"
+        f"• Total Terjual: `{total_terjual} unit`\n"
+        f"• Total Omset: `Rp {total_omset:,.0f}`\n"
+        f"• Total Pengeluaran: `Rp {total_expense:,.0f}`\n"
+        f"• **Laba Bersih: Rp {laba_bersih:,.0f}**"
+    )
+    return summary_text, chart_path
+
 def db_generate_gtts_audio(branch_id: int):
     conn = get_db_connection()
     df_sales = pd.read_sql_query("SELECT SUM(total_revenue) as omset, SUM(qty) as qty FROM sales_transactions WHERE branch_id = %s AND status = 'ACTIVE';", conn, params=(branch_id,))
@@ -452,6 +519,7 @@ def db_generate_gtts_audio(branch_id: int):
     tts.save(audio_filename)
     return audio_filename, script_text
 
+# --- EXCEL PRO RESTORED ---
 def db_export_excel(branch_id: int):
     conn = get_db_connection()
     df_sales = pd.read_sql_query("SELECT * FROM sales_transactions WHERE branch_id = %s;", conn, params=(branch_id,))
@@ -459,21 +527,61 @@ def db_export_excel(branch_id: int):
     df_prod = pd.read_sql_query("SELECT * FROM products_enterprise WHERE branch_id = %s;", conn, params=(branch_id,))
     df_pur = pd.read_sql_query("SELECT * FROM purchases WHERE branch_id = %s;", conn, params=(branch_id,))
     df_shift = pd.read_sql_query("SELECT * FROM shifts WHERE branch_id = %s;", conn, params=(branch_id,))
+    df_app = pd.read_sql_query("SELECT * FROM pending_approvals WHERE branch_id = %s;", conn, params=(branch_id,))
+    df_score = pd.read_sql_query("SELECT telegram_id, COUNT(id) as total_transaksi, SUM(total_revenue) as total_omset FROM sales_transactions WHERE branch_id = %s GROUP BY telegram_id;", conn, params=(branch_id,))
     conn.close()
 
-    excel_path = 'laporan_enterprise_v12.xlsx'
+    excel_path = 'Laporan_Enterprise_Pro.xlsx'
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
 
-    sheets = {'Penjualan': df_sales, 'Pengeluaran': df_exp, 'Stok': df_prod, 'Pembelian': df_pur, 'Shift': df_shift}
-    for name, df in sheets.items():
-        ws = wb.create_sheet(title=name)
+    sheets_data = {
+        'Penjualan (Audit)': df_sales, 
+        'Pengeluaran': df_exp, 
+        'Stok Produk': df_prod,
+        'Pembelian PO': df_pur,
+        'Shift Kasir': df_shift,
+        'Approval Log': df_app,
+        'Rapor Kasir': df_score
+    }
+    
+    header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    border_thin = Border(left=Side(style='thin', color='D9D9D9'), right=Side(style='thin', color='D9D9D9'), top=Side(style='thin', color='D9D9D9'), bottom=Side(style='thin', color='D9D9D9'))
+
+    for sheet_name, df in sheets_data.items():
+        ws = wb.create_sheet(title=sheet_name)
+        ws.views.sheetView[0].showGridLines = True
         if df.empty:
             ws.append(["Belum ada data."])
             continue
-        ws.append(list(df.columns))
-        for row in df.itertuples(index=False, name=None):
+            
+        headers = list(df.columns)
+        ws.append(headers)
+        
+        # Format Header
+        for col_num in range(1, len(headers) + 1):
+            cell = ws.cell(row=1, column=col_num)
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.border = border_thin
+            
+        # Format Data Row & Rupiah
+        for row_idx, row in enumerate(df.itertuples(index=False, name=None), start=2):
             ws.append(row)
+            for col_num in range(1, len(row) + 1):
+                cell = ws.cell(row=row_idx, column=col_num)
+                cell.border = border_thin
+                col_name = str(headers[col_num - 1]).lower()
+                if any(k in col_name for k in ['price', 'hpp', 'revenue', 'amount', 'omset', 'cost', 'cash', 'tax', 'discount']):
+                    if isinstance(cell.value, (int, float)):
+                        cell.number_format = '"Rp"#,##0'
+                        
+        # Auto Column Width
+        for col in ws.columns:
+            max_len = max(len(str(cell.value or '')) for cell in col)
+            ws.column_dimensions[get_column_letter(col[0].column)].width = max(max_len + 4, 15)
+
     wb.save(excel_path)
     return excel_path
 
@@ -493,13 +601,14 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     role, branch_id = get_user_context(user_id)
     
     keyboard = [
-        [InlineKeyboardButton("📊 Laporan", callback_data="menu_analytics"), InlineKeyboardButton("📦 Stok", callback_data="menu_stock")],
-        [InlineKeyboardButton("📁 Unduh Excel", callback_data="menu_excel"), InlineKeyboardButton("🎙️ Voice Briefing", callback_data="menu_voice")],
+        [InlineKeyboardButton("📊 Laporan Keuangan", callback_data="menu_analytics"), InlineKeyboardButton("📦 Cek Stok", callback_data="menu_stock")],
+        [InlineKeyboardButton("📁 Unduh Excel Pro", callback_data="menu_excel"), InlineKeyboardButton("🔮 Prediksi Cash Flow", callback_data="menu_cashflow")],
+        [InlineKeyboardButton("🎙️ Voice Briefing", callback_data="menu_voice"), InlineKeyboardButton("🏆 Rapor Kasir", callback_data="menu_scorecard")],
     ]
     if role == 'owner':
-        keyboard.append([InlineKeyboardButton("👑 Master Konsolidasi", callback_data="menu_master")])
+        keyboard.append([InlineKeyboardButton("👑 Master Konsolidasi 250+ Cabang", callback_data="menu_master")])
         
-    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite (Lite AI Engine)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite (v12.3)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\nSilakan pilih menu operasional:", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
 
 async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -508,7 +617,14 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
     role, branch_id = get_user_context(user_id)
     data = query.data
 
-    if data == "menu_stock":
+    if data == "menu_analytics":
+        msg, chart_path = db_get_sales_analytics(branch_id)
+        if chart_path and os.path.exists(chart_path):
+            with open(chart_path, 'rb') as photo:
+                await query.message.reply_photo(photo=photo, caption=msg, parse_mode="Markdown")
+        else:
+            await query.message.reply_text(msg)
+    elif data == "menu_stock":
         conn = get_db_connection()
         cur = conn.cursor()
         cur.execute("SELECT product_name, stok, price FROM products_enterprise WHERE branch_id = %s;", (branch_id,))
@@ -516,10 +632,14 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
         conn.close()
         res = f"📦 **STOK (Cabang {branch_id}):**\n\n" + "".join([f"• {r[0]}: {r[1]} unit (Rp {float(r[2]):,.0f})\n" for r in rows]) if rows else "Stok kosong."
         await query.message.reply_text(res, parse_mode="Markdown")
+    elif data == "menu_cashflow":
+        await query.message.reply_text(db_get_predictive_cashflow(branch_id), parse_mode="Markdown")
+    elif data == "menu_scorecard":
+        await query.message.reply_text(db_get_staff_scorecard(branch_id), parse_mode="Markdown")
     elif data == "menu_excel":
         path = db_export_excel(branch_id)
         with open(path, 'rb') as doc:
-            await query.message.reply_document(document=InputFile(doc, filename="Laporan_Enterprise.xlsx"), caption="📁 Excel siap!")
+            await query.message.reply_document(document=InputFile(doc, filename="Laporan_Enterprise_Pro.xlsx"), caption="📁 Excel Pro siap!")
     elif data == "menu_voice":
         audio, text = db_generate_gtts_audio(branch_id)
         if os.path.exists(audio):
@@ -548,13 +668,12 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message.sticker: return
 
     role, branch_id = get_user_context(user_id)
-    await update.message.reply_text("📸 **OCR Vision Scanner**: Menganalisa struk/nota menggunakan Lite AI...")
+    await update.message.reply_text("📸 **OCR Vision Scanner**: Menganalisa struk/nota...")
 
     try:
         photo_file = await update.message.photo[-1].get_file()
         photo_bytes = await photo_file.download_as_bytearray()
         
-        # MURNI MENGGUNAKAN gemini-3.5-flash-lite SESUAI REQUEST
         vision_model = genai.GenerativeModel("gemini-3.5-flash-lite")
         prompt = "Analisis gambar nota ini. Balas HANYA JSON: {\"invoice_no\": \"nomor\", \"description\": \"keterangan toko\", \"amount\": angka_total_tanpa_titik}"
         response = vision_model.generate_content([prompt, {"mime_type": "image/jpeg", "data": bytes(photo_bytes)}])
@@ -576,12 +695,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_text = full_text.lower()
     role, branch_id = get_user_context(user_id)
 
-    # 1. VOID TRANSAKSI
     if "batalkan" in user_text or "void" in user_text:
         await update.message.reply_text(db_void_last_sale_direct(user_id, branch_id), parse_mode="Markdown")
         return
 
-    # 2. SHIFT (BUKA / TUTUP)
     if "buka shift" in user_text:
         nums = re.findall(r'\d+', user_text.replace('.', '').replace(',', ''))
         await update.message.reply_text(db_manage_shift(user_id, branch_id, "OPEN", float(nums[0]) if nums else 0), parse_mode="Markdown")
@@ -592,7 +709,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(db_manage_shift(user_id, branch_id, "CLOSE", float(nums[0]) if nums else 0), parse_mode="Markdown")
         return
 
-    # 3. TAMBAH PRODUK BARU
     if "tambah produk" in user_text or "buat produk" in user_text:
         try:
             nums = [float(n.replace('.', '').replace(',', '')) for n in re.findall(r'\d+(?:[.,]\d+)?', user_text)]
@@ -603,23 +719,24 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         except: pass
 
-    # 4. RBAC (SET ROLE)
     if user_text.startswith("set role"):
         if role == 'owner':
             try:
-                parts = full_text.split()
-                target_id = int(parts[2])
-                new_role = parts[3].lower()
-                b_id = int(parts[4])
-                msg = db_set_user_role_branch(user_id, target_id, new_role, b_id)
-                await update.message.reply_text(msg, parse_mode="Markdown")
+                match = re.search(r'set role\s+(\d+)\s+([a-zA-Z]+)\s+(\d+)', user_text)
+                if match:
+                    target_id = int(match.group(1))
+                    new_role = match.group(2).lower()
+                    b_id = int(match.group(3))
+                    msg = db_set_user_role_branch(user_id, target_id, new_role, b_id)
+                    await update.message.reply_text(msg, parse_mode="Markdown")
+                else:
+                    await update.message.reply_text("⚠️ Format salah. Contoh: `set role 11223344 cashier 2`", parse_mode="Markdown")
             except Exception as e:
-                await update.message.reply_text("⚠️ Format salah. Contoh: `set role 11223344 cashier 2`", parse_mode="Markdown")
+                await update.message.reply_text(f"⚠️ Error memproses RBAC: {e}")
         else:
             await update.message.reply_text("⛔ Hanya Owner yang bisa mengatur RBAC.")
         return
 
-    # 5. CART ENGINE
     if "tambah keranjang" in user_text or "masuk keranjang" in user_text:
         try:
             msgs = []
@@ -635,13 +752,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(f"❌ Error keranjang: {e}")
             return
 
-    # 6. CHECKOUT KERANJANG
     if "checkout" in user_text or "bayar keranjang" in user_text:
         use_tax = "pajak" in user_text or "ppn" in user_text
         await update.message.reply_text(cart_checkout(user_id, branch_id, use_tax=use_tax), parse_mode="Markdown")
         return
 
-    # 7. PEMBELIAN PO
     if "pembelian" in user_text or "supplier" in user_text:
         try:
             nums = re.findall(r'\d+', user_text.replace('.', '').replace(',', ''))
@@ -652,7 +767,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         except: pass
 
-    # 8. PENGELUARAN & APPROVAL
     if any(w in user_text for w in ["catat", "pengeluaran", "beli", "bayar"]) and not "keranjang" in user_text:
         try:
             nums = re.findall(r'\d+', user_text.replace('.', '').replace(',', ''))
@@ -679,13 +793,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
         except: pass
 
-    # 9. AI CHAT FALLBACK MURNI MENGGUNAKAN gemini-3.5-flash-lite
     try:
         model = genai.GenerativeModel("gemini-3.5-flash-lite")
-        res = model.generate_content(f"Kamu adalah AZ.KO CFO v12. Jawab profesional dan ringkas. User bilang: {full_text}")
+        res = model.generate_content(f"Kamu adalah AZ.KO CFO. Jawab ringkas. User: {full_text}")
         await update.message.reply_text(res.text)
     except Exception as e:
-        await update.message.reply_text("Ketik /start untuk membuka menu utama interaktif.")
+        await update.message.reply_text("Ketik /start untuk membuka menu utama.")
 
 # --- 8. MAIN RUNNER ---
 def main():
@@ -704,7 +817,7 @@ def main():
     app.add_handler(MessageHandler(filters.PHOTO | filters.Sticker.ALL, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise v12.1 LITE AI Berjalan!")
+    logger.info("✅ Bot AZ.KO Enterprise v12.3 Berjalan dengan Excel Pro!")
     app.run_polling()
 
 if __name__ == "__main__":
