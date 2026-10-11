@@ -156,7 +156,7 @@ def generate_with_fallback(system_prompt, user_text):
     last_error = None
     for model_name in FALLBACK_MODELS:
         try:
-            logger.info( mencoba menggunakan model Gemini: {model_name})
+            logger.info(f"Mencoba menggunakan model Gemini: {model_name}")
             model = genai.GenerativeModel(
                 model_name=model_name,
                 system_instruction=system_prompt
