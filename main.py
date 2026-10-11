@@ -61,10 +61,8 @@ def init_db():
         );
     """)
 
-    # RESET TOTAL: Menghapus tabel sales_transactions lama yang korup/konflik kolom, lalu buat ulang dari bersih
-    cur.execute("DROP TABLE IF EXISTS sales_transactions CASCADE;")
     cur.execute("""
-        CREATE TABLE sales_transactions (
+        CREATE TABLE IF NOT EXISTS sales_transactions (
             id SERIAL PRIMARY KEY, 
             product_name VARCHAR(255) NOT NULL, 
             qty INTEGER NOT NULL, 
@@ -100,7 +98,7 @@ def log_audit(telegram_id: int, action: str, details: str, branch_id: int = None
     cur.close()
     conn.close()
 
-# --- 4. TOOL DATABASE OPERASIONAL BISNIS ---
+# --- 4. TOOL DATABASE & ANALISIS BISNIS ---
 def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: float, hpp: float, stok: int):
     conn = get_db_connection()
     cur = conn.cursor()
@@ -111,13 +109,12 @@ def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: f
         )
         conn.commit()
         log_audit(telegram_id, "ADD_PRODUCT", f"Menambah produk {product_name} (Jual: {price}, Stok: {stok})", branch_id)
-        msg = f"Berhasil mendaftarkan produk baru:\n- Nama: {product_name}\n- Harga Jual: Rp {price:,.0f}\n- Modal (HPP): Rp {hpp:,.0f}\n- Stok Awal: {stok} unit"
+        return f"Berhasil mendaftarkan produk baru:\n- Nama: {product_name}\n- Harga Jual: Rp {price:,.0f}\n- Modal (HPP): Rp {hpp:,.0f}\n- Stok Awal: {stok} unit"
     except Exception as e:
-        msg = f"Gagal menambah produk ke database: {e}"
+        return f"Gagal menambah produk ke database: {e}"
     finally:
         cur.close()
         conn.close()
-    return msg
 
 def db_record_sale(telegram_id: int, branch_id: int, product_name: str, qty: int):
     conn = get_db_connection()
@@ -157,6 +154,41 @@ def db_get_stock_status(branch_id: int):
     for r in rows: 
         res += f"- {r[0]}\n  Stok: {r[1]} unit | Harga Jual: Rp {float(r[2]):,.0f}\n\n"
     return res
+
+def db_get_sales_analytics(branch_id: int):
+    conn = get_db_connection()
+    df = pd.read_sql_query("SELECT product_name, qty, total_revenue, total_hpp, created_at FROM sales_transactions WHERE branch_id = %s;", conn, params=(branch_id,))
+    conn.close()
+
+    if df.empty:
+        return "Belum ada data transaksi penjualan yang bisa dianalisis untuk cabang ini.", None
+
+    total_omset = df['total_revenue'].sum()
+    total_laba = (df['total_revenue'] - df['total_hpp']).sum()
+    total_terjual = df['qty'].sum()
+
+    # Membuat Grafik Analisis Penjualan
+    plt.figure(figsize=(8, 4))
+    product_summary = df.groupby('product_name')['qty'].sum()
+    product_summary.plot(kind='bar', color='skyblue', edgecolor='black')
+    plt.title('Grafik Penjualan Produk (Qty)')
+    plt.xlabel('Produk')
+    plt.ylabel('Jumlah Terjual')
+    plt.xticks(rotation=45, ha='right')
+    plt.tight_layout()
+    
+    chart_path = 'sales_analytics.png'
+    plt.savefig(chart_path)
+    plt.close()
+
+    summary_text = (
+        f"📊 **LAPORAN ANALISIS KEUANGAN & PENJUALAN**\n\n"
+        f"• Total Produk Terjual: `{total_terjual} unit`\n"
+        f"• Total Omset Pendapatan: `Rp {total_omset:,.0f}`\n"
+        f"• Total Perkiraan Laba Bersih: `Rp {total_laba:,.0f}`\n\n"
+        f"Grafik performa produk di atas telah diringkas untuk Anda, Bos!"
+    )
+    return summary_text, chart_path
 
 def db_add_employee(owner_id: int, new_telegram_id: int, role: str, branch_id: int):
     owner_role, _ = get_user_context(owner_id)
@@ -226,17 +258,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         1. db_add_product (params: product_name, price, hpp, stok) -> Menambah produk baru ke katalog
         2. db_record_sale (params: product_name, qty) -> Mencatat transaksi penjualan barang
         3. db_get_stock_status (params: kosong {}) -> Melihat sisa stok barang di cabang
-        4. db_add_employee (params: new_telegram_id, role, branch_id) -> Mendaftarkan pegawai baru
-        5. chat (params: reply) -> Tanya jawab umum atau sapaan ramah.
+        4. db_get_sales_analytics (params: kosong {}) -> Menganalisis laporan penjualan dan membuat grafik
+        5. db_add_employee (params: new_telegram_id, role, branch_id) -> Mendaftarkan pegawai baru
+        6. chat (params: reply) -> Tanya jawab umum atau sapaan ramah.
         
         CONTOH FORMAT JSON WAJIB:
         {"action": "db_get_stock_status", "params": {}}
         Atau
+        {"action": "db_get_sales_analytics", "params": {}}
+        Atau
         {"action": "db_add_product", "params": {"product_name": "Kopi Susu", "price": 15000, "hpp": 10000, "stok": 50}}
-        Atau
-        {"action": "db_record_sale", "params": {"product_name": "Kopi Susu", "qty": 2}}
-        Atau
-        {"action": "chat", "params": {"reply": "Halo Bos, ada operasional yang bisa saya bantu?"}}
         """
 
         ai_response_text = generate_with_fallback(system_prompt, user_text)
@@ -251,38 +282,49 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
         if action == "db_add_product":
             if role not in ['owner', 'manager']:
-                await update.message.reply_text("Akses Ditolak: Hanya Owner atau Manager yang berhak menambah produk baru.")
+                await update.message.reply_text("Akses Ditolak: Hanya Owner atau Manager yang berhak menambah produk.")
                 return
-            msg = db_add_product(
-                user_id, 
-                branch_id, 
-                args.get("product_name"), 
-                float(args.get("price", 0)), 
-                float(args.get("hpp", 0)), 
-                int(args.get("stok", 0))
-            )
+            msg = db_add_product(user_id, branch_id, args.get("product_name"), float(args.get("price", 0)), float(args.get("hpp", 0)), int(args.get("stok", 0)))
+            await update.message.reply_text(msg)
+            
         elif action == "db_record_sale":
             if role not in ['owner', 'manager', 'cashier']:
-                await update.message.reply_text("Akses Ditolak: Anda tidak memiliki hak akses kasir.")
+                await update.message.reply_text("Akses Ditolak.")
                 return
             msg = db_record_sale(user_id, branch_id, args.get("product_name"), int(args.get("qty", 1)))
+            await update.message.reply_text(msg)
+            
         elif action == "db_get_stock_status":
             msg = db_get_stock_status(branch_id)
+            await update.message.reply_text(msg)
+            
+        elif action == "db_get_sales_analytics":
+            if role not in ['owner', 'manager']:
+                await update.message.reply_text("Akses Ditolak: Hanya Owner atau Manager yang berhak melihat laporan analisis.")
+                return
+            msg, chart_path = db_get_sales_analytics(branch_id)
+            if chart_path and os.path.exists(chart_path):
+                with open(chart_path, 'rb') as photo:
+                    await update.message.reply_photo(photo=photo, caption=msg, parse_mode="Markdown")
+            else:
+                await update.message.reply_text(msg)
+                
         elif action == "db_add_employee":
             msg = db_add_employee(user_id, int(args.get("new_telegram_id")), args.get("role"), int(args.get("branch_id")))
+            await update.message.reply_text(msg)
+            
         elif action == "chat":
             msg = args.get("reply", "Perintah operasional diterima, Bos.")
+            await update.message.reply_text(msg)
         else:
-            msg = "Perintah tidak dikenali oleh sistem enterprise AZ.KO."
-            
-        await update.message.reply_text(msg)
+            await update.message.reply_text("Perintah tidak dikenali oleh sistem enterprise AZ.KO.")
 
     except Exception as fatal_err:
         logger.error(f"SISTEM CRITICAL ERROR: {fatal_err}")
         await update.message.reply_text(f"SYSTEM ERROR:\n{fatal_err}")
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("AZ.KO Enterprise Active\n\nSistem manajemen operasional perusahaan, stok, dan penjualan siap digunakan.")
+    await update.message.reply_text("AZ.KO Enterprise Active (Analytics & Chart Enabled)\n\nSistem manajemen, analisis laporan, dan grafik performa bisnis siap digunakan.")
 
 # --- 7. MAIN RUNNER ---
 def main():
@@ -301,7 +343,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("Bot AZ.KO berhasil berjalan dengan performa stabil!")
+    logger.info("Bot AZ.KO dengan fitur analisis & grafik berhasil berjalan!")
     app.run_polling()
 
 if __name__ == "__main__":
