@@ -1,6 +1,5 @@
 import os
 import logging
-import io
 import psycopg2
 import matplotlib
 matplotlib.use('Agg')
@@ -21,7 +20,8 @@ import google.generativeai as genai
 logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
+# Otomatis menyesuaikan jika kamu memakai nama TELEGRAM_BOT_TOKEN di Railway
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 DATABASE_URL = os.getenv("DATABASE_URL")
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
@@ -291,18 +291,24 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # --- 7. MAIN APPLICATION RUNNER ---
 def main():
-    if not TELEGRAM_TOKEN or not GEMINI_API_KEY or not DATABASE_URL:
-        logger.error("Variabel lingkungan (TELEGRAM_TOKEN, GEMINI_API_KEY, DATABASE_URL) belum lengkap!")
+    # Pengecekan Variabel yang Jauh Lebih Jelas
+    missing_vars = []
+    if not TELEGRAM_TOKEN: missing_vars.append("TELEGRAM_TOKEN / TELEGRAM_BOT_TOKEN")
+    if not GEMINI_API_KEY: missing_vars.append("GEMINI_API_KEY")
+    if not DATABASE_URL: missing_vars.append("DATABASE_URL")
+    
+    if missing_vars:
+        logger.error(f"❌ BOT DIBATALKAN MENYALA! Variabel berikut belum ada di Railway: {', '.join(missing_vars)}")
+        logger.error("Silakan buka tab 'Variables' di Railway dan tambahkan variabel yang kurang di atas.")
         return
         
-    # FIX ERROR: Inisialisasi DB hanya dieksekusi setelah variabel dikonfirmasi aman
     init_db()
     
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("Bot Enterprise berjalan...")
+    logger.info("✅ Semua variabel aman. Bot Enterprise berjalan...")
     app.run_polling()
 
 if __name__ == "__main__":
