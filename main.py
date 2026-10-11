@@ -721,6 +721,32 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             logger.error(f"Interceptor Purchase Error: {e}")
 
+    # --- KEYWORD INTERCEPTOR UNTUK PENGELUARAN (EXPENSE) ---
+    if "pengeluaran" in user_text or "beli" in user_text or "bayar" in user_text or "biaya" in user_text:
+        try:
+            numbers = re.findall(r'\d+', user_text.replace('.', '').replace(',', ''))
+            amount = float(numbers[0]) if numbers else 0
+            desc = user_text.replace("catat", "").replace("pengeluaran", "").replace("beli", "").strip().title()
+            
+            if amount > 100000 and role == 'cashier':
+                approval_id = request_approval_for_expense(user_id, branch_id, desc, amount)
+                keyboard = [[InlineKeyboardButton("✅ Setujui", callback_data=f"app_exp_{approval_id}"), InlineKeyboardButton("❌ Tolak", callback_data=f"rej_exp_{approval_id}")]]
+                for admin_id in ADMIN_IDS:
+                    await context.bot.send_message(chat_id=admin_id, text=f"⚠️ **Persetujuan Pengeluaran**\nCabang {branch_id}: {desc} (Rp {amount:,.0f})", reply_markup=InlineKeyboardMarkup(keyboard))
+                await update.message.reply_text("⏳ Pengeluaran > Rp 100rb memerlukan persetujuan Owner.")
+                return
+            
+            conn = get_db_connection()
+            cur = conn.cursor()
+            cur.execute("INSERT INTO expenses (telegram_id, invoice_no, description, amount, branch_id) VALUES (%s, '-', %s, %s, %s);", (user_id, desc, amount, branch_id))
+            conn.commit()
+            cur.close()
+            conn.close()
+            await update.message.reply_text(f"✅ Pengeluaran dicatat: {desc} (Rp {amount:,.0f})", parse_mode="Markdown")
+            return
+        except Exception as e:
+            logger.error(f"Interceptor Expense Error: {e}")
+
     try:
         system_prompt = f"""
         Anda adalah AZ.KO CFO v10.5. Role: {role}, Cabang: {branch_id}. Balas HANYA JSON valid.
@@ -758,7 +784,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             msg, chart_path = db_get_sales_analytics(branch_id)
             if chart_path and os.path.exists(chart_path):
                 with open(chart_path, 'rb') as photo:
-                    await update.message.reply_photo(photo=photo, caption=msg, parse_mode="Markdown")
+                    await query.message.reply_photo(photo=photo, caption=msg, parse_mode="Markdown")
             else:
                 await update.message.reply_text(msg)
         else:
