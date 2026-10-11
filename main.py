@@ -27,8 +27,8 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 DATABASE_URL = os.getenv("DATABASE_URL")
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
-# Menggunakan model Llama 3 dari Groq yang super cepat dan gratis
-GROQ_MODEL = "llama3-70b-8192"
+# Menggunakan model Groq terbaru yang aktif dan stabil
+GROQ_MODEL = "llama-3.1-70b-versatile"
 
 client_groq = Groq(api_key=GROQ_API_KEY)
 
