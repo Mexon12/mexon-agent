@@ -161,7 +161,7 @@ def log_audit(telegram_id: int, action: str, details: str, branch_id: int = None
     cur.close()
     conn.close()
 
-# --- 4. TOOL DATABASE & SCORECARD ---
+# --- 4. TOOL DATABASE & SCORECARD AMAN ---
 def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: float, hpp: float, stok: int):
     if price < hpp:
         return f"❌ **MARGIN SAFETY ERROR**: Harga jual (Rp {price:,.0f}) tidak boleh lebih rendah dari modal/HPP (Rp {hpp:,.0f})!"
@@ -353,7 +353,13 @@ def db_get_staff_scorecard(branch_id: int):
     
     res = f"🏆 **RAPOR KINERJA KASIR (Staff Scorecard - Cabang {branch_id}):**\n\n"
     for _, row in df_score.iterrows():
-        res += f"• **Kasir ID**: `{int(row['telegram_id'])}`\n"
+        tg_id = row['telegram_id']
+        if pd.isna(tg_id) or not tg_id:
+            tg_id_str = "Sistem / Tanpa ID"
+        else:
+            tg_id_str = str(int(tg_id))
+            
+        res += f"• **Kasir ID**: `{tg_id_str}`\n"
         res += f"  - Total Transaksi: `{int(row['total_transaksi'])} nota`\n"
         res += f"  - Kontribusi Omset: `Rp {float(row['total_omset']):,.0f}`\n\n"
     return res
@@ -365,7 +371,7 @@ def db_backup_database(telegram_id: int):
     tables = ["branches", "users", "products_enterprise", "sales_transactions", "expenses", "purchases", "shifts", "pending_approvals", "audit_logs"]
     
     with open(backup_filename, "w", encoding="utf-8") as f:
-        f.write(f"-- BACKUP DATABASE AZ.KO ENTERPRISE v7 --\n\n")
+        f.write(f"-- BACKUP DATABASE AZ.KO ENTERPRISE v7.1 --\n\n")
         for table in tables:
             try:
                 cur.execute(f"SELECT * FROM {table};")
@@ -441,7 +447,7 @@ def db_get_sales_analytics(branch_id: int):
     categories = ['Omset', 'HPP Modal', 'Pajak PPN', 'Pengeluaran', 'Laba Bersih']
     values = [float(total_omset), float(total_hpp), float(total_tax), float(total_expense), float(laba_bersih)]
     ax2.bar(categories, values, color=['green', 'orange', 'purple', 'red', 'blue'], edgecolor='black')
-    ax2.set_title('Komparasi Keuangan Pro v7')
+    ax2.set_title('Komparasi Keuangan Pro v7.1')
     ax2.set_ylabel('Rupiah (Rp)')
     ax2.tick_params(axis='x', rotation=25)
 
@@ -451,7 +457,7 @@ def db_get_sales_analytics(branch_id: int):
     plt.close()
 
     summary_text = (
-        f"📊 **LAPORAN KEUANGAN PRO ULTIMATE v7**\n\n"
+        f"📊 **LAPORAN KEUANGAN PRO ULTIMATE v7.1**\n\n"
         f"• Total Terjual: `{total_terjual} unit`\n"
         f"• Total Omset: `Rp {total_omset:,.0f}`\n"
         f"• Total PPN (11%): `Rp {total_tax:,.0f}`\n"
@@ -527,7 +533,7 @@ async def daily_financial_broadcast():
     for admin_id in ADMIN_IDS:
         try:
             msg, chart_path = db_get_sales_analytics(1)
-            caption = "🔔 **BROADCAST OTOMATIS: REKAP HARIAN AZ.KO v7**\n\n" + msg
+            caption = "🔔 **BROADCAST OTOMATIS: REKAP HARIAN AZ.KO v7.1**\n\n" + msg
             if chart_path and os.path.exists(chart_path):
                 with open(chart_path, 'rb') as photo:
                     await telegram_app.bot.send_photo(chat_id=admin_id, photo=photo, caption=caption, parse_mode="Markdown")
@@ -540,7 +546,7 @@ async def post_init(application: Application):
     scheduler = AsyncIOScheduler()
     scheduler.add_job(daily_financial_broadcast, 'cron', hour=21, minute=0)
     scheduler.start()
-    logger.info("✅ APScheduler v7 berhasil dimulai!")
+    logger.info("✅ APScheduler v7.1 berhasil dimulai!")
 
 # --- 7. TELEGRAM HANDLERS & APPROVAL CALLBACK ---
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -559,7 +565,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         system_prompt = f"""
-        Anda adalah AZ.KO, Virtual Chief Operating Officer (COO) Enterprise v7 dengan Staff Performance Scorecard. Role user: '{role}', Cabang aktif: {branch_id}.
+        Anda adalah AZ.KO, Virtual Chief Operating Officer (COO) Enterprise v7.1 dengan Staff Performance Scorecard. Role user: '{role}', Cabang aktif: {branch_id}.
         Analisis pesan user dan balas HANYA dengan format JSON valid murni tanpa teks lain.
         Fungsi yang tersedia:
         1. db_add_product (params: product_name, price, hpp, stok) -> Tambah produk
@@ -572,8 +578,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         8. db_backup_database (params: kosong {{}}) -> Buat file backup database SQL
         9. db_switch_branch (params: branch_id) -> Pindah cabang (1 atau 2)
         10. db_get_stock_status (params: kosong {{}}) -> Cek stok & AI Forecasting
-        11. db_get_sales_analytics (params: kosong {{}}) -> Analisis keuangan & grafik pro v7
-        12. db_export_excel (params: kosong {{}}) -> Ekspor laporan lengkap Excel v7 (lengkap dengan sheet Rapor Kasir)
+        11. db_get_sales_analytics (params: kosong {{}}) -> Analisis keuangan & grafik pro v7.1
+        12. db_export_excel (params: kosong {{}}) -> Ekspor laporan lengkap Excel v7.1 (lengkap dengan sheet Rapor Kasir)
         13. db_get_audit_logs (params: kosong {{}}) -> Lihat audit log
         14. chat (params: reply) -> Tanya jawab umum
         
@@ -691,7 +697,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             excel_path = db_export_excel(branch_id)
             if os.path.exists(excel_path):
                 with open(excel_path, 'rb') as doc:
-                    await update.message.reply_document(document=InputFile(doc, filename="Laporan_Enterprise_v7.xlsx"), caption="📁 Laporan Enterprise v7 lengkap dengan Rapor Kasir siap diarsipkan, Bos!")
+                    await update.message.reply_document(document=InputFile(doc, filename="Laporan_Enterprise_v7.xlsx"), caption="📁 Laporan Enterprise v7.1 lengkap dengan Rapor Kasir siap diarsipkan, Bos!")
             else:
                 await update.message.reply_text("❌ Gagal menghasilkan file Excel.")
         elif action == "db_get_audit_logs":
@@ -701,7 +707,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             msg = args.get("reply", "Perintah diterima, Bos.")
             await update.message.reply_text(msg)
         else:
-            await update.message.reply_text("Perintah tidak dikenali oleh sistem enterprise v7.")
+            await update.message.reply_text("Perintah tidak dikenali oleh sistem enterprise v7.1.")
 
     except Exception as fatal_err:
         logger.error(f"SISTEM ERROR: {fatal_err}")
@@ -734,7 +740,7 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         await query.edit_message_text(text="❌ **DITOLAK OLEH OWNER**\nPermintaan telah dibatalkan.", parse_mode="Markdown")
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("🤖 **AZ.KO Enterprise Pro Ultimate v7 Active**\n\nFitur lengkap: Staff Performance Scorecard, Managerial Approval, Cloud Backup, PPN 11%, Shift Kasir, Grafik, & Analytics.")
+    await update.message.reply_text("🤖 **AZ.KO Enterprise Pro Ultimate v7.1 Active**\n\nFitur lengkap: Staff Performance Scorecard (Fixed), Managerial Approval, Cloud Backup, PPN 11%, Shift Kasir, Grafik, & Analytics.")
 
 # --- 8. MAIN RUNNER ---
 def main():
@@ -752,7 +758,7 @@ def main():
     app.add_handler(CallbackQueryHandler(button_callback_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise Ultimate v7 Berjalan Stabil!")
+    logger.info("✅ Bot AZ.KO Enterprise Ultimate v7.1 Berjalan Stabil!")
     app.run_polling()
 
 if __name__ == "__main__":
