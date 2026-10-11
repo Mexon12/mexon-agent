@@ -32,7 +32,6 @@ ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
 genai.configure(api_key=GEMINI_API_KEY)
 
-# Model prioritas dengan sistem auto-fallback
 FALLBACK_MODELS = ["gemini-3.5-flash", "gemini-1.5-flash"]
 
 # --- 2. KONEKSI & INISIALISASI DATABASE BERSIH ---
@@ -44,7 +43,6 @@ def init_db():
     conn.autocommit = True
     cur = conn.cursor()
     
-    # Inisialisasi Tabel Cabang & Pengguna (RBAC)
     cur.execute("CREATE TABLE IF NOT EXISTS branches (id SERIAL PRIMARY KEY, name VARCHAR(255) NOT NULL);")
     cur.execute("INSERT INTO branches (name) SELECT 'Cabang Pusat' WHERE NOT EXISTS (SELECT 1 FROM branches);")
     
@@ -52,7 +50,6 @@ def init_db():
     for admin_id in ADMIN_IDS:
         cur.execute("INSERT INTO users (telegram_id, role, branch_id) VALUES (%s, 'owner', 1) ON CONFLICT (telegram_id) DO NOTHING;", (admin_id,))
 
-    # Inisialisasi Tabel Produk dengan skema standar yang bersih dari konflik kolom
     cur.execute("""
         CREATE TABLE IF NOT EXISTS products (
             id SERIAL PRIMARY KEY, 
@@ -64,11 +61,16 @@ def init_db():
         );
     """)
     
-    # Pembersihan migrasi total jika ada kolom sisa warisan dari error sebelumnya
-    legacy_columns = ['nama', 'harga', 'modal', 'stock', 'name']
+    # Pembersihan migrasi total untuk mengatasi kolom sisa 'nama'
+    cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name='products' AND column_name='nama';")
+    if cur.fetchone():
+        cur.execute("UPDATE products SET product_name = nama WHERE product_name IS NULL OR product_name = 'Produk';")
+        cur.execute("ALTER TABLE products DROP COLUMN IF EXISTS nama;")
+
+    legacy_columns = ['harga', 'modal', 'stock', 'name']
     for col in legacy_columns:
         cur.execute(f"SELECT column_name FROM information_schema.columns WHERE table_name='products' AND column_name='{col}';")
-        if cur.fetchone() and col != 'product_name':
+        if cur.fetchone():
             try:
                 if col == 'stock':
                     cur.execute("UPDATE products SET stok = stock WHERE stok = 0;")
@@ -76,14 +78,13 @@ def init_db():
                     cur.execute("UPDATE products SET price = harga WHERE price = 0;")
                 elif col == 'modal':
                     cur.execute("UPDATE products SET hpp = modal WHERE hpp = 0;")
-                elif col == 'nama' or col == 'name':
-                    cur.execute(f"UPDATE products SET product_name = {col} WHERE product_name = 'Produk' OR product_name IS NULL;")
+                elif col == 'name':
+                    cur.execute("UPDATE products SET product_name = name WHERE product_name = 'Produk' OR product_name IS NULL;")
                 
                 cur.execute(f"ALTER TABLE products DROP COLUMN IF EXISTS {col};")
             except Exception as mig_err:
                 logger.warning(f"Catatan migrasi kolom {col}: {mig_err}")
 
-    # Memastikan tabel transaksi, pengeluaran, dan audit log tersedia
     cur.execute("""
         CREATE TABLE IF NOT EXISTS sales_transactions (
             id SERIAL PRIMARY KEY, 
@@ -131,9 +132,9 @@ def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: f
         )
         conn.commit()
         log_audit(telegram_id, "ADD_PRODUCT", f"Menambah produk {product_name} (Jual: {price}, Stok: {stok})", branch_id)
-        msg = f"✅ Berhasil mendaftarkan produk baru:\n• **{product_name}**\n  Harga Jual: `Rp {price:,.0f}`\n  Modal (HPP): `Rp {hpp:,.0f}`\n  Stok Awal: `{stok} unit`"
+        msg = f"Berhasil mendaftarkan produk baru:\n- Nama: {product_name}\n- Harga Jual: Rp {price:,.0f}\n- Modal (HPP): Rp {hpp:,.0f}\n- Stok Awal: {stok} unit"
     except Exception as e:
-        msg = f"❌ Gagal menambah produk ke database: {e}"
+        msg = f"Gagal menambah produk ke database: {e}"
     finally:
         cur.close()
         conn.close()
@@ -147,13 +148,13 @@ def db_record_sale(telegram_id: int, branch_id: int, product_name: str, qty: int
     if not row: 
         cur.close()
         conn.close()
-        return f"❌ Produk '{product_name}' tidak ditemukan di katalog cabang ini!"
+        return f"Produk '{product_name}' tidak ditemukan di katalog cabang ini!"
     
     price, hpp, stok = row
     if stok < qty: 
         cur.close()
         conn.close()
-        return f"⚠️ Stok '{product_name}' tidak cukup! Sisa stok cabang ini: {stok} unit."
+        return f"Stok '{product_name}' tidak cukup! Sisa stok cabang ini: {stok} unit."
     
     total_rev, total_hpp = float(price) * qty, float(hpp) * qty
     cur.execute("UPDATE products SET stok = stok - %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (qty, product_name, branch_id))
@@ -163,7 +164,7 @@ def db_record_sale(telegram_id: int, branch_id: int, product_name: str, qty: int
     conn.close()
     
     log_audit(telegram_id, "RECORD_SALE", f"Terjual {qty}x {product_name} (Rp {total_rev:,.0f})", branch_id)
-    return f"✅ Berhasil mencatat penjualan {qty}x **{product_name}**.\nTotal Omset: `Rp {total_rev:,.0f}`"
+    return f"Berhasil mencatat penjualan {qty}x {product_name}.\nTotal Omset: Rp {total_rev:,.0f}"
 
 def db_get_stock_status(branch_id: int):
     conn = get_db_connection()
@@ -172,18 +173,18 @@ def db_get_stock_status(branch_id: int):
     rows = cur.fetchall()
     conn.close()
     
-    if not rows: return "📦 Katalog stok produk di cabang ini masih kosong."
-    res = "📦 **STATUS STOK GUDANG CABANG INI:**\n\n"
+    if not rows: return "Katalog stok produk di cabang ini masih kosong."
+    res = "STATUS STOK GUDANG CABANG INI:\n\n"
     for r in rows: 
-        res += f"• **{r[0]}**\n  Stok: `{r[1]} unit` | Harga Jual: `Rp {float(r[2]):,.0f}`\n\n"
+        res += f"- {r[0]}\n  Stok: {r[1]} unit | Harga Jual: Rp {float(r[2]):,.0f}\n\n"
     return res
 
 def db_add_employee(owner_id: int, new_telegram_id: int, role: str, branch_id: int):
     owner_role, _ = get_user_context(owner_id)
-    if owner_role != 'owner': return "⛔ Akses Ditolak: Hanya Owner yang berhak mendaftarkan pegawai."
+    if owner_role != 'owner': return "Akses Ditolak: Hanya Owner yang berhak mendaftarkan pegawai."
     
     valid_roles = ['manager', 'cashier', 'warehouse']
-    if role.lower() not in valid_roles: return f"⚠️ Role '{role}' tidak valid. Pilih: manager, cashier, atau warehouse."
+    if role.lower() not in valid_roles: return f"Role '{role}' tidak valid. Pilih: manager, cashier, atau warehouse."
 
     conn = get_db_connection()
     cur = conn.cursor()
@@ -193,10 +194,10 @@ def db_add_employee(owner_id: int, new_telegram_id: int, role: str, branch_id: i
             (new_telegram_id, role.lower(), branch_id)
         )
         conn.commit()
-        msg = f"✅ Karyawan ID `{new_telegram_id}` berhasil didaftarkan sebagai **{role.upper()}** di Cabang {branch_id}."
+        msg = f"Karyawan ID {new_telegram_id} berhasil didaftarkan sebagai {role.upper()} di Cabang {branch_id}."
         log_audit(owner_id, "ADD_EMPLOYEE", f"User {new_telegram_id} sbg {role} di cabang {branch_id}", 1)
     except Exception as e:
-        msg = f"❌ Gagal mendaftarkan karyawan: {e}"
+        msg = f"Gagal mendaftarkan karyawan: {e}"
     finally:
         cur.close()
         conn.close()
@@ -235,7 +236,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     role, branch_id = get_user_context(user_id)
     if not role:
-        await update.message.reply_text("⛔ Akses Ditolak: Anda belum terdaftar di sistem pegawai Enterprise AZ.KO.")
+        await update.message.reply_text("Akses Ditolak: Anda belum terdaftar di sistem pegawai Enterprise AZ.KO.")
         return
 
     try:
@@ -271,7 +272,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
         if action == "db_add_product":
             if role not in ['owner', 'manager']:
-                await update.message.reply_text("⛔ Akses Ditolak: Hanya Owner atau Manager yang berhak menambah produk baru.")
+                await update.message.reply_text("Akses Ditolak: Hanya Owner atau Manager yang berhak menambah produk baru.")
                 return
             msg = db_add_product(
                 user_id, 
@@ -283,7 +284,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         elif action == "db_record_sale":
             if role not in ['owner', 'manager', 'cashier']:
-                await update.message.reply_text("⛔ Akses Ditolak: Anda tidak memiliki hak akses kasir.")
+                await update.message.reply_text("Akses Ditolak: Anda tidak memiliki hak akses kasir.")
                 return
             msg = db_record_sale(user_id, branch_id, args.get("product_name"), int(args.get("qty", 1)))
         elif action == "db_get_stock_status":
@@ -295,14 +296,15 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             msg = "Perintah tidak dikenali oleh sistem enterprise AZ.KO."
             
-        await update.message.reply_text(msg, parse_mode="Markdown")
+        # Mengirim pesan tanpa parse_mode agar aman dari error format karakter khusus Telegram
+        await update.message.reply_text(msg)
 
     except Exception as fatal_err:
         logger.error(f"SISTEM CRITICAL ERROR: {fatal_err}")
-        await update.message.reply_text(f"🚨 **SYSTEM ERROR**\n`{fatal_err}`", parse_mode="Markdown")
+        await update.message.reply_text(f"SYSTEM ERROR:\n{fatal_err}")
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("🤖 **AZ.KO Enterprise Active (Perfect Engine)**\n\nSistem manajemen operasional perusahaan, stok, dan penjualan siap digunakan.", parse_mode="Markdown")
+    await update.message.reply_text("AZ.KO Enterprise Active\n\nSistem manajemen operasional perusahaan, stok, dan penjualan siap digunakan.")
 
 # --- 7. MAIN RUNNER ---
 def main():
@@ -312,7 +314,7 @@ def main():
     if not DATABASE_URL: missing_vars.append("DATABASE_URL")
     
     if missing_vars:
-        logger.error(f"❌ BOT GAGAL MENYALA! Variabel environment kurang: {', '.join(missing_vars)}")
+        logger.error(f"Bot gagal menyala! Variabel environment kurang: {', '.join(missing_vars)}")
         return
         
     init_db()
@@ -321,7 +323,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO berhasil berjalan dengan performa sempurna!")
+    logger.info("Bot AZ.KO berhasil berjalan dengan performa stabil!")
     app.run_polling()
 
 if __name__ == "__main__":
