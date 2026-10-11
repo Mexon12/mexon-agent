@@ -1,6 +1,7 @@
 import os
 import sqlite3
 import json
+import csv
 from dotenv import load_dotenv
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes
@@ -249,6 +250,36 @@ async def catalog_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg += f"• *{p[0]}* | Stok: {p[1]} | Harga: Rp {p[2]:,.0f}\n"
     await update.message.reply_text(msg, parse_mode="Markdown")
 
+async def export_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        await update.message.reply_text("⛔ Akses ditolak: Hanya Admin yang dapat mengunduh laporan.")
+        return
+
+    await update.message.reply_text("⏳ Sedang menyusun laporan database, mohon tunggu...")
+
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        
+        cursor.execute("SELECT id, created_at, nama_produk, jumlah, total_omset, laba_kotor FROM sales_transactions ORDER BY id DESC")
+        sales = cursor.fetchall()
+        conn.close()
+
+        filename = "Laporan_Penjualan_AZKO.csv"
+        with open(filename, mode='w', newline='', encoding='utf-8') as file:
+            writer = csv.writer(file)
+            writer.writerow(["ID Transaksi", "Tanggal & Waktu", "Nama Produk", "Jumlah (Unit)", "Total Omset (Rp)", "Laba Kotor (Rp)"])
+            writer.writerows(sales)
+
+        with open(filename, 'rb') as file:
+            await update.message.reply_document(document=file, caption="📁 *Data Laporan Penjualan (CSV)*\nBisa dibuka menggunakan Microsoft Excel atau Google Sheets.", parse_mode="Markdown")
+
+        if os.path.exists(filename):
+            os.remove(filename)
+
+    except Exception as e:
+        await update.message.reply_text(f"⚠️ Gagal mengekspor laporan: {str(e)}")
+
 async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_text = update.message.text
     try:
@@ -284,11 +315,15 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def main():
     init_enterprise_tables()
     app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
+    
     app.add_handler(CommandHandler("start", lambda u, c: u.message.reply_text("🏢 AZ.KO vCOO Aktif.")))
     app.add_handler(CommandHandler("catalog", catalog_handler))
     app.add_handler(CommandHandler("stock", catalog_handler))
     app.add_handler(CommandHandler("pnl", pnl_handler))
+    app.add_handler(CommandHandler("export", export_handler))
+    
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_ai_chat))
+    
     print("🚀 AZ.KO Enterprise v2 Running...")
     app.run_polling(drop_pending_updates=True)
 
