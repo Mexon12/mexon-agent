@@ -34,7 +34,7 @@ genai.configure(api_key=GEMINI_API_KEY)
 
 FALLBACK_MODELS = ["gemini-3.5-flash", "gemini-1.5-flash"]
 
-# --- 2. KONEKSI & INISIALISASI TABEL BARU ---
+# --- 2. KONEKSI & INISIALISASI TABEL BERSIH ---
 def get_db_connection():
     return psycopg2.connect(DATABASE_URL)
 
@@ -50,7 +50,6 @@ def init_db():
     for admin_id in ADMIN_IDS:
         cur.execute("INSERT INTO users (telegram_id, role, branch_id) VALUES (%s, 'owner', 1) ON CONFLICT (telegram_id) DO NOTHING;", (admin_id,))
 
-    # Menggunakan nama tabel baru (products_enterprise) agar terbebas dari kolom warisan tabel lama
     cur.execute("""
         CREATE TABLE IF NOT EXISTS products_enterprise (
             id SERIAL PRIMARY KEY, 
@@ -62,8 +61,10 @@ def init_db():
         );
     """)
 
+    # RESET TOTAL: Menghapus tabel sales_transactions lama yang korup/konflik kolom, lalu buat ulang dari bersih
+    cur.execute("DROP TABLE IF EXISTS sales_transactions CASCADE;")
     cur.execute("""
-        CREATE TABLE IF NOT EXISTS sales_transactions (
+        CREATE TABLE sales_transactions (
             id SERIAL PRIMARY KEY, 
             product_name VARCHAR(255) NOT NULL, 
             qty INTEGER NOT NULL, 
@@ -73,6 +74,7 @@ def init_db():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
     """)
+
     cur.execute("CREATE TABLE IF NOT EXISTS expenses (id SERIAL PRIMARY KEY, description TEXT NOT NULL, amount NUMERIC(12, 2) NOT NULL, branch_id INTEGER DEFAULT 1, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);")
     cur.execute("CREATE TABLE IF NOT EXISTS audit_logs (id SERIAL PRIMARY KEY, telegram_id BIGINT NOT NULL, action VARCHAR(100) NOT NULL, details TEXT NOT NULL, branch_id INTEGER, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);")
     
