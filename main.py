@@ -73,12 +73,17 @@ def init_db():
             qty INTEGER NOT NULL, 
             total_revenue NUMERIC(12, 2) NOT NULL, 
             total_hpp NUMERIC(12, 2) NOT NULL, 
-            tax NUMERIC(12, 2) NOT NULL DEFAULT 0,
-            discount NUMERIC(12, 2) NOT NULL DEFAULT 0,
             branch_id INTEGER DEFAULT 1, 
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
     """)
+    
+    # Migrasi otomatis untuk menambahkan kolom tax & discount jika tabel sudah terlanjur ada
+    try:
+        cur.execute("ALTER TABLE sales_transactions ADD COLUMN IF NOT EXISTS tax NUMERIC(12, 2) NOT NULL DEFAULT 0;")
+        cur.execute("ALTER TABLE sales_transactions ADD COLUMN IF NOT EXISTS discount NUMERIC(12, 2) NOT NULL DEFAULT 0;")
+    except Exception as e:
+        logger.info(f"Info migrasi kolom: {e}")
 
     cur.execute("""
         CREATE TABLE IF NOT EXISTS expenses (
