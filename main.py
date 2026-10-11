@@ -26,6 +26,9 @@ client = genai.Client(api_key=GEMINI_API_KEY)
 # DATABASE & P&L ENGINE SETUP (POSTGRESQL ENTERPRISE)
 # -------------------------------------------------------------------------
 def get_db_connection():
+    # Pastikan DATABASE_URL tidak kosong
+    if not DATABASE_URL:
+        raise ValueError("DATABASE_URL belum diatur di Environment Variables!")
     return psycopg2.connect(DATABASE_URL)
 
 def init_enterprise_tables():
@@ -33,6 +36,7 @@ def init_enterprise_tables():
         conn = get_db_connection()
         cursor = conn.cursor()
         
+        # Buat tabel produk
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS products (
                 id SERIAL PRIMARY KEY,
@@ -44,6 +48,7 @@ def init_enterprise_tables():
             )
         ''')
         
+        # Buat tabel transaksi penjualan
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS sales_transactions (
                 id SERIAL PRIMARY KEY,
@@ -59,6 +64,7 @@ def init_enterprise_tables():
             )
         ''')
 
+        # Buat tabel pengeluaran operasional
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS expenses (
                 id SERIAL PRIMARY KEY,
@@ -68,6 +74,7 @@ def init_enterprise_tables():
             )
         ''')
         
+        # Masukkan data sampel jika tabel produk masih kosong
         cursor.execute("SELECT COUNT(*) FROM products")
         if cursor.fetchone()[0] == 0:
             sample_products = [
@@ -83,6 +90,7 @@ def init_enterprise_tables():
         conn.commit()
         cursor.close()
         conn.close()
+        print("✅ Database PostgreSQL Enterprise berhasil diinisialisasi.")
     except Exception as e:
         print(f"❌ ERROR INIT DATABASE: {str(e)}")
 
@@ -212,6 +220,7 @@ expense_tool = types.FunctionDeclaration(
 SYSTEM_INSTRUCTION = """
 Anda adalah AZ.KO, Virtual Chief Operating Officer (vCOO). 
 Gunakan tool 'record_sale' untuk penjualan. Gunakan 'restock_product' untuk barang masuk/tambahan stok. Gunakan 'record_expense' untuk biaya operasional/pengeluaran toko.
+Jalankan beberapa tool sekaligus jika user meminta banyak tindakan dalam satu pesan.
 """
 
 def execute_tool(func_name: str, args: dict) -> str:
@@ -320,22 +329,36 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         )
 
+        # Logika iterasi multi-task yang sudah diperbaiki
         if response.function_calls:
+            balasan = "✅ *PROSES DATABASE ENTERPRISE SELESAI:*\n"
             for call in response.function_calls:
                 res = json.loads(execute_tool(call.name, call.args))
                 if res.get("success"):
-                    msg = f"✅ *DB POSTGRES UPDATED*\nAksi: {res['action'].upper()}"
+                    if res["action"] == "sale":
+                        balasan += f"🛒 Jual: {res['nama_produk']} ({res['jumlah']}x)\n"
+                    elif res["action"] == "expense":
+                        balasan += f"💸 Keluar: {res['keterangan']} (Rp {res['nominal']:,.0f})\n"
+                    elif res["action"] == "restock":
+                        balasan += f"📦 Restock: {res['nama_produk']} (+{res['tambahan']})\n"
                 else:
-                    msg = f"⚠️ Gagal: {res.get('message')}"
-                await update.message.reply_text(msg, parse_mode="Markdown")
-                return
+                    balasan += f"⚠️ Gagal: {res.get('message')}\n"
+            
+            await update.message.reply_text(balasan, parse_mode="Markdown")
+            return
 
         await update.message.reply_text(response.text)
     except Exception as e:
-        await update.message.reply_text(f"⚠️ Error: {str(e)}")
+        await update.message.reply_text(f"⚠️ Error AI: {str(e)}")
 
 def main():
-    init_enterprise_tables()
+    # Hanya jalankan tabel jika DATABASE_URL ada
+    if DATABASE_URL:
+        init_enterprise_tables()
+    else:
+        print("⚠️ DATABASE_URL tidak ditemukan. Cek tab Variables di Railway!")
+        return
+
     app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", lambda u, c: u.message.reply_text("🏢 AZ.KO Enterprise v3 Aktif (PostgreSQL).")))
     app.add_handler(CommandHandler("catalog", catalog_handler))
