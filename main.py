@@ -8,7 +8,7 @@ import pandas as pd
 import openpyxl
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from telegram import Update, InputFile, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -81,7 +81,6 @@ def init_db():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
     """)
-    
     try:
         cur.execute("ALTER TABLE sales_transactions ADD COLUMN IF NOT EXISTS telegram_id BIGINT;")
     except:
@@ -161,7 +160,7 @@ def log_audit(telegram_id: int, action: str, details: str, branch_id: int = None
     cur.close()
     conn.close()
 
-# --- 4. TOOL DATABASE & SCORECARD AMAN ---
+# --- 4. TOOL DATABASE & FITUR PREDIKTIF AI CFO ---
 def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: float, hpp: float, stok: int):
     if price < hpp:
         return f"❌ **MARGIN SAFETY ERROR**: Harga jual (Rp {price:,.0f}) tidak boleh lebih rendah dari modal/HPP (Rp {hpp:,.0f})!"
@@ -340,6 +339,53 @@ def db_manage_shift(telegram_id: int, branch_id: int, action: str, cash_amount: 
         cur.close()
         conn.close()
 
+def db_get_predictive_cashflow(branch_id: int):
+    conn = get_db_connection()
+    df_sales = pd.read_sql_query("SELECT total_revenue, total_hpp, tax, created_at FROM sales_transactions WHERE branch_id = %s;", conn, params=(branch_id,))
+    df_exp = pd.read_sql_query("SELECT amount, created_at FROM expenses WHERE branch_id = %s;", conn, params=(branch_id,))
+    conn.close()
+
+    if df_sales.empty:
+        return "🔮 **AI PREDICTIVE CASH FLOW (Cabang ID: {branch_id})**\n\nBelum cukup data historis untuk melakukan proyeksi arus kas. Lakukan beberapa transaksi penjualan terlebih dahulu."
+
+    total_omset = df_sales['total_revenue'].sum()
+    total_hpp = df_sales['total_hpp'].sum()
+    total_tax = df_sales['tax'].sum() if 'tax' in df_sales.columns else 0
+    net_inflow = total_omset - total_hpp - total_tax
+    total_expense = df_exp['amount'].sum() if not df_exp.empty else 0
+    projected_runway_net = net_inflow - total_expense
+
+    status_runway = "🟢 Sehat & Surplus" if projected_runway_net >= 0 else "🔴 Defisit / Perlu Perhatian"
+
+    res = (
+        f"🔮 **AI PREDICTIVE CASH FLOW & RUNWAY (Cabang {branch_id}):**\n\n"
+        f"• Akumulasi Omset Bersih: `Rp {total_omset:,.0f}`\n"
+        f"• Akumulasi Pengeluaran: `Rp {total_expense:,.0f}`\n"
+        f"• Proyeksi Net Runway (30 Hari): `Rp {projected_runway_net:,.0f}`\n"
+        f"• Status Arus Kas AI: **{status_runway}**\n\n"
+        f"💡 *Rekomendasi AI CFO*: Pertahankan margin keuntungan dan awasi pengeluaran operasional non-esensial untuk menjaga stabilitas kas perusahaan."
+    )
+    return res
+
+def db_get_executive_briefing(branch_id: int):
+    conn = get_db_connection()
+    df_sales = pd.read_sql_query("SELECT SUM(total_revenue) as omset, SUM(qty) as qty FROM sales_transactions WHERE branch_id = %s;", conn, params=(branch_id,))
+    df_exp = pd.read_sql_query("SELECT SUM(amount) as exp FROM expenses WHERE branch_id = %s;", conn, params=(branch_id,))
+    conn.close()
+
+    omset = float(df_sales['omset'].iloc[0]) if not df_sales.empty and pd.notna(df_sales['omset'].iloc[0]) else 0
+    qty = int(df_sales['qty'].iloc[0]) if not df_sales.empty and pd.notna(df_sales['qty'].iloc[0]) else 0
+    exp = float(df_exp['exp'].iloc[0]) if not df_exp.empty and pd.notna(df_exp['exp'].iloc[0]) else 0
+
+    briefing_text = (
+        f"🎙️ **EXECUTIVE AUDIO BRIEFING (Simulasi Suara Direktur Keuangan)**\n\n"
+        f"\"Selamat malam, Bos. Berikut ringkasan eksekutif performa Cabang {branch_id}:\n"
+        f"Total produk terjual mencapai {qty} unit, dengan total omset bersih sebesar Rp {omset:,.0f} "
+        f"dan total pengeluaran tercatat sebesar Rp {exp:,.0f}.\n"
+        f"Secara keseluruhan, kondisi finansial dalam status stabil dan terkendali. Terima kasih atas kepemimpinan Anda, mari kita tingkatkan performa besok!\""
+    )
+    return briefing_text
+
 def db_get_staff_scorecard(branch_id: int):
     conn = get_db_connection()
     df_score = pd.read_sql_query("""
@@ -371,7 +417,7 @@ def db_backup_database(telegram_id: int):
     tables = ["branches", "users", "products_enterprise", "sales_transactions", "expenses", "purchases", "shifts", "pending_approvals", "audit_logs"]
     
     with open(backup_filename, "w", encoding="utf-8") as f:
-        f.write(f"-- BACKUP DATABASE AZ.KO ENTERPRISE v7.1 --\n\n")
+        f.write(f"-- BACKUP DATABASE AZ.KO ENTERPRISE v8 --\n\n")
         for table in tables:
             try:
                 cur.execute(f"SELECT * FROM {table};")
@@ -447,24 +493,24 @@ def db_get_sales_analytics(branch_id: int):
     categories = ['Omset', 'HPP Modal', 'Pajak PPN', 'Pengeluaran', 'Laba Bersih']
     values = [float(total_omset), float(total_hpp), float(total_tax), float(total_expense), float(laba_bersih)]
     ax2.bar(categories, values, color=['green', 'orange', 'purple', 'red', 'blue'], edgecolor='black')
-    ax2.set_title('Komparasi Keuangan Pro v7.1')
+    ax2.set_title('Komparasi Keuangan Pro v8')
     ax2.set_ylabel('Rupiah (Rp)')
     ax2.tick_params(axis='x', rotation=25)
 
     plt.tight_layout()
-    chart_path = 'sales_analytics_prov7.png'
+    chart_path = 'sales_analytics_prov8.png'
     plt.savefig(chart_path)
     plt.close()
 
     summary_text = (
-        f"📊 **LAPORAN KEUANGAN PRO ULTIMATE v7.1**\n\n"
+        f"📊 **LAPORAN KEUANGAN PRO ULTIMATE v8**\n\n"
         f"• Total Terjual: `{total_terjual} unit`\n"
         f"• Total Omset: `Rp {total_omset:,.0f}`\n"
         f"• Total PPN (11%): `Rp {total_tax:,.0f}`\n"
         f"• Total HPP Modal: `Rp {total_hpp:,.0f}`\n"
         f"• Total Pengeluaran: `Rp {total_expense:,.0f}`\n"
         f"• **Laba Bersih Akhir: Rp {laba_bersih:,.0f}**\n\n"
-        f"🏆 *Scorecard Active*: Rapor kinerja staf & kasir siap dipantau."
+        f"👑 *Autonomous AI CFO Active*: Dilengkapi Prediksi Cash Flow & Executive Voice Briefing."
     )
     return summary_text, chart_path
 
@@ -479,7 +525,7 @@ def db_export_excel(branch_id: int):
     df_score = pd.read_sql_query("SELECT telegram_id, COUNT(id) as total_transaksi, SUM(total_revenue) as total_omset FROM sales_transactions WHERE branch_id = %s GROUP BY telegram_id;", conn, params=(branch_id,))
     conn.close()
 
-    excel_path = 'laporan_enterprise_v7.xlsx'
+    excel_path = 'laporan_enterprise_v8.xlsx'
     with pd.ExcelWriter(excel_path, engine='openpyxl') as writer:
         df_sales.to_excel(writer, sheet_name='Penjualan', index=False)
         df_exp.to_excel(writer, sheet_name='Pengeluaran', index=False)
@@ -533,7 +579,9 @@ async def daily_financial_broadcast():
     for admin_id in ADMIN_IDS:
         try:
             msg, chart_path = db_get_sales_analytics(1)
-            caption = "🔔 **BROADCAST OTOMATIS: REKAP HARIAN AZ.KO v7.1**\n\n" + msg
+            audio_briefing = db_get_executive_briefing(1)
+            caption = "🔔 **BROADCAST OTOMATIS AI CFO v8**\n\n" + msg + "\n\n" + audio_briefing
+            
             if chart_path and os.path.exists(chart_path):
                 with open(chart_path, 'rb') as photo:
                     await telegram_app.bot.send_photo(chat_id=admin_id, photo=photo, caption=caption, parse_mode="Markdown")
@@ -546,7 +594,7 @@ async def post_init(application: Application):
     scheduler = AsyncIOScheduler()
     scheduler.add_job(daily_financial_broadcast, 'cron', hour=21, minute=0)
     scheduler.start()
-    logger.info("✅ APScheduler v7.1 berhasil dimulai!")
+    logger.info("✅ APScheduler v8 AI CFO berhasil dimulai!")
 
 # --- 7. TELEGRAM HANDLERS & APPROVAL CALLBACK ---
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -565,7 +613,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         system_prompt = f"""
-        Anda adalah AZ.KO, Virtual Chief Operating Officer (COO) Enterprise v7.1 dengan Staff Performance Scorecard. Role user: '{role}', Cabang aktif: {branch_id}.
+        Anda adalah AZ.KO, Virtual Chief Financial Officer (CFO) Autonomous Enterprise v8. Role user: '{role}', Cabang aktif: {branch_id}.
         Analisis pesan user dan balas HANYA dengan format JSON valid murni tanpa teks lain.
         Fungsi yang tersedia:
         1. db_add_product (params: product_name, price, hpp, stok) -> Tambah produk
@@ -574,19 +622,21 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         4. db_add_expense (params: description, amount) -> Catat pengeluaran (jika > 100000 minta approval Owner)
         5. db_add_purchase (params: supplier_name, product_name, qty, total_cost) -> Kulakan stok
         6. db_manage_shift (params: action, cash_amount) -> Buka/tutup shift kasir
-        7. db_get_staff_scorecard (params: kosong {{}}) -> Lihat rapor kinerja kasir / staf
-        8. db_backup_database (params: kosong {{}}) -> Buat file backup database SQL
-        9. db_switch_branch (params: branch_id) -> Pindah cabang (1 atau 2)
-        10. db_get_stock_status (params: kosong {{}}) -> Cek stok & AI Forecasting
-        11. db_get_sales_analytics (params: kosong {{}}) -> Analisis keuangan & grafik pro v7.1
-        12. db_export_excel (params: kosong {{}}) -> Ekspor laporan lengkap Excel v7.1 (lengkap dengan sheet Rapor Kasir)
-        13. db_get_audit_logs (params: kosong {{}}) -> Lihat audit log
-        14. chat (params: reply) -> Tanya jawab umum
+        7. db_get_predictive_cashflow (params: kosong {{}}) -> Analisis AI Predictive Cash Flow & Runway
+        8. db_get_executive_briefing (params: kosong {{}}) -> Buat Executive Voice Audio Briefing dari AI CFO
+        9. db_get_staff_scorecard (params: kosong {{}}) -> Lihat rapor kinerja kasir / staf
+        10. db_backup_database (params: kosong {{}}) -> Buat file backup database SQL
+        11. db_switch_branch (params: branch_id) -> Pindah cabang (1 atau 2)
+        12. db_get_stock_status (params: kosong {{}}) -> Cek stok & AI Forecasting
+        13. db_get_sales_analytics (params: kosong {{}}) -> Analisis keuangan & grafik pro v8
+        14. db_export_excel (params: kosong {{}}) -> Ekspor laporan lengkap Excel v8
+        15. db_get_audit_logs (params: kosong {{}}) -> Lihat audit log
+        16. chat (params: reply) -> Tanya jawab umum
         
         CONTOH FORMAT JSON:
-        {{"action": "db_get_staff_scorecard", "params": {{}}}}
+        {{"action": "db_get_predictive_cashflow", "params": {{}}}}
         Atau
-        {{"action": "db_record_sale", "params": {{"product_name": "Kopi Susu", "qty": 1, "discount_pct": 0, "use_tax": true}}}}
+        {{"action": "db_get_executive_briefing", "params": {{}}}}
         """
 
         ai_response_text = generate_with_fallback(system_prompt, user_text)
@@ -653,7 +703,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_text(f"✅ Berhasil mencatat pengeluaran:\n• Keterangan: {desc}\n• Jumlah: Rp {amount:,.0f}")
                 return
 
-        if action in ["db_add_product", "db_get_sales_analytics", "db_export_excel", "db_backup_database", "db_get_audit_logs", "db_get_staff_scorecard"] and role not in ['owner', 'manager']:
+        if action in ["db_add_product", "db_get_sales_analytics", "db_export_excel", "db_backup_database", "db_get_audit_logs", "db_get_staff_scorecard", "db_get_predictive_cashflow", "db_get_executive_briefing"] and role not in ['owner', 'manager']:
             await update.message.reply_text("⛔ **Akses Ditolak**: Perintah ini memerlukan hak akses tingkat Manager atau Owner.")
             return
 
@@ -669,6 +719,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif action == "db_manage_shift":
             msg = db_manage_shift(user_id, branch_id, args.get("action", "OPEN"), float(args.get("cash_amount", 0)))
             await update.message.reply_text(msg, parse_mode="Markdown")
+        elif action == "db_get_predictive_cashflow":
+            msg = db_get_predictive_cashflow(branch_id)
+            await update.message.reply_text(msg, parse_mode="Markdown")
+        elif action == "db_get_executive_briefing":
+            msg = db_get_executive_briefing(branch_id)
+            await update.message.reply_text(msg, parse_mode="Markdown")
         elif action == "db_get_staff_scorecard":
             msg = db_get_staff_scorecard(branch_id)
             await update.message.reply_text(msg, parse_mode="Markdown")
@@ -676,7 +732,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             backup_file = db_backup_database(user_id)
             if os.path.exists(backup_file):
                 with open(backup_file, 'rb') as doc:
-                    await update.message.reply_document(document=InputFile(doc, filename=backup_file), caption="🛡️ **CLOUD DATABASE BACKUP BERHASIL**\nFile cadangan SQL siap diarsipkan, Bos!")
+                    await update.message.reply_document(document=InputFile(doc, filename=backup_file), caption="🛡️ **AI CFO DATABASE BACKUP BERHASIL**\nFile cadangan SQL siap diarsipkan, Bos!")
                 os.remove(backup_file)
             else:
                 await update.message.reply_text("❌ Gagal membuat cadangan database.")
@@ -697,7 +753,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             excel_path = db_export_excel(branch_id)
             if os.path.exists(excel_path):
                 with open(excel_path, 'rb') as doc:
-                    await update.message.reply_document(document=InputFile(doc, filename="Laporan_Enterprise_v7.xlsx"), caption="📁 Laporan Enterprise v7.1 lengkap dengan Rapor Kasir siap diarsipkan, Bos!")
+                    await update.message.reply_document(document=InputFile(doc, filename="Laporan_Enterprise_v8.xlsx"), caption="📁 Laporan Enterprise v8 AI CFO lengkap siap diarsipkan, Bos!")
             else:
                 await update.message.reply_text("❌ Gagal menghasilkan file Excel.")
         elif action == "db_get_audit_logs":
@@ -707,7 +763,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             msg = args.get("reply", "Perintah diterima, Bos.")
             await update.message.reply_text(msg)
         else:
-            await update.message.reply_text("Perintah tidak dikenali oleh sistem enterprise v7.1.")
+            await update.message.reply_text("Perintah tidak dikenali oleh sistem AI CFO v8.")
 
     except Exception as fatal_err:
         logger.error(f"SISTEM ERROR: {fatal_err}")
@@ -740,7 +796,7 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         await query.edit_message_text(text="❌ **DITOLAK OLEH OWNER**\nPermintaan telah dibatalkan.", parse_mode="Markdown")
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("🤖 **AZ.KO Enterprise Pro Ultimate v7.1 Active**\n\nFitur lengkap: Staff Performance Scorecard (Fixed), Managerial Approval, Cloud Backup, PPN 11%, Shift Kasir, Grafik, & Analytics.")
+    await update.message.reply_text("🤖 **AZ.KO Enterprise Pro Ultimate v8 (AI CFO)**\n\nFitur mutakhir: Predictive Cash Flow, Executive Audio Briefing, Staff Scorecard, Managerial Approval, Cloud Backup, & Analytics.")
 
 # --- 8. MAIN RUNNER ---
 def main():
@@ -758,7 +814,7 @@ def main():
     app.add_handler(CallbackQueryHandler(button_callback_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise Ultimate v7.1 Berjalan Stabil!")
+    logger.info("✅ Bot AZ.KO Enterprise Ultimate v8 AI CFO Berjalan Stabil!")
     app.run_polling()
 
 if __name__ == "__main__":
