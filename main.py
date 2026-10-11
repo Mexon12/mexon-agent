@@ -8,6 +8,7 @@ import pandas as pd
 import openpyxl
 import json
 import re
+from datetime import datetime
 
 from telegram import Update, InputFile
 from telegram.ext import (
@@ -18,6 +19,7 @@ from telegram.ext import (
     ContextTypes,
 )
 import google.generativeai as genai
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 # --- 1. KONFIGURASI API & LOGGING ---
 logging.basicConfig(
@@ -33,6 +35,9 @@ ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
 genai.configure(api_key=GEMINI_API_KEY)
 FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-1.5-flash"]
+
+# Global application reference for scheduler broadcasts
+telegram_app = None
 
 # --- 2. KONEKSI & INISIALISASI DATABASE ---
 def get_db_connection():
@@ -120,8 +125,12 @@ def log_audit(telegram_id: int, action: str, details: str, branch_id: int = None
     cur.close()
     conn.close()
 
-# --- 4. TOOL DATABASE & FITUR ENTERPRISE ---
+# --- 4. TOOL DATABASE & FITUR PRO ULTIMATE ---
 def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: float, hpp: float, stok: int):
+    # Margin Safety Control: Cek apakah harga jual di bawah modal
+    if price < hpp:
+        return f"❌ **MARGIN SAFETY ERROR**: Harga jual (Rp {price:,.0f}) tidak boleh lebih rendah dari modal/HPP (Rp {hpp:,.0f})!"
+
     conn = get_db_connection()
     cur = conn.cursor()
     try:
@@ -208,13 +217,12 @@ def db_add_purchase(telegram_id: int, branch_id: int, supplier_name: str, produc
     conn = get_db_connection()
     cur = conn.cursor()
     try:
-        # Cek apakah produk sudah ada di cabang ini, jika belum buat otomatis
         cur.execute("SELECT id FROM products_enterprise WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (product_name, branch_id))
         if not cur.fetchone():
+            unit_cost = total_cost / qty if qty > 0 else 0
             cur.execute("INSERT INTO products_enterprise (product_name, price, hpp, stok, branch_id) VALUES (%s, %s, %s, 0, %s);", 
-                        (product_name, total_cost/qty if qty > 0 else 0, total_cost/qty if qty > 0 else 0, branch_id))
+                        (product_name, unit_cost * 1.3, unit_cost, branch_id))
         
-        # Tambah stok produk dan catat pembelian
         cur.execute("UPDATE products_enterprise SET stok = stok + %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (qty, product_name, branch_id))
         cur.execute("INSERT INTO purchases (supplier_name, product_name, qty, total_cost, branch_id) VALUES (%s, %s, %s, %s, %s);", 
                     (supplier_name, product_name, qty, total_cost, branch_id))
@@ -251,10 +259,11 @@ def db_get_stock_status(branch_id: int):
     conn.close()
     
     if not rows: return "📦 Katalog stok produk di cabang ini masih kosong."
-    res = f"📦 **STATUS STOK GUDANG (Cabang ID: {branch_id}):**\n\n"
+    res = f"📦 **STATUS STOK & PREDIKSI AI (Cabang ID: {branch_id}):**\n\n"
     for r in rows: 
         status_stok = f"⚠️ {r[1]} unit (Menipis!)" if r[1] <= 5 else f"{r[1]} unit"
-        res += f"• **{r[0]}**\n  Stok: {status_stok} | Jual: Rp {float(r[2]):,.0f}\n\n"
+        forecast = "Aman" if r[1] > 5 else "⚠️ Segera lakukan Restock / PO ke Supplier!"
+        res += f"• **{r[0]}**\n  Stok: {status_stok} | Jual: Rp {float(r[2]):,.0f}\n  Status AI: {forecast}\n\n"
     return res
 
 def db_get_sales_analytics(branch_id: int):
@@ -273,27 +282,36 @@ def db_get_sales_analytics(branch_id: int):
     laba_bersih = total_laba_kotor - total_expense
     total_terjual = df_sales['qty'].sum()
 
-    plt.figure(figsize=(8, 4))
-    product_summary = df_sales.groupby('product_name')['qty'].sum()
-    product_summary.plot(kind='bar', color='skyblue', edgecolor='black')
-    plt.title(f'Grafik Penjualan Cabang {branch_id}')
-    plt.xlabel('Produk')
-    plt.ylabel('Qty Terjual')
-    plt.xticks(rotation=45, ha='right')
-    plt.tight_layout()
+    # Grafik Multi-Dimensi (Performa Produk & Komparasi Keuangan)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 5))
     
-    chart_path = 'sales_analytics.png'
+    product_summary = df_sales.groupby('product_name')['qty'].sum()
+    product_summary.plot(kind='bar', ax=ax1, color='skyblue', edgecolor='black')
+    ax1.set_title(f'Qty Terjual per Produk (Cabang {branch_id})')
+    ax1.set_xlabel('Produk')
+    ax1.set_ylabel('Qty')
+    ax1.tick_params(axis='x', rotation=45)
+
+    categories = ['Omset', 'HPP Modal', 'Pengeluaran', 'Laba Bersih']
+    values = [float(total_omset), float(total_hpp), float(total_expense), float(laba_bersih)]
+    ax2.bar(categories, values, color=['green', 'orange', 'red', 'blue'], edgecolor='black')
+    ax2.set_title('Komparasi Keuangan Enterprise')
+    ax2.set_ylabel('Rupiah (Rp)')
+    ax2.tick_params(axis='x', rotation=25)
+
+    plt.tight_layout()
+    chart_path = 'sales_analytics_pro.png'
     plt.savefig(chart_path)
     plt.close()
 
     summary_text = (
-        f"📊 **LAPORAN KEUANGAN & OPERASIONAL**\n\n"
+        f"📊 **LAPORAN KEUANGAN MULTI-DIMENSI PRO**\n\n"
         f"• Total Terjual: `{total_terjual} unit`\n"
         f"• Total Omset: `Rp {total_omset:,.0f}`\n"
         f"• Total HPP Modal: `Rp {total_hpp:,.0f}`\n"
-        f"• Total Pengeluaran Operasional: `Rp {total_expense:,.0f}`\n"
+        f"• Total Pengeluaran: `Rp {total_expense:,.0f}`\n"
         f"• **Laba Bersih Akhir: Rp {laba_bersih:,.0f}**\n\n"
-        f"Grafik performa produk terlampir di atas, Bos!"
+        f"Grafik analitik komparatif lengkap terlampir di atas, Bos!"
     )
     return summary_text, chart_path
 
@@ -302,13 +320,15 @@ def db_export_excel(branch_id: int):
     df_sales = pd.read_sql_query("SELECT * FROM sales_transactions WHERE branch_id = %s;", conn, params=(branch_id,))
     df_exp = pd.read_sql_query("SELECT * FROM expenses WHERE branch_id = %s;", conn, params=(branch_id,))
     df_prod = pd.read_sql_query("SELECT * FROM products_enterprise WHERE branch_id = %s;", conn, params=(branch_id,))
+    df_pur = pd.read_sql_query("SELECT * FROM purchases WHERE branch_id = %s;", conn, params=(branch_id,))
     conn.close()
 
-    excel_path = 'laporan_enterprise.xlsx'
+    excel_path = 'laporan_enterprise_ultimate.xlsx'
     with pd.ExcelWriter(excel_path, engine='openpyxl') as writer:
         df_sales.to_excel(writer, sheet_name='Penjualan', index=False)
         df_exp.to_excel(writer, sheet_name='Pengeluaran', index=False)
         df_prod.to_excel(writer, sheet_name='Stok Produk', index=False)
+        df_pur.to_excel(writer, sheet_name='Pembelian Stok (PO)', index=False)
 
     return excel_path
 
@@ -347,7 +367,23 @@ def generate_with_fallback(system_prompt, user_text):
             continue
     raise Exception(f"Semua model Gemini gagal: {last_error}")
 
-# --- 6. TELEGRAM HANDLERS ---
+# --- 6. SCHEDULED BROADCAST TASK ---
+async def daily_financial_broadcast():
+    if not telegram_app or not ADMIN_IDS:
+        return
+    for admin_id in ADMIN_IDS:
+        try:
+            msg, chart_path = db_get_sales_analytics(1) # Default Cabang Pusat
+            caption = "🔔 **BROADCAST OTOMATIS: REKAP HARIAN AZ.KO**\n\n" + msg
+            if chart_path and os.path.exists(chart_path):
+                with open(chart_path, 'rb') as photo:
+                    await telegram_app.bot.send_photo(chat_id=admin_id, photo=photo, caption=caption, parse_mode="Markdown")
+            else:
+                await telegram_app.bot.send_message(chat_id=admin_id, text=caption, parse_mode="Markdown")
+        except Exception as e:
+            logger.error(f"Gagal mengirim broadcast otomatis: {e}")
+
+# --- 7. TELEGRAM HANDLERS ---
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_text = update.message.text
     user_id = update.effective_user.id
@@ -364,25 +400,25 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         system_prompt = f"""
-        Anda adalah AZ.KO, Virtual Chief Operating Officer (COO) Enterprise. Role user saat ini: '{role}', Cabang aktif: {branch_id}.
+        Anda adalah AZ.KO, Virtual Chief Operating Officer (COO) Enterprise tingkat lanjut. Role user saat ini: '{role}', Cabang aktif: {branch_id}.
         Analisis pesan user dan balas HANYA dengan format JSON valid murni tanpa teks lain.
         Pilihan fungsi yang tersedia:
-        1. db_add_product (params: product_name, price, hpp, stok) -> Tambah produk
+        1. db_add_product (params: product_name, price, hpp, stok) -> Tambah produk (Validasi margin aman otomatis)
         2. db_record_sale (params: product_name, qty) -> Catat penjualan
         3. db_void_last_sale (params: kosong {{}}) -> Batalkan transaksi penjualan terakhir
         4. db_add_expense (params: description, amount) -> Catat pengeluaran operasional
-        5. db_add_purchase (params: supplier_name, product_name, qty, total_cost) -> Kulakan/beli stok dari supplier
+        5. db_add_purchase (params: supplier_name, product_name, qty, total_cost) -> Kulakan/beli stok PO dari supplier
         6. db_switch_branch (params: branch_id) -> Pindah cabang (1 untuk Pusat, 2 untuk Lahat)
-        7. db_get_stock_status (params: kosong {{}}) -> Cek stok
-        8. db_get_sales_analytics (params: kosong {{}}) -> Analisis keuangan & grafik visual
-        9. db_export_excel (params: kosong {{}}) -> Ekspor laporan ke file Excel
+        7. db_get_stock_status (params: kosong {{}}) -> Cek stok & prediksi AI inventory
+        8. db_get_sales_analytics (params: kosong {{}}) -> Analisis keuangan & grafik multi-dimensi
+        9. db_export_excel (params: kosong {{}}) -> Ekspor laporan lengkap ke file Excel (.xlsx)
         10. db_get_audit_logs (params: kosong {{}}) -> Lihat audit log
         11. chat (params: reply) -> Sapaan atau tanya jawab umum
         
         CONTOH FORMAT JSON:
-        {{"action": "db_export_excel", "params": {{}}}}
+        {{"action": "db_get_sales_analytics", "params": {{}}}}
         Atau
-        {{"action": "db_add_purchase", "params": {{"supplier_name": "Toko Grosir", "product_name": "Kopi Susu Aren", "qty": 50, "total_cost": 450000}}}}
+        {{"action": "db_add_purchase", "params": {{"supplier_name": "Grosir Jaya", "product_name": "Kopi Susu", "qty": 30, "total_cost": 300000}}}}
         """
 
         ai_response_text = generate_with_fallback(system_prompt, user_text)
@@ -431,7 +467,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             excel_path = db_export_excel(branch_id)
             if os.path.exists(excel_path):
                 with open(excel_path, 'rb') as doc:
-                    await update.message.reply_document(document=InputFile(doc, filename="Laporan_AZKO_Enterprise.xlsx"), caption="📁 Berikut file Laporan Keuangan & Stok berformat Excel, Bos!")
+                    await update.message.reply_document(document=InputFile(doc, filename="Laporan_AZKO_Enterprise_Ultimate.xlsx"), caption="📁 Laporan lengkap Enterprise Ultimate berformat Excel siap diarsipkan, Bos!")
             else:
                 await update.message.reply_text("❌ Gagal menghasilkan file Excel.")
         elif action == "db_get_audit_logs":
@@ -448,10 +484,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"SYSTEM ERROR:\n{fatal_err}")
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("🤖 **AZ.KO Enterprise Pro Ultimate Active**\n\nSistem manajemen operasional lengkap dengan Grafik, Excel Export, Purchase Order, Void, dan RBAC.")
+    await update.message.reply_text("🤖 **AZ.KO Enterprise Pro Ultimate v2 Active**\n\nFitur lengkap: Grafik Multi-Dimensi, Prediksi AI Inventory, Margin Safety, Excel Export, PO Supplier, Void, & Scheduled Broadcast.")
 
-# --- 7. MAIN RUNNER ---
+# --- 8. MAIN RUNNER ---
 def main():
+    global telegram_app
     if not TELEGRAM_TOKEN or not GEMINI_API_KEY or not DATABASE_URL:
         logger.error("❌ Variabel environment belum lengkap!")
         return
@@ -459,10 +496,17 @@ def main():
     init_db()
     
     app = Application.builder().token(TELEGRAM_TOKEN).build()
+    telegram_app = app
+    
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise Ultimate berjalan stabil!")
+    # Setup Background Scheduler untuk laporan otomatis setiap malam pukul 21:00
+    scheduler = AsyncIOScheduler()
+    scheduler.add_job(daily_financial_broadcast, 'cron', hour=21, minute=0)
+    scheduler.start()
+    
+    logger.info("✅ Bot AZ.KO Enterprise Ultimate v2 Berjalan Stabil!")
     app.run_polling()
 
 if __name__ == "__main__":
