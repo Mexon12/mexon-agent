@@ -27,7 +27,6 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 DATABASE_URL = os.getenv("DATABASE_URL")
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
-# KUNCI UTAMA: Wajib pakai versi ini sesuai instruksi Google!
 TARGET_MODEL = "gemini-3.8-flash"
 
 genai.configure(api_key=GEMINI_API_KEY)
@@ -38,6 +37,8 @@ def get_db_connection():
 
 def init_db():
     conn = get_db_connection()
+    # Autocommit agar perbaikan skema database berjalan lancar tanpa terblokir transaksi
+    conn.autocommit = True 
     cur = conn.cursor()
     
     cur.execute("CREATE TABLE IF NOT EXISTS branches (id SERIAL PRIMARY KEY, name VARCHAR(255) NOT NULL);")
@@ -48,6 +49,19 @@ def init_db():
         cur.execute("INSERT INTO users (telegram_id, role, branch_id) VALUES (%s, 'owner', 1) ON CONFLICT (telegram_id) DO NOTHING;", (admin_id,))
 
     cur.execute("CREATE TABLE IF NOT EXISTS products (id SERIAL PRIMARY KEY, product_name VARCHAR(255) NOT NULL, price NUMERIC(12, 2) NOT NULL, hpp NUMERIC(12, 2) NOT NULL, stock INTEGER NOT NULL DEFAULT 0, branch_id INTEGER DEFAULT 1);")
+    
+    # --- ENTERPRISE AUTO-MIGRATION: Memperbaiki Kolom Lawas Secara Otomatis ---
+    cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name='products' AND column_name='product_name';")
+    if not cur.fetchone():
+        # Jika product_name tidak ada, cari kolom 'name' versi lama dan ganti namanya
+        cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name='products' AND column_name='name';")
+        if cur.fetchone():
+            logger.info("🛠️ Migrasi Database: Mengubah nama kolom 'name' menjadi 'product_name'...")
+            cur.execute("ALTER TABLE products RENAME COLUMN name TO product_name;")
+        else:
+            logger.info("🛠️ Migrasi Database: Menambahkan kolom 'product_name' yang hilang...")
+            cur.execute("ALTER TABLE products ADD COLUMN product_name VARCHAR(255) NOT NULL DEFAULT 'Produk';")
+
     cur.execute("ALTER TABLE products ADD COLUMN IF NOT EXISTS branch_id INTEGER DEFAULT 1;")
     
     cur.execute("CREATE TABLE IF NOT EXISTS sales_transactions (id SERIAL PRIMARY KEY, product_name VARCHAR(255) NOT NULL, qty INTEGER NOT NULL, total_revenue NUMERIC(12, 2) NOT NULL, total_hpp NUMERIC(12, 2) NOT NULL, branch_id INTEGER DEFAULT 1, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);")
@@ -58,7 +72,6 @@ def init_db():
     
     cur.execute("CREATE TABLE IF NOT EXISTS audit_logs (id SERIAL PRIMARY KEY, telegram_id BIGINT NOT NULL, action VARCHAR(100) NOT NULL, details TEXT NOT NULL, branch_id INTEGER, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);")
     
-    conn.commit()
     cur.close()
     conn.close()
 
@@ -167,7 +180,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     try:
-        # PLAN A: Coba jalur API resmi menggunakan TARGET_MODEL
+        # PLAN A: Coba jalur API resmi
         client_ai = genai.GenerativeModel(
             model_name=TARGET_MODEL, 
             tools=tools_list,
@@ -202,7 +215,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         logger.warning(f"Jalur Resmi Google Error ({e}). Beralih ke Jalur Belakang (Manual JSON)...")
         
-        # PLAN B: JALUR BELAKANG BULLETPROOF menggunakan TARGET_MODEL
+        # PLAN B: JALUR BELAKANG BULLETPROOF
         try:
             fallback_client = genai.GenerativeModel(TARGET_MODEL)
             prompt = f"""
@@ -225,7 +238,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             data = extract_json(fb_response.text)
             
             if not data:
-                await update.message.reply_text("⚠️ Koneksi sinkronisasi terganggu, mohon kirim ulang pesan Anda.")
+                await update.message.reply_text("⚠️ Koneksi sinkronisasi AI terganggu, mohon kirim ulang pesan Anda.")
                 return
                 
             action = data.get("action")
@@ -249,7 +262,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             
         except Exception as fatal_err:
             logger.error(f"SISTEM LUMPUH: {fatal_err}")
-            await update.message.reply_text("🚨 Sistem pusat Google sedang *down*. Mohon coba 1 menit lagi.")
+            # Perbaikan: Menyampaikan error sebenarnya (Database Error), bukan menyalahkan Google
+            await update.message.reply_text(f"🚨 **SYSTEM ERROR INTERNAL**\nSistem AI sukses merespons, namun terjadi kendala eksekusi di Database/Kode:\n`{fatal_err}`", parse_mode="Markdown")
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("🤖 **AZ.KO Enterprise Active**\n\nSistem otorisasi pegawai & jejak audit telah diaktifkan.", parse_mode="Markdown")
@@ -271,7 +285,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info(f"✅ Bot aktif dengan perlindungan Anti-Crash JSON Fallback menggunakan {TARGET_MODEL}.")
+    logger.info(f"✅ Bot aktif dengan perlindungan Auto-Migration Database menggunakan {TARGET_MODEL}.")
     app.run_polling()
 
 if __name__ == "__main__":
