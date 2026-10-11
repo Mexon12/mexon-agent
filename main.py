@@ -1,8 +1,8 @@
 import os
-import sqlite3
 import json
 import csv
 import io
+import psycopg2
 import matplotlib.pyplot as plt
 from dotenv import load_dotenv
 from telegram import Update
@@ -18,15 +18,15 @@ load_dotenv()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "123456789").split(",") if x.strip().isdigit()]
-DB_PATH = os.getenv("DB_PATH", "azko_intelligence.db")
+DATABASE_URL = os.getenv("DATABASE_URL")
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
 # -------------------------------------------------------------------------
-# DATABASE & P&L ENGINE SETUP
+# DATABASE & P&L ENGINE SETUP (POSTGRESQL ENTERPRISE)
 # -------------------------------------------------------------------------
 def get_db_connection():
-    return sqlite3.connect(DB_PATH)
+    return psycopg2.connect(DATABASE_URL)
 
 def init_enterprise_tables():
     try:
@@ -35,35 +35,35 @@ def init_enterprise_tables():
         
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS products (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                nama TEXT NOT NULL,
+                id SERIAL PRIMARY KEY,
+                nama VARCHAR(255) NOT NULL,
                 stok INTEGER NOT NULL,
-                harga_jual REAL NOT NULL,
-                harga_modal REAL NOT NULL,
+                harga_jual NUMERIC NOT NULL,
+                harga_modal NUMERIC NOT NULL,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         ''')
         
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS sales_transactions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id SERIAL PRIMARY KEY,
                 product_id INTEGER,
-                nama_produk TEXT NOT NULL,
+                nama_produk VARCHAR(255) NOT NULL,
                 jumlah INTEGER NOT NULL,
-                harga_jual_satuan REAL NOT NULL,
-                harga_modal_satuan REAL NOT NULL,
-                total_omset REAL NOT NULL,
-                total_hpp REAL NOT NULL,
-                laba_kotor REAL NOT NULL,
+                harga_jual_satuan NUMERIC NOT NULL,
+                harga_modal_satuan NUMERIC NOT NULL,
+                total_omset NUMERIC NOT NULL,
+                total_hpp NUMERIC NOT NULL,
+                laba_kotor NUMERIC NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         ''')
 
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS expenses (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id SERIAL PRIMARY KEY,
                 keterangan TEXT NOT NULL,
-                nominal REAL NOT NULL,
+                nominal NUMERIC NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         ''')
@@ -77,10 +77,11 @@ def init_enterprise_tables():
             ]
             cursor.executemany('''
                 INSERT INTO products (nama, stok, harga_jual, harga_modal)
-                VALUES (?, ?, ?, ?)
+                VALUES (%s, %s, %s, %s)
             ''', sample_products)
 
         conn.commit()
+        cursor.close()
         conn.close()
     except Exception as e:
         print(f"❌ ERROR INIT DATABASE: {str(e)}")
@@ -89,14 +90,15 @@ def db_record_sale(nama_produk: str, jumlah: int) -> dict:
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
-        cursor.execute("SELECT id, nama, stok, harga_jual, harga_modal FROM products WHERE LOWER(nama) = LOWER(?)", (nama_produk,))
+        cursor.execute("SELECT id, nama, stok, harga_jual, harga_modal FROM products WHERE LOWER(nama) = LOWER(%s)", (nama_produk,))
         product = cursor.fetchone()
         
         if not product:
             conn.close()
             return {"success": False, "message": f"Produk '{nama_produk}' tidak ditemukan di database."}
         
-        prod_id, prod_nama, stok_sekarang, harga_jual, harga_modal = product[0], product[1], product[2], product[3], product[4]
+        prod_id, prod_nama, stok_sekarang = product[0], product[1], product[2]
+        harga_jual, harga_modal = float(product[3]), float(product[4])
         
         if stok_sekarang < jumlah:
             conn.close()
@@ -105,13 +107,14 @@ def db_record_sale(nama_produk: str, jumlah: int) -> dict:
         total_omset, total_hpp = harga_jual * jumlah, harga_modal * jumlah
         laba_kotor, sisa_stok = total_omset - total_hpp, stok_sekarang - jumlah
         
-        cursor.execute("UPDATE products SET stok = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", (sisa_stok, prod_id))
+        cursor.execute("UPDATE products SET stok = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s", (sisa_stok, prod_id))
         cursor.execute('''
             INSERT INTO sales_transactions (product_id, nama_produk, jumlah, harga_jual_satuan, harga_modal_satuan, total_omset, total_hpp, laba_kotor)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
         ''', (prod_id, prod_nama, jumlah, harga_jual, harga_modal, total_omset, total_hpp, laba_kotor))
         
         conn.commit()
+        cursor.close()
         conn.close()
         return {"success": True, "action": "sale", "nama_produk": prod_nama, "jumlah": jumlah, "total_omset": total_omset, "laba_kotor": laba_kotor, "sisa_stok": sisa_stok}
     except Exception as e:
@@ -121,7 +124,7 @@ def db_restock_product(nama_produk: str, jumlah: int) -> dict:
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
-        cursor.execute("SELECT id, nama, stok FROM products WHERE LOWER(nama) = LOWER(?)", (nama_produk,))
+        cursor.execute("SELECT id, nama, stok FROM products WHERE LOWER(nama) = LOWER(%s)", (nama_produk,))
         product = cursor.fetchone()
         
         if not product:
@@ -131,8 +134,9 @@ def db_restock_product(nama_produk: str, jumlah: int) -> dict:
         prod_id, prod_nama, stok_sekarang = product[0], product[1], product[2]
         stok_baru = stok_sekarang + jumlah
         
-        cursor.execute("UPDATE products SET stok = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", (stok_baru, prod_id))
+        cursor.execute("UPDATE products SET stok = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s", (stok_baru, prod_id))
         conn.commit()
+        cursor.close()
         conn.close()
         return {"success": True, "action": "restock", "nama_produk": prod_nama, "tambahan": jumlah, "stok_baru": stok_baru}
     except Exception as e:
@@ -142,8 +146,9 @@ def db_record_expense(keterangan: str, nominal: float) -> dict:
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
-        cursor.execute("INSERT INTO expenses (keterangan, nominal) VALUES (?, ?)", (keterangan, nominal))
+        cursor.execute("INSERT INTO expenses (keterangan, nominal) VALUES (%s, %s)", (keterangan, nominal))
         conn.commit()
+        cursor.close()
         conn.close()
         return {"success": True, "action": "expense", "keterangan": keterangan, "nominal": nominal}
     except Exception as e:
@@ -156,18 +161,19 @@ def get_pnl_report(days: int = 30) -> dict:
         
         cursor.execute('''
             SELECT COALESCE(SUM(total_omset), 0), COALESCE(SUM(total_hpp), 0), COALESCE(SUM(laba_kotor), 0)
-            FROM sales_transactions WHERE created_at >= DATETIME('now', ? || ' days')
-        ''', (f"-{days}",))
+            FROM sales_transactions WHERE created_at >= CURRENT_TIMESTAMP - INTERVAL '1 day' * %s
+        ''', (days,))
         sales_row = cursor.fetchone()
         
         cursor.execute('''
-            SELECT COALESCE(SUM(nominal), 0) FROM expenses WHERE created_at >= DATETIME('now', ? || ' days')
-        ''', (f"-{days}",))
+            SELECT COALESCE(SUM(nominal), 0) FROM expenses WHERE created_at >= CURRENT_TIMESTAMP - INTERVAL '1 day' * %s
+        ''', (days,))
         expense_row = cursor.fetchone()
+        cursor.close()
         conn.close()
         
-        total_omset, total_hpp, total_laba_kotor = sales_row[0], sales_row[1], sales_row[2]
-        total_pengeluaran = expense_row[0]
+        total_omset, total_hpp, total_laba_kotor = float(sales_row[0]), float(sales_row[1]), float(sales_row[2])
+        total_pengeluaran = float(expense_row[0])
         laba_bersih = total_laba_kotor - total_pengeluaran
         profit_margin = (laba_bersih / total_omset * 100) if total_omset > 0 else 0.0
         
@@ -222,9 +228,7 @@ def execute_tool(func_name: str, args: dict) -> str:
 # -------------------------------------------------------------------------
 async def pnl_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id not in ADMIN_IDS:
-        await update.message.reply_text("⛔ Akses ditolak.")
         return
-
     data = get_pnl_report()
     msg = (
         f"📊 *LAPORAN P&L (OMSET & OPEX)*\n🗓 Periode: {data['periode_hari']} Hari\n"
@@ -233,9 +237,9 @@ async def pnl_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🏷 Total HPP: Rp {data['total_hpp']:,.0f}\n"
         f"💰 Laba Kotor: Rp {data['total_laba_kotor']:,.0f}\n"
         f"---------------------------------\n"
-        f"📉 Pengeluaran Operasional (OPEX): Rp {data['total_pengeluaran']:,.0f}\n"
+        f"📉 Pengeluaran Operasional: Rp {data['total_pengeluaran']:,.0f}\n"
         f"---------------------------------\n"
-        f"👑 *LABA BERSIH (NET PROFIT):* Rp {data['laba_bersih']:,.0f}\n"
+        f"👑 *LABA BERSIH:* Rp {data['laba_bersih']:,.0f}\n"
         f"📈 *Net Margin:* `{data['profit_margin']}%`"
     )
     await update.message.reply_text(msg, parse_mode="Markdown")
@@ -246,18 +250,15 @@ async def catalog_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cursor.execute("SELECT nama, stok, harga_jual FROM products")
     products = cursor.fetchall()
     conn.close()
-    
     msg = "📋 *KATALOG PRODUK & STOK*\n------------------------\n"
     for p in products:
-        msg += f"• *{p[0]}* | Stok: {p[1]} | Harga: Rp {p[2]:,.0f}\n"
+        msg += f"• *{p[0]}* | Stok: {p[1]} | Harga: Rp {float(p[2]):,.0f}\n"
     await update.message.reply_text(msg, parse_mode="Markdown")
 
 async def export_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id not in ADMIN_IDS:
-        await update.message.reply_text("⛔ Akses ditolak.")
         return
-
-    await update.message.reply_text("⏳ Sedang menyusun laporan database, mohon tunggu...")
+    await update.message.reply_text("⏳ Sedang mengekstrak database Postgres Enterprise...")
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
@@ -265,59 +266,47 @@ async def export_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         sales = cursor.fetchall()
         conn.close()
 
-        filename = "Laporan_Penjualan_AZKO.csv"
+        filename = "Laporan_Enterprise_AZKO.csv"
         with open(filename, mode='w', newline='', encoding='utf-8') as file:
             writer = csv.writer(file)
-            writer.writerow(["ID Transaksi", "Tanggal & Waktu", "Nama Produk", "Jumlah (Unit)", "Total Omset (Rp)", "Laba Kotor (Rp)"])
+            writer.writerow(["ID", "Tanggal", "Nama Produk", "Jumlah", "Omset", "Laba Kotor"])
             writer.writerows(sales)
 
         with open(filename, 'rb') as file:
-            await update.message.reply_document(document=file, caption="📁 *Data Laporan Penjualan (CSV)*", parse_mode="Markdown")
-
+            await update.message.reply_document(document=file, caption="📁 *Data Ekspor PostgreSQL (CSV)*", parse_mode="Markdown")
         if os.path.exists(filename):
             os.remove(filename)
     except Exception as e:
-        await update.message.reply_text(f"⚠️ Gagal mengekspor laporan: {str(e)}")
+        await update.message.reply_text(f"⚠️ Error Ekspor: {str(e)}")
 
 async def chart_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id not in ADMIN_IDS:
-        await update.message.reply_text("⛔ Akses ditolak.")
         return
-
-    await update.message.reply_text("📊 Sedang menggambar grafik analitik visual...")
+    await update.message.reply_text("📊 Mengambil data *real-time* dari PostgreSQL...")
     try:
-        # Ambil data dari database (30 hari terakhir)
         data = get_pnl_report(30)
-        
-        # Siapkan data untuk grafik
         kategori = ['Omset', 'HPP', 'Pengeluaran', 'Laba Bersih']
         nilai = [data['total_omset'], data['total_hpp'], data['total_pengeluaran'], data['laba_bersih']]
-        warna = ['#4CAF50', '#FF9800', '#F44336', '#2196F3'] # Hijau, Orange, Merah, Biru
+        warna = ['#4CAF50', '#FF9800', '#F44336', '#2196F3']
 
-        # Buat figure grafik
         plt.figure(figsize=(8, 5))
         bars = plt.bar(kategori, nilai, color=warna)
-        
-        # Tambahkan label angka di atas setiap batang
         for bar in bars:
             yval = bar.get_height()
             plt.text(bar.get_x() + bar.get_width()/2, yval, f"Rp {int(yval):,}", ha='center', va='bottom', fontweight='bold')
 
-        plt.title("Grafik Kinerja Finansial AZ.KO (30 Hari Terakhir)", fontweight='bold')
+        plt.title("Grafik Kinerja Enterprise AZ.KO (30 Hari)", fontweight='bold')
         plt.ylabel("Nominal Rupiah (Rp)")
         plt.grid(axis='y', linestyle='--', alpha=0.6)
 
-        # Simpan grafik ke dalam memory (BytesIO) agar tidak perlu membuat file fisik di server
         buf = io.BytesIO()
         plt.savefig(buf, format='png', bbox_inches='tight')
         buf.seek(0)
         plt.close()
 
-        # Kirim foto grafik ke Telegram
-        await update.message.reply_photo(photo=buf, caption="📈 *Visualisasi Kinerja Finansial (30 Hari)*", parse_mode="Markdown")
-
+        await update.message.reply_photo(photo=buf, caption="📈 *Visualisasi Kinerja Finansial (PostgreSQL)*", parse_mode="Markdown")
     except Exception as e:
-        await update.message.reply_text(f"⚠️ Gagal membuat grafik: {str(e)}")
+        await update.message.reply_text(f"⚠️ Error Grafik: {str(e)}")
 
 async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_text = update.message.text
@@ -335,15 +324,9 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             for call in response.function_calls:
                 res = json.loads(execute_tool(call.name, call.args))
                 if res.get("success"):
-                    if res["action"] == "sale":
-                        msg = f"✅ *PENJUALAN DICATAT*\n{res['nama_produk']} ({res['jumlah']} unit)\nOmset: Rp {res['total_omset']:,.0f}\nSisa Stok: {res['sisa_stok']}"
-                    elif res["action"] == "restock":
-                        msg = f"📦 *STOK DITAMBAHKAN*\n{res['nama_produk']} (+{res['tambahan']} unit)\nTotal Stok Sekarang: {res['stok_baru']} unit"
-                    elif res["action"] == "expense":
-                        msg = f"💸 *PENGELUARAN DICATAT*\nKeterangan: {res['keterangan']}\nNominal: Rp {res['nominal']:,.0f}"
+                    msg = f"✅ *DB POSTGRES UPDATED*\nAksi: {res['action'].upper()}"
                 else:
                     msg = f"⚠️ Gagal: {res.get('message')}"
-                
                 await update.message.reply_text(msg, parse_mode="Markdown")
                 return
 
@@ -354,19 +337,15 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def main():
     init_enterprise_tables()
     app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
-    
-    app.add_handler(CommandHandler("start", lambda u, c: u.message.reply_text("🏢 AZ.KO vCOO Aktif.")))
+    app.add_handler(CommandHandler("start", lambda u, c: u.message.reply_text("🏢 AZ.KO Enterprise v3 Aktif (PostgreSQL).")))
     app.add_handler(CommandHandler("catalog", catalog_handler))
     app.add_handler(CommandHandler("stock", catalog_handler))
     app.add_handler(CommandHandler("pnl", pnl_handler))
     app.add_handler(CommandHandler("export", export_handler))
-    
-    # DAFTARKAN COMMAND CHART BARU DI SINI
     app.add_handler(CommandHandler("chart", chart_handler))
-    
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_ai_chat))
     
-    print("🚀 AZ.KO Enterprise v2 Running...")
+    print("🚀 AZ.KO Enterprise v3 (Postgres) Menunggu Deploy Railway...")
     app.run_polling(drop_pending_updates=True)
 
 if __name__ == '__main__':

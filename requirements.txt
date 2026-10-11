@@ -7,3 +7,4 @@ matplotlib
 schedule
 apscheduler
 openpyxl
+psycopg2-binary
