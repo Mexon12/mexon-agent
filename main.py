@@ -31,7 +31,7 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
 genai.configure(api_key=GEMINI_API_KEY)
-# Mengatur urutan model utama 3.5 dan cadangan 1.5 sesuai permintaan
+# Menggunakan model utama 3.5-flash dan cadangan 1.5-flash
 FALLBACK_MODELS = ["gemini-3.5-flash", "gemini-1.5-flash"]
 
 # --- 2. KONEKSI & INISIALISASI DATABASE BERSIH ---
@@ -158,6 +158,26 @@ def db_record_sale(telegram_id: int, branch_id: int, product_name: str, qty: int
     log_audit(telegram_id, "RECORD_SALE", f"Terjual {qty}x {product_name} (Rp {total_rev:,.0f})", branch_id)
     return f"✅ Berhasil mencatat penjualan {qty}x {product_name}.\nTotal Omset: Rp {total_rev:,.0f}{alert_msg}"
 
+def db_void_last_sale(telegram_id: int, branch_id: int):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT id, product_name, qty FROM sales_transactions WHERE branch_id = %s ORDER BY created_at DESC LIMIT 1;", (branch_id,))
+    row = cur.fetchone()
+    if not row:
+        cur.close()
+        conn.close()
+        return "⚠️ Tidak ada riwayat transaksi penjualan terakhir yang bisa dibatalkan di cabang ini."
+    
+    sale_id, product_name, qty = row
+    cur.execute("UPDATE products_enterprise SET stok = stok + %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (qty, product_name, branch_id))
+    cur.execute("DELETE FROM sales_transactions WHERE id = %s;", (sale_id,))
+    conn.commit()
+    cur.close()
+    conn.close()
+    
+    log_audit(telegram_id, "VOID_SALE", f"Membatalkan transaksi terakhir {qty}x {product_name} & stok dikembalikan", branch_id)
+    return f"🔄 **TRANSAKSI DIBATALKAN (VOID)**\n• Produk: {product_name}\n• Qty dikembalikan ke stok: {qty} unit\n• Data transaksi terakhir telah dihapus dari sistem."
+
 def db_add_expense(telegram_id: int, branch_id: int, description: str, amount: float):
     conn = get_db_connection()
     cur = conn.cursor()
@@ -218,6 +238,7 @@ def db_get_sales_analytics(branch_id: int):
     laba_bersih = total_laba_kotor - total_expense
     total_terjual = df_sales['qty'].sum()
 
+    # Pembuatan Grafik Analisis Visual
     plt.figure(figsize=(8, 4))
     product_summary = df_sales.groupby('product_name')['qty'].sum()
     product_summary.plot(kind='bar', color='skyblue', edgecolor='black')
@@ -294,22 +315,23 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         system_prompt = f"""
-        Anda adalah AZ.KO, Virtual Chief Operating Officer (COO) Enterprise. Cabang aktif user saat ini: {branch_id}.
+        Anda adalah AZ.KO, Virtual Chief Operating Officer (COO) Enterprise. Role user saat ini: '{role}', Cabang aktif: {branch_id}.
         Analisis pesan user dan balas HANYA dengan format JSON valid murni tanpa teks lain.
-        Pilihan fungsi:
+        Pilihan fungsi yang tersedia:
         1. db_add_product (params: product_name, price, hpp, stok) -> Tambah produk
         2. db_record_sale (params: product_name, qty) -> Catat penjualan
-        3. db_add_expense (params: description, amount) -> Catat pengeluaran operasional
-        4. db_switch_branch (params: branch_id) -> Pindah cabang (1 untuk Pusat, 2 untuk Lahat)
-        5. db_get_stock_status (params: kosong {{}}) -> Cek stok
-        6. db_get_sales_analytics (params: kosong {{}}) -> Analisis keuangan & grafik
-        7. db_get_audit_logs (params: kosong {{}}) -> Lihat audit log
-        8. chat (params: reply) -> Sapaan atau tanya jawab
+        3. db_void_last_sale (params: kosong {{}}) -> Batalkan transaksi penjualan terakhir / void sale
+        4. db_add_expense (params: description, amount) -> Catat pengeluaran operasional
+        5. db_switch_branch (params: branch_id) -> Pindah cabang (1 untuk Pusat, 2 untuk Lahat)
+        6. db_get_stock_status (params: kosong {{}}) -> Cek stok
+        7. db_get_sales_analytics (params: kosong {{}}) -> Analisis keuangan & grafik visual
+        8. db_get_audit_logs (params: kosong {{}}) -> Lihat audit log
+        9. chat (params: reply) -> Sapaan atau tanya jawab umum
         
         CONTOH FORMAT JSON:
-        {{"action": "db_add_expense", "params": {{"description": "Bayar Listrik", "amount": 150000}}}}
+        {{"action": "db_get_sales_analytics", "params": {{}}}}
         Atau
-        {{"action": "db_switch_branch", "params": {{"branch_id": 2}}}}
+        {{"action": "db_record_sale", "params": {{"product_name": "Kopi Susu", "qty": 1}}}}
         """
 
         ai_response_text = generate_with_fallback(system_prompt, user_text)
@@ -322,11 +344,19 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         action = data.get("action")
         args = data.get("params", {})
         
+        # Validasi RBAC Keamanan Backend
+        if action in ["db_add_product", "db_get_sales_analytics", "db_get_audit_logs"] and role not in ['owner', 'manager']:
+            await update.message.reply_text("⛔ **Akses Ditolak**: Perintah ini memerlukan hak akses tingkat Manager atau Owner.")
+            return
+
         if action == "db_add_product":
             msg = db_add_product(user_id, branch_id, args.get("product_name"), float(args.get("price", 0)), float(args.get("hpp", 0)), int(args.get("stok", 0)))
             await update.message.reply_text(msg)
         elif action == "db_record_sale":
             msg = db_record_sale(user_id, branch_id, args.get("product_name"), int(args.get("qty", 1)))
+            await update.message.reply_text(msg, parse_mode="Markdown")
+        elif action == "db_void_last_sale":
+            msg = db_void_last_sale(user_id, branch_id)
             await update.message.reply_text(msg, parse_mode="Markdown")
         elif action == "db_add_expense":
             msg = db_add_expense(user_id, branch_id, args.get("description"), float(args.get("amount", 0)))
@@ -358,7 +388,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"SYSTEM ERROR:\n{fatal_err}")
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("🤖 **AZ.KO Enterprise Pro Active**\n\nSistem manajemen operasional, multi-cabang, pengeluaran, analitik grafik, dan alert stok aktif.")
+    await update.message.reply_text("🤖 **AZ.KO Enterprise Pro Active**\n\nSistem manajemen operasional, analitik grafik, multi-cabang, pengeluaran, void, dan RBAC aktif.")
 
 # --- 7. MAIN RUNNER ---
 def main():
@@ -372,7 +402,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO All-in-One Enterprise berjalan stabil dengan model 3.5 & 1.5!")
+    logger.info("✅ Bot AZ.KO Enterprise Advanced berjalan stabil menggunakan Gemini 3.5 Flash!")
     app.run_polling()
 
 if __name__ == "__main__":
