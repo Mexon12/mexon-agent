@@ -34,7 +34,7 @@ genai.configure(api_key=GEMINI_API_KEY)
 
 FALLBACK_MODELS = ["gemini-3.5-flash", "gemini-1.5-flash"]
 
-# --- 2. KONEKSI & INISIALISASI DATABASE BERSIH ---
+# --- 2. KONEKSI & INISIALISASI TABEL BARU ---
 def get_db_connection():
     return psycopg2.connect(DATABASE_URL)
 
@@ -50,8 +50,9 @@ def init_db():
     for admin_id in ADMIN_IDS:
         cur.execute("INSERT INTO users (telegram_id, role, branch_id) VALUES (%s, 'owner', 1) ON CONFLICT (telegram_id) DO NOTHING;", (admin_id,))
 
+    # Menggunakan nama tabel baru (products_enterprise) agar terbebas dari kolom warisan tabel lama
     cur.execute("""
-        CREATE TABLE IF NOT EXISTS products (
+        CREATE TABLE IF NOT EXISTS products_enterprise (
             id SERIAL PRIMARY KEY, 
             product_name VARCHAR(255) NOT NULL, 
             price NUMERIC(12, 2) NOT NULL DEFAULT 0, 
@@ -60,35 +61,6 @@ def init_db():
             branch_id INTEGER DEFAULT 1
         );
     """)
-    
-    # Migrasi total untuk membersihkan kolom sisa seperti 'harga_jual', 'nama', dll.
-    cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name='products' AND column_name='harga_jual';")
-    if cur.fetchone():
-        cur.execute("UPDATE products SET price = harga_jual WHERE price = 0 AND harga_jual IS NOT NULL;")
-        cur.execute("ALTER TABLE products DROP COLUMN IF EXISTS harga_jual;")
-
-    cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name='products' AND column_name='nama';")
-    if cur.fetchone():
-        cur.execute("UPDATE products SET product_name = nama WHERE product_name IS NULL OR product_name = 'Produk';")
-        cur.execute("ALTER TABLE products DROP COLUMN IF EXISTS nama;")
-
-    legacy_columns = ['harga', 'modal', 'stock', 'name']
-    for col in legacy_columns:
-        cur.execute(f"SELECT column_name FROM information_schema.columns WHERE table_name='products' AND column_name='{col}';")
-        if cur.fetchone():
-            try:
-                if col == 'stock':
-                    cur.execute("UPDATE products SET stok = stock WHERE stok = 0;")
-                elif col == 'harga':
-                    cur.execute("UPDATE products SET price = harga WHERE price = 0;")
-                elif col == 'modal':
-                    cur.execute("UPDATE products SET hpp = modal WHERE hpp = 0;")
-                elif col == 'name':
-                    cur.execute("UPDATE products SET product_name = name WHERE product_name = 'Produk' OR product_name IS NULL;")
-                
-                cur.execute(f"ALTER TABLE products DROP COLUMN IF EXISTS {col};")
-            except Exception as mig_err:
-                logger.warning(f"Catatan migrasi kolom {col}: {mig_err}")
 
     cur.execute("""
         CREATE TABLE IF NOT EXISTS sales_transactions (
@@ -132,7 +104,7 @@ def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: f
     cur = conn.cursor()
     try:
         cur.execute(
-            "INSERT INTO products (product_name, price, hpp, stok, branch_id) VALUES (%s, %s, %s, %s, %s);",
+            "INSERT INTO products_enterprise (product_name, price, hpp, stok, branch_id) VALUES (%s, %s, %s, %s, %s);",
             (product_name, price, hpp, stok, branch_id)
         )
         conn.commit()
@@ -148,7 +120,7 @@ def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: f
 def db_record_sale(telegram_id: int, branch_id: int, product_name: str, qty: int):
     conn = get_db_connection()
     cur = conn.cursor()
-    cur.execute("SELECT price, hpp, stok FROM products WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (product_name, branch_id))
+    cur.execute("SELECT price, hpp, stok FROM products_enterprise WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (product_name, branch_id))
     row = cur.fetchone()
     if not row: 
         cur.close()
@@ -162,7 +134,7 @@ def db_record_sale(telegram_id: int, branch_id: int, product_name: str, qty: int
         return f"Stok '{product_name}' tidak cukup! Sisa stok cabang ini: {stok} unit."
     
     total_rev, total_hpp = float(price) * qty, float(hpp) * qty
-    cur.execute("UPDATE products SET stok = stok - %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (qty, product_name, branch_id))
+    cur.execute("UPDATE products_enterprise SET stok = stok - %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (qty, product_name, branch_id))
     cur.execute("INSERT INTO sales_transactions (product_name, qty, total_revenue, total_hpp, branch_id) VALUES (%s, %s, %s, %s, %s);", (product_name, qty, total_rev, total_hpp, branch_id))
     conn.commit()
     cur.close()
@@ -174,7 +146,7 @@ def db_record_sale(telegram_id: int, branch_id: int, product_name: str, qty: int
 def db_get_stock_status(branch_id: int):
     conn = get_db_connection()
     cur = conn.cursor()
-    cur.execute("SELECT product_name, stok, price FROM products WHERE branch_id = %s;", (branch_id,))
+    cur.execute("SELECT product_name, stok, price FROM products_enterprise WHERE branch_id = %s;", (branch_id,))
     rows = cur.fetchall()
     conn.close()
     
