@@ -30,7 +30,7 @@ if GEMINI_API_KEY:
 else:
     client = None
 
-# Database Setup dengan Auto-Migration
+# Database Setup dengan Skema Enterprise Lengkap
 DB_NAME = "/data/azko_intelligence.db"
 
 def init_db():
@@ -41,11 +41,16 @@ def init_db():
         CREATE TABLE IF NOT EXISTS products (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             nama TEXT UNIQUE NOT NULL,
-            harga INTEGER NOT NULL
+            kategori TEXT DEFAULT 'Umum',
+            harga INTEGER NOT NULL,
+            modal INTEGER DEFAULT 0,
+            stok INTEGER DEFAULT 0,
+            min_stok INTEGER DEFAULT 5
         )
     ''')
     conn.commit()
 
+    # Auto-migration tambahan jika tabel sudah terlanjur ada versi lama
     columns_to_add = {
         "kategori": "TEXT DEFAULT 'Umum'",
         "modal": "INTEGER DEFAULT 0",
@@ -168,9 +173,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await update.message.reply_text(
         "🏢 **AZ.KO Enterprise Intelligence Agent Aktif**\n\n"
-        "💬 *Sekarang kamu bisa mengobrol santai seperti dengan karyawan!* Contoh:\n"
+        "💬 *Silakan mengobrol santai untuk mengelola gudang:* Contoh:\n"
         "• *'Tolong tambahkan produk Kemeja Flanel kategori Pakaian harga jual 150000 modal 90000 stok 50 min 5'*\n"
-        "• *'Tolong tambahkan stok Kemeja Flanel sebanyak 10 unit'*",
+        "• Atau gunakan perintah `/catalog` dan `/stock`",
         parse_mode="Markdown"
     )
 
@@ -234,7 +239,6 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if rows:
             catalog_str = "\n".join([f"- {r[0]} ({r[1]}): Stok {r[4]} | Jual: Rp {r[2]:,} | Modal: Rp {r[3]:,}" for r in rows])
 
-        # Konfigurasi Tool Calling untuk Gemini
         my_tools = [db_add_product, db_restock_product, db_outbound_product]
 
         prompt = (
@@ -243,6 +247,7 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"Pesan Admin: {user_text}"
         )
 
+        # Timeout dinaikkan ke 60 detik agar lebih leluasa
         response = await asyncio.wait_for(
             asyncio.to_thread(
                 client.models.generate_content,
@@ -253,10 +258,9 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     temperature=0.3
                 )
             ),
-            timeout=45.0
+            timeout=60.0
         )
 
-        # Periksa apakah model memanggil fungsi database
         if response.function_calls:
             for function_call in response.function_calls:
                 name = function_call.name
@@ -273,14 +277,13 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_text(f"⚡ **Aksi Eksekusi Otomatis ERP:**\n{result_msg}", parse_mode="Markdown")
                 return
 
-        # Jika tidak ada pemanggilan fungsi, kembalikan respons teks biasa dari AI
         if response.text:
             await update.message.reply_text(response.text)
         else:
             await update.message.reply_text("Perintah diterima, namun tidak ada tindakan database yang dipicu.")
 
     except asyncio.TimeoutError:
-        await update.message.reply_text("⚠️ Waktu habis: Server AI sibuk.")
+        await update.message.reply_text("⚠️ Waktu habis: Server AI sedang sibuk merespons. Silakan coba kirim ulang pesan Anda.")
     except Exception as e:
         logging.error(f"Error AI Chat: {str(e)}")
         await update.message.reply_text(f"⚠️ Error Sistem: {str(e)}")
