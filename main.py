@@ -227,7 +227,7 @@ def db_get_master_consolidation():
     df_exp_all = pd.read_sql_query("SELECT amount, branch_id FROM expenses;", conn)
     conn.close()
 
-    res = "👑 **MASTER CONSOLIDATED DASHBOARD (v10.5 Extended)**\n\n"
+    res = "👑 **MASTER CONSOLIDATED DASHBOARD (v10.5 Enterprise)**\n\n"
     grand_omset = 0
     grand_expense = 0
     grand_net = 0
@@ -357,19 +357,36 @@ def db_manage_shift(telegram_id: int, branch_id: int, action: str, cash_amount: 
     cur = conn.cursor()
     try:
         if action.upper() == "OPEN":
+            cur.execute("SELECT id FROM shifts WHERE branch_id = %s AND status = 'OPEN';", (branch_id,))
+            if cur.fetchone():
+                cur.close()
+                conn.close()
+                return "⚠️ Masih ada shift yang aktif/open di cabang ini. Harap tutup shift terlebih dahulu."
+            
             cur.execute("INSERT INTO shifts (telegram_id, status, start_cash, branch_id) VALUES (%s, 'OPEN', %s, %s);", (telegram_id, cash_amount, branch_id))
             conn.commit()
+            cur.close()
+            conn.close()
             return f"🟢 **SHIFT DIBUKA** (Kas awal: Rp {cash_amount:,.0f})"
+            
         elif action.upper() == "CLOSE":
-            cur.execute("UPDATE shifts SET status = 'CLOSED', end_cash = %s WHERE telegram_id = %s AND branch_id = %s AND status = 'OPEN';", (cash_amount, telegram_id, branch_id))
+            cur.execute("SELECT id FROM shifts WHERE branch_id = %s AND status = 'OPEN' ORDER BY created_at DESC LIMIT 1;", (branch_id,))
+            row = cur.fetchone()
+            if not row:
+                cur.close()
+                conn.close()
+                return "⚠️ Tidak ada shift yang sedang OPEN untuk ditutup di cabang ini."
+            
+            shift_id = row[0]
+            cur.execute("UPDATE shifts SET status = 'CLOSED', end_cash = %s WHERE id = %s;", (cash_amount, shift_id))
             conn.commit()
+            cur.close()
+            conn.close()
             return f"🔴 **SHIFT DITUTUP** (Kas akhir: Rp {cash_amount:,.0f})"
+            
         return "⚠️ Perintah shift tidak valid."
     except Exception as e:
         return f"❌ Gagal kelola shift: {e}"
-    finally:
-        cur.close()
-        conn.close()
 
 def request_approval_for_expense(telegram_id: int, branch_id: int, description: str, amount: float):
     conn = get_db_connection()
@@ -670,6 +687,21 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(msg, parse_mode="Markdown")
         return
 
+    # --- KEYWORD INTERCEPTOR UNTUK SHIFT ---
+    if "buka shift" in user_text:
+        numbers = re.findall(r'\d+', user_text.replace('.', '').replace(',', ''))
+        cash_val = float(numbers[0]) if numbers else 0
+        msg = db_manage_shift(user_id, branch_id, "OPEN", cash_val)
+        await update.message.reply_text(msg, parse_mode="Markdown")
+        return
+
+    if "tutup shift" in user_text:
+        numbers = re.findall(r'\d+', user_text.replace('.', '').replace(',', ''))
+        cash_val = float(numbers[0]) if numbers else 0
+        msg = db_manage_shift(user_id, branch_id, "CLOSE", cash_val)
+        await update.message.reply_text(msg, parse_mode="Markdown")
+        return
+
     try:
         system_prompt = f"""
         Anda adalah AZ.KO CFO v10.5. Role: {role}, Cabang: {branch_id}. Balas HANYA JSON valid.
@@ -703,23 +735,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif action == "db_manage_shift":
             msg = db_manage_shift(user_id, branch_id, args.get("action", "OPEN"), float(args.get("cash_amount", 0)))
             await update.message.reply_text(msg, parse_mode="Markdown")
-        elif action == "db_add_expense":
-            desc = args.get("description")
-            amount = float(args.get("amount", 0))
-            if amount > 100000 and role == 'cashier':
-                approval_id = request_approval_for_expense(user_id, branch_id, desc, amount)
-                keyboard = [[InlineKeyboardButton("✅ Setujui", callback_data=f"app_exp_{approval_id}"), InlineKeyboardButton("❌ Tolak", callback_data=f"rej_exp_{approval_id}")]]
-                for admin_id in ADMIN_IDS:
-                    await context.bot.send_message(chat_id=admin_id, text=f"⚠️ **Persetujuan Pengeluaran**\nCabang {branch_id}: {desc} (Rp {amount:,.0f})", reply_markup=InlineKeyboardMarkup(keyboard))
-                await update.message.reply_text("⏳ Pengeluaran > Rp 100rb memerlukan persetujuan Owner.")
-                return
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute("INSERT INTO expenses (telegram_id, invoice_no, description, amount, branch_id) VALUES (%s, '-', %s, %s, %s);", (user_id, desc, amount, branch_id))
-            conn.commit()
-            cur.close()
-            conn.close()
-            await update.message.reply_text(f"✅ Pengeluaran dicatat: {desc} (Rp {amount:,.0f})")
         elif action == "db_get_sales_analytics":
             msg, chart_path = db_get_sales_analytics(branch_id)
             if chart_path and os.path.exists(chart_path):
