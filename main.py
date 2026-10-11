@@ -27,8 +27,8 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 DATABASE_URL = os.getenv("DATABASE_URL")
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
-# Menggunakan model Groq Llama 3.3 terbaru yang aktif
-GROQ_MODEL = "llama-3.3-70b-versatile"
+# Menggunakan model Groq 8B Instant yang pasti aktif di semua akun gratis
+GROQ_MODEL = "llama-3.1-8b-instant"
 
 client_groq = Groq(api_key=GROQ_API_KEY)
 
@@ -220,7 +220,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"🚨 **SYSTEM ERROR**\n`{fatal_err}`", parse_mode="Markdown")
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("🤖 **AZ.KO Enterprise Active (Groq Engine)**\n\nSistem manajemen operasional perusahaan siap digunakan.", parse_mode="Markdown")
+    await update.message.reply_text("🤖 **AZ.KO Enterprise Active (Groq 8B Engine)**\n\nSistem manajemen operasional perusahaan siap digunakan.", parse_mode="Markdown")
 
 # --- 7. MAIN APPLICATION RUNNER ---
 def main():
