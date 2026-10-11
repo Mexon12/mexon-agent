@@ -61,7 +61,12 @@ def init_db():
         );
     """)
     
-    # Pembersihan migrasi total untuk mengatasi kolom sisa 'nama'
+    # Migrasi total untuk membersihkan kolom sisa seperti 'harga_jual', 'nama', dll.
+    cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name='products' AND column_name='harga_jual';")
+    if cur.fetchone():
+        cur.execute("UPDATE products SET price = harga_jual WHERE price = 0 AND harga_jual IS NOT NULL;")
+        cur.execute("ALTER TABLE products DROP COLUMN IF EXISTS harga_jual;")
+
     cur.execute("SELECT column_name FROM information_schema.columns WHERE table_name='products' AND column_name='nama';")
     if cur.fetchone():
         cur.execute("UPDATE products SET product_name = nama WHERE product_name IS NULL OR product_name = 'Produk';")
@@ -296,7 +301,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             msg = "Perintah tidak dikenali oleh sistem enterprise AZ.KO."
             
-        # Mengirim pesan tanpa parse_mode agar aman dari error format karakter khusus Telegram
         await update.message.reply_text(msg)
 
     except Exception as fatal_err:
