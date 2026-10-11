@@ -8,7 +8,6 @@ import pandas as pd
 import openpyxl
 import json
 import re
-from datetime import datetime
 
 from telegram import Update, InputFile
 from telegram.ext import (
@@ -19,7 +18,6 @@ from telegram.ext import (
     ContextTypes,
 )
 import google.generativeai as genai
-from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 # --- 1. KONFIGURASI API & LOGGING ---
 logging.basicConfig(
@@ -35,9 +33,6 @@ ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
 genai.configure(api_key=GEMINI_API_KEY)
 FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-1.5-flash"]
-
-# Global application reference for scheduler broadcasts
-telegram_app = None
 
 # --- 2. KONEKSI & INISIALISASI DATABASE ---
 def get_db_connection():
@@ -127,7 +122,6 @@ def log_audit(telegram_id: int, action: str, details: str, branch_id: int = None
 
 # --- 4. TOOL DATABASE & FITUR PRO ULTIMATE ---
 def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: float, hpp: float, stok: int):
-    # Margin Safety Control: Cek apakah harga jual di bawah modal
     if price < hpp:
         return f"❌ **MARGIN SAFETY ERROR**: Harga jual (Rp {price:,.0f}) tidak boleh lebih rendah dari modal/HPP (Rp {hpp:,.0f})!"
 
@@ -282,7 +276,6 @@ def db_get_sales_analytics(branch_id: int):
     laba_bersih = total_laba_kotor - total_expense
     total_terjual = df_sales['qty'].sum()
 
-    # Grafik Multi-Dimensi (Performa Produk & Komparasi Keuangan)
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 5))
     
     product_summary = df_sales.groupby('product_name')['qty'].sum()
@@ -367,23 +360,7 @@ def generate_with_fallback(system_prompt, user_text):
             continue
     raise Exception(f"Semua model Gemini gagal: {last_error}")
 
-# --- 6. SCHEDULED BROADCAST TASK ---
-async def daily_financial_broadcast():
-    if not telegram_app or not ADMIN_IDS:
-        return
-    for admin_id in ADMIN_IDS:
-        try:
-            msg, chart_path = db_get_sales_analytics(1) # Default Cabang Pusat
-            caption = "🔔 **BROADCAST OTOMATIS: REKAP HARIAN AZ.KO**\n\n" + msg
-            if chart_path and os.path.exists(chart_path):
-                with open(chart_path, 'rb') as photo:
-                    await telegram_app.bot.send_photo(chat_id=admin_id, photo=photo, caption=caption, parse_mode="Markdown")
-            else:
-                await telegram_app.bot.send_message(chat_id=admin_id, text=caption, parse_mode="Markdown")
-        except Exception as e:
-            logger.error(f"Gagal mengirim broadcast otomatis: {e}")
-
-# --- 7. TELEGRAM HANDLERS ---
+# --- 6. TELEGRAM HANDLERS ---
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_text = update.message.text
     user_id = update.effective_user.id
@@ -484,11 +461,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"SYSTEM ERROR:\n{fatal_err}")
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("🤖 **AZ.KO Enterprise Pro Ultimate v2 Active**\n\nFitur lengkap: Grafik Multi-Dimensi, Prediksi AI Inventory, Margin Safety, Excel Export, PO Supplier, Void, & Scheduled Broadcast.")
+    await update.message.reply_text("🤖 **AZ.KO Enterprise Pro Ultimate v2 Active**\n\nFitur lengkap: Grafik Multi-Dimensi, Prediksi AI Inventory, Margin Safety, Excel Export, PO Supplier, dan Void.")
 
-# --- 8. MAIN RUNNER ---
+# --- 7. MAIN RUNNER ---
 def main():
-    global telegram_app
     if not TELEGRAM_TOKEN or not GEMINI_API_KEY or not DATABASE_URL:
         logger.error("❌ Variabel environment belum lengkap!")
         return
@@ -496,15 +472,9 @@ def main():
     init_db()
     
     app = Application.builder().token(TELEGRAM_TOKEN).build()
-    telegram_app = app
     
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
-    
-    # Setup Background Scheduler untuk laporan otomatis setiap malam pukul 21:00
-    scheduler = AsyncIOScheduler()
-    scheduler.add_job(daily_financial_broadcast, 'cron', hour=21, minute=0)
-    scheduler.start()
     
     logger.info("✅ Bot AZ.KO Enterprise Ultimate v2 Berjalan Stabil!")
     app.run_polling()
