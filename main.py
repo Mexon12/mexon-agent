@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
 from google import genai
-from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.schedulers.background import BackgroundScheduler
 
 # Setup Logging
 logging.basicConfig(
@@ -55,7 +55,7 @@ def is_admin(user_id: int) -> bool:
     return str(user_id).strip() == str(ADMIN_ID).strip()
 
 # --- FUNGSI KIRIM LAPORAN OTOMATIS (PROACTIVE BRIEFING) ---
-async def send_daily_briefing(application: Application):
+def send_daily_briefing(application: Application):
     """Fungsi yang dipanggil otomatis setiap jam 08:00 pagi"""
     if not ADMIN_ID or not ADMIN_ID.isdigit():
         logging.warning("ADMIN_ID belum diatur atau bukan angka valid, laporan otomatis dilewati.")
@@ -80,8 +80,7 @@ async def send_daily_briefing(application: Application):
             "memberikan evaluasi operasional singkat, dan menyemangati hari kerja. Buat padat dan ringkas."
         )
 
-        response = await asyncio.to_thread(
-            client.models.generate_content,
+        response = client.models.generate_content(
             model='gemini-3.8-flash',
             contents=prompt
         )
@@ -92,7 +91,11 @@ async def send_daily_briefing(application: Application):
             f"{response.text}"
         )
 
-        await application.bot.send_message(chat_id=int(ADMIN_ID), text=pesan_briefing, parse_mode="Markdown")
+        # Menjalankan pengiriman pesan asinkron di latar belakang scheduler
+        asyncio.run_coroutine_threadsafe(
+            application.bot.send_message(chat_id=int(ADMIN_ID), text=pesan_briefing, parse_mode="Markdown"),
+            application.loop
+        )
         logging.info("Daily briefing berhasil dikirim ke Admin.")
 
     except Exception as e:
@@ -361,8 +364,8 @@ def main():
 
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
 
-    # Inisialisasi Penjadwal Otomatis (APScheduler)
-    scheduler = AsyncIOScheduler(timezone="Asia/Jakarta")
+    # Inisialisasi BackgroundScheduler agar berjalan mulus tanpa error event loop
+    scheduler = BackgroundScheduler(timezone="Asia/Jakarta")
     scheduler.add_job(send_daily_briefing, 'cron', hour=8, minute=0, args=[app])
     scheduler.start()
 
@@ -376,7 +379,7 @@ def main():
     app.add_handler(CommandHandler("export", export_csv))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_ai_chat))
 
-    print("🤖 AZ.KO Back Office Intelligence Agent Running with Scheduler...")
+    print("🤖 AZ.KO Back Office Intelligence Agent Running with Background Scheduler...")
     app.run_polling(drop_pending_updates=True)
 
 if __name__ == '__main__':
