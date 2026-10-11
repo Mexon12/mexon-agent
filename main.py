@@ -31,8 +31,8 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
 genai.configure(api_key=GEMINI_API_KEY)
-# Menggunakan model utama Gemini 3.5 Flash dan cadangan 1.5 Flash sesuai permintaan
-FALLBACK_MODELS = ["gemini-3.5-flash", "gemini-1.5-flash"]
+# Menggunakan model Gemini 3.5 Flash Lite sebagai utama dan 1.5 Flash sebagai cadangan
+FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-1.5-flash"]
 
 # --- 2. KONEKSI & INISIALISASI DATABASE BERSIH ---
 def get_db_connection():
@@ -400,7 +400,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise Advanced berjalan menggunakan Gemini 3.5 Flash!")
+    logger.info("✅ Bot AZ.KO Enterprise Advanced berjalan menggunakan Gemini 3.5 Flash Lite!")
     app.run_polling()
 
 if __name__ == "__main__":
