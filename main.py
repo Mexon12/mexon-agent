@@ -31,7 +31,7 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
 genai.configure(api_key=GEMINI_API_KEY)
-# Menggunakan model utama 3.5-flash dan cadangan 1.5-flash
+# Menggunakan model utama Gemini 3.5 Flash dan cadangan 1.5 Flash sesuai permintaan
 FALLBACK_MODELS = ["gemini-3.5-flash", "gemini-1.5-flash"]
 
 # --- 2. KONEKSI & INISIALISASI DATABASE BERSIH ---
@@ -238,7 +238,6 @@ def db_get_sales_analytics(branch_id: int):
     laba_bersih = total_laba_kotor - total_expense
     total_terjual = df_sales['qty'].sum()
 
-    # Pembuatan Grafik Analisis Visual
     plt.figure(figsize=(8, 4))
     product_summary = df_sales.groupby('product_name')['qty'].sum()
     product_summary.plot(kind='bar', color='skyblue', edgecolor='black')
@@ -329,9 +328,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         9. chat (params: reply) -> Sapaan atau tanya jawab umum
         
         CONTOH FORMAT JSON:
-        {{"action": "db_get_sales_analytics", "params": {{}}}}
+        {{"action": "db_record_sale", "params": {{"product_name": "Kopi Susu Aren", "qty": 1}}}}
         Atau
-        {{"action": "db_record_sale", "params": {{"product_name": "Kopi Susu", "qty": 1}}}}
+        {{"action": "db_get_sales_analytics", "params": {{}}}}
         """
 
         ai_response_text = generate_with_fallback(system_prompt, user_text)
@@ -344,7 +343,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         action = data.get("action")
         args = data.get("params", {})
         
-        # Validasi RBAC Keamanan Backend
         if action in ["db_add_product", "db_get_sales_analytics", "db_get_audit_logs"] and role not in ['owner', 'manager']:
             await update.message.reply_text("⛔ **Akses Ditolak**: Perintah ini memerlukan hak akses tingkat Manager atau Owner.")
             return
@@ -402,7 +400,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise Advanced berjalan stabil menggunakan Gemini 3.5 Flash!")
+    logger.info("✅ Bot AZ.KO Enterprise Advanced berjalan menggunakan Gemini 3.5 Flash!")
     app.run_polling()
 
 if __name__ == "__main__":
