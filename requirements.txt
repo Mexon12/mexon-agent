@@ -8,3 +8,7 @@ schedule
 apscheduler
 openpyxl
 psycopg2-binary
+google-generativeai
+psycopg2-binary
+pandas
+matplotlib
