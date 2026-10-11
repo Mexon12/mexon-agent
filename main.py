@@ -50,7 +50,6 @@ def init_db():
     ''')
     conn.commit()
 
-    # Auto-migration tambahan jika tabel sudah terlanjur ada versi lama
     columns_to_add = {
         "kategori": "TEXT DEFAULT 'Umum'",
         "modal": "INTEGER DEFAULT 0",
@@ -175,7 +174,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🏢 **AZ.KO Enterprise Intelligence Agent Aktif**\n\n"
         "💬 *Silakan mengobrol santai untuk mengelola gudang:* Contoh:\n"
         "• *'Tolong tambahkan produk Kemeja Flanel kategori Pakaian harga jual 150000 modal 90000 stok 50 min 5'*\n"
-        "• Atau gunakan perintah `/catalog` dan `/stock`",
+        "• Atau gunakan perintah instan: `/catalog`, `/stock`, atau `/addproduct ...`",
         parse_mode="Markdown"
     )
 
@@ -247,11 +246,10 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"Pesan Admin: {user_text}"
         )
 
-        # Timeout dinaikkan ke 60 detik agar lebih leluasa
         response = await asyncio.wait_for(
             asyncio.to_thread(
                 client.models.generate_content,
-                model='gemini-2.5-flash',
+                model='gemini-3.8-flash',
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     tools=my_tools,
@@ -283,7 +281,7 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("Perintah diterima, namun tidak ada tindakan database yang dipicu.")
 
     except asyncio.TimeoutError:
-        await update.message.reply_text("⚠️ Waktu habis: Server AI sedang sibuk merespons. Silakan coba kirim ulang pesan Anda.")
+        await update.message.reply_text("⚠️ Waktu habis: Server AI sibuk merespons. Silakan coba kirim ulang pesan Anda.")
     except Exception as e:
         logging.error(f"Error AI Chat: {str(e)}")
         await update.message.reply_text(f"⚠️ Error Sistem: {str(e)}")
