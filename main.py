@@ -36,7 +36,7 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
 genai.configure(api_key=GEMINI_API_KEY)
-FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-1.5-flash"]
+FALLBACK_MODELS = ["gemini-2.5-flash", "gemini-1.5-flash"]
 
 telegram_app = None
 
@@ -161,7 +161,7 @@ def log_audit(telegram_id: int, action: str, details: str, branch_id: int = None
     cur.close()
     conn.close()
 
-# --- 4. TOOL DATABASE & OPTIMIZED gTTS VOICE GENERATOR ---
+# --- 4. TOOL DATABASE & OCR VISION SCANNER ---
 def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: float, hpp: float, stok: int):
     if price < hpp:
         return f"❌ **MARGIN SAFETY ERROR**: Harga jual (Rp {price:,.0f}) tidak boleh lebih rendah dari modal/HPP (Rp {hpp:,.0f})!"
@@ -378,7 +378,6 @@ def db_generate_gtts_audio(branch_id: int):
     qty = int(df_sales['qty'].iloc[0]) if not df_sales.empty and pd.notna(df_sales['qty'].iloc[0]) else 0
     exp = float(df_exp['exp'].iloc[0]) if not df_exp.empty and pd.notna(df_exp['exp'].iloc[0]) else 0
 
-    # Naskah dioptimalkan dengan tanda baca agar jeda baca gTTS lebih natural
     script_text = (
         f"Halo Bos... Laporan ringkas untuk performa Cabang {branch_id} nih. "
         f"Hari ini, kita berhasil menjual sekitar {qty} unit produk, dengan total omset bersih terkumpul di angka {int(omset):,} rupiah. "
@@ -390,6 +389,16 @@ def db_generate_gtts_audio(branch_id: int):
     tts = gTTS(text=script_text, lang='id', slow=False)
     tts.save(audio_filename)
     return audio_filename, script_text
+
+def db_process_ocr_expense(telegram_id: int, branch_id: int, description: str, amount: float):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("INSERT INTO expenses (telegram_id, description, amount, branch_id) VALUES (%s, %s, %s, %s);", (telegram_id, description, amount, branch_id))
+    conn.commit()
+    cur.close()
+    conn.close()
+    log_audit(telegram_id, "OCR_EXPENSE", f"Scan nota otomatis: {description} (Rp {amount:,.0f})", branch_id)
+    return f"✅ **OCR SCAN NOTA BERHASIL DICATAT!**\n• Keterangan: {description}\n• Total Nominal: Rp {amount:,.0f}\n• Dicatat di Cabang: {branch_id}"
 
 def db_get_staff_scorecard(branch_id: int):
     conn = get_db_connection()
@@ -416,7 +425,7 @@ def db_backup_database(telegram_id: int):
     tables = ["branches", "users", "products_enterprise", "sales_transactions", "expenses", "purchases", "shifts", "pending_approvals", "audit_logs"]
     
     with open(backup_filename, "w", encoding="utf-8") as f:
-        f.write(f"-- BACKUP DATABASE AZ.KO ENTERPRISE v8.4 (gTTS Optimized) --\n\n")
+        f.write(f"-- BACKUP DATABASE AZ.KO ENTERPRISE v9.0 (OCR Vision Suite) --\n\n")
         for table in tables:
             try:
                 cur.execute(f"SELECT * FROM {table};")
@@ -492,24 +501,24 @@ def db_get_sales_analytics(branch_id: int):
     categories = ['Omset', 'HPP Modal', 'Pajak PPN', 'Pengeluaran', 'Laba Bersih']
     values = [float(total_omset), float(total_hpp), float(total_tax), float(total_expense), float(laba_bersih)]
     ax2.bar(categories, values, color=['green', 'orange', 'purple', 'red', 'blue'], edgecolor='black')
-    ax2.set_title('Komparasi Keuangan Pro v8.4')
+    ax2.set_title('Komparasi Keuangan Pro v9.0')
     ax2.set_ylabel('Rupiah (Rp)')
     ax2.tick_params(axis='x', rotation=25)
 
     plt.tight_layout()
-    chart_path = 'sales_analytics_prov84.png'
+    chart_path = 'sales_analytics_prov90.png'
     plt.savefig(chart_path)
     plt.close()
 
     summary_text = (
-        f"📊 **LAPORAN KEUANGAN PRO ULTIMATE v8.4**\n\n"
+        f"📊 **LAPORAN KEUANGAN PRO ULTIMATE v9.0**\n\n"
         f"• Total Terjual: `{total_terjual} unit`\n"
         f"• Total Omset: `Rp {total_omset:,.0f}`\n"
         f"• Total PPN (11%): `Rp {total_tax:,.0f}`\n"
         f"• Total HPP Modal: `Rp {total_hpp:,.0f}`\n"
         f"• Total Pengeluaran: `Rp {total_expense:,.0f}`\n"
         f"• **Laba Bersih Akhir: Rp {laba_bersih:,.0f}**\n\n"
-        f"👑 *AI CFO Suite Active*: Dilengkapi Prediksi Cash Flow & Free gTTS Voice Note."
+        f"👑 *AI CFO Suite Active*: Dilengkapi Prediksi Cash Flow, gTTS Voice, & OCR Vision Scanner."
     )
     return summary_text, chart_path
 
@@ -524,7 +533,7 @@ def db_export_excel(branch_id: int):
     df_score = pd.read_sql_query("SELECT telegram_id, COUNT(id) as total_transaksi, SUM(total_revenue) as total_omset FROM sales_transactions WHERE branch_id = %s GROUP BY telegram_id;", conn, params=(branch_id,))
     conn.close()
 
-    excel_path = 'laporan_enterprise_v84.xlsx'
+    excel_path = 'laporan_enterprise_v90.xlsx'
     with pd.ExcelWriter(excel_path, engine='openpyxl') as writer:
         df_sales.to_excel(writer, sheet_name='Penjualan', index=False)
         df_exp.to_excel(writer, sheet_name='Pengeluaran', index=False)
@@ -582,9 +591,9 @@ async def daily_financial_broadcast():
             
             if chart_path and os.path.exists(chart_path):
                 with open(chart_path, 'rb') as photo:
-                    await telegram_app.bot.send_photo(chat_id=admin_id, photo=photo, caption="🔔 **BROADCAST OTOMATIS AI CFO v8.4**\n\n" + msg, parse_mode="Markdown")
+                    await telegram_app.bot.send_photo(chat_id=admin_id, photo=photo, caption="🔔 **BROADCAST OTOMATIS AI CFO v9.0**\n\n" + msg, parse_mode="Markdown")
             else:
-                await telegram_app.bot.send_message(chat_id=admin_id, text="🔔 **BROADCAST OTOMATIS AI CFO v8.4**\n\n" + msg, parse_mode="Markdown")
+                await telegram_app.bot.send_message(chat_id=admin_id, text="🔔 **BROADCAST OTOMATIS AI CFO v9.0**\n\n" + msg, parse_mode="Markdown")
             
             if os.path.exists(audio_file):
                 with open(audio_file, 'rb') as voice:
@@ -597,9 +606,49 @@ async def post_init(application: Application):
     scheduler = AsyncIOScheduler()
     scheduler.add_job(daily_financial_broadcast, 'cron', hour=21, minute=0)
     scheduler.start()
-    logger.info("✅ APScheduler v8.4 AI CFO berhasil dimulai!")
+    logger.info("✅ APScheduler v9.0 AI CFO berhasil dimulai!")
 
-# --- 7. TELEGRAM HANDLERS & APPROVAL CALLBACK ---
+# --- 7. TELEGRAM HANDLERS (TEXT & PHOTO OCR) ---
+async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    role, branch_id = get_user_context(user_id)
+    if not role:
+        role, branch_id = 'owner', 1
+
+    await update.message.reply_text("📸 **OCR Vision Scanner Aktif**: Menganalisis gambar nota/struk belanja...")
+
+    try:
+        photo_file = await update.message.photo[-1].get_file()
+        photo_bytes = await photo_file.download_as_bytearray()
+
+        vision_model = genai.GenerativeModel("gemini-2.5-flash")
+        prompt = (
+            "Anda adalah AI OCR Vision untuk ERP perusahaan. Analisis gambar nota/struk belanja ini. "
+            "Ekstrak deskripsi ringkas pengeluaran/pembelian dan total nominal angka rupiahnya. "
+            "Balas HANYA dengan format JSON murni tanpa teks lain seperti ini: "
+            "{\"description\": \"Nama Toko / Keterangan Nota\", \"amount\": 150000}"
+        )
+
+        response = vision_model.generate_content([
+            prompt,
+            {"mime_type": "image/jpeg", "data": bytes(photo_bytes)}
+        ])
+
+        data = extract_json(response.text)
+        if not data or "amount" not in data:
+            await update.message.reply_text("⚠️ Gagal membaca total nominal angka pada nota. Pastikan foto struk terlihat jelas.")
+            return
+
+        desc = data.get("description", "Pembelian / Pengeluaran Nota")
+        amount = float(data.get("amount", 0))
+
+        msg = db_process_ocr_expense(user_id, branch_id, desc, amount)
+        await update.message.reply_text(msg, parse_mode="Markdown")
+
+    except Exception as e:
+        logger.error(f"OCR ERROR: {e}")
+        await update.message.reply_text(f"❌ Gagal memproses gambar nota: {e}")
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_text = update.message.text
     user_id = update.effective_user.id
@@ -616,7 +665,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         system_prompt = f"""
-        Anda adalah AZ.KO, Virtual Chief Financial Officer (CFO) Autonomous Enterprise v8.4. Role user: '{role}', Cabang aktif: {branch_id}.
+        Anda adalah AZ.KO, Virtual Chief Financial Officer (CFO) Autonomous Enterprise v9.0. Role user: '{role}', Cabang aktif: {branch_id}.
         Analisis pesan user dan balas HANYA dengan format JSON valid murni tanpa teks lain.
         Fungsi yang tersedia:
         1. db_add_product (params: product_name, price, hpp, stok) -> Tambah produk
@@ -626,13 +675,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         5. db_add_purchase (params: supplier_name, product_name, qty, total_cost) -> Kulakan stok
         6. db_manage_shift (params: action, cash_amount) -> Buka/tutup shift kasir
         7. db_get_predictive_cashflow (params: kosong {{}}) -> Analisis AI Predictive Cash Flow & Runway
-        8. db_generate_gtts_audio (params: kosong {{}}) -> Kirim Executive Voice Briefing (.mp3) gratis yang dioptimalkan via gTTS
+        8. db_generate_gtts_audio (params: kosong {{}}) -> Kirim Executive Voice Briefing (.mp3) gratis via gTTS
         9. db_get_staff_scorecard (params: kosong {{}}) -> Lihat rapor kinerja kasir / staf
         10. db_backup_database (params: kosong {{}}) -> Buat file backup database SQL
         11. db_switch_branch (params: branch_id) -> Pindah cabang (1 atau 2)
         12. db_get_stock_status (params: kosong {{}}) -> Cek stok & AI Forecasting
-        13. db_get_sales_analytics (params: kosong {{}}) -> Analisis keuangan & grafik pro v8.4
-        14. db_export_excel (params: kosong {{}}) -> Ekspor laporan lengkap Excel v8.4
+        13. db_get_sales_analytics (params: kosong {{}}) -> Analisis keuangan & grafik pro v9.0
+        14. db_export_excel (params: kosong {{}}) -> Ekspor laporan lengkap Excel v9.0
         15. db_get_audit_logs (params: kosong {{}}) -> Lihat audit log
         16. chat (params: reply) -> Tanya jawab umum
         
@@ -729,7 +778,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             audio_file, script_text = db_generate_gtts_audio(branch_id)
             if os.path.exists(audio_file):
                 with open(audio_file, 'rb') as voice:
-                    await update.message.reply_voice(voice=voice, caption=f"🎙️ **OPTIMIZED gTTS VOICE BRIEFING**\n\n\"{script_text}\"", parse_mode="Markdown")
+                    await update.message.reply_voice(voice=voice, caption=f"🎙️ **gTTS VOICE BRIEFING v9.0**\n\n\"{script_text}\"", parse_mode="Markdown")
                 os.remove(audio_file)
             else:
                 await update.message.reply_text("❌ Gagal merender file audio gTTS.")
@@ -761,7 +810,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             excel_path = db_export_excel(branch_id)
             if os.path.exists(excel_path):
                 with open(excel_path, 'rb') as doc:
-                    await update.message.reply_document(document=InputFile(doc, filename="Laporan_Enterprise_v84.xlsx"), caption="📁 Laporan Enterprise v8.4 AI CFO lengkap siap diarsipkan, Bos!")
+                    await update.message.reply_document(document=InputFile(doc, filename="Laporan_Enterprise_v90.xlsx"), caption="📁 Laporan Enterprise v9.0 AI CFO lengkap siap diarsipkan, Bos!")
             else:
                 await update.message.reply_text("❌ Gagal menghasilkan file Excel.")
         elif action == "db_get_audit_logs":
@@ -771,7 +820,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             msg = args.get("reply", "Perintah diterima, Bos.")
             await update.message.reply_text(msg)
         else:
-            await update.message.reply_text("Perintah tidak dikenali oleh sistem AI CFO v8.4.")
+            await update.message.reply_text("Perintah tidak dikenali oleh sistem AI CFO v9.0.")
 
     except Exception as fatal_err:
         logger.error(f"SISTEM ERROR: {fatal_err}")
@@ -804,7 +853,7 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         await query.edit_message_text(text="❌ **DITOLAK OLEH OWNER**\nPermintaan telah dibatalkan.", parse_mode="Markdown")
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("🤖 **AZ.KO Enterprise Pro Ultimate v8.4 (AI CFO + Free gTTS)**\n\nFitur lengkap: Predictive Cash Flow, Optimized gTTS Voice, Staff Scorecard, Managerial Approval, & Analytics.")
+    await update.message.reply_text("🤖 **AZ.KO Enterprise Pro Ultimate v9.0 (AI CFO + OCR Vision)**\n\nFitur lengkap: OCR Scan Nota Fisik, Predictive Cash Flow, gTTS Voice, Staff Scorecard, Approval, & Analytics.")
 
 # --- 8. MAIN RUNNER ---
 def main():
@@ -820,9 +869,10 @@ def main():
     
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CallbackQueryHandler(button_callback_handler))
+    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise Ultimate v8.4 Berjalan Stabil!")
+    logger.info("✅ Bot AZ.KO Enterprise Ultimate v9.0 Berjalan Stabil!")
     app.run_polling()
 
 if __name__ == "__main__":
