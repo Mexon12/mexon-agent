@@ -20,7 +20,6 @@ import google.generativeai as genai
 logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Otomatis menyesuaikan jika kamu memakai nama TELEGRAM_BOT_TOKEN di Railway
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 DATABASE_URL = os.getenv("DATABASE_URL")
@@ -36,7 +35,6 @@ def init_db():
     conn = get_db_connection()
     cur = conn.cursor()
     
-    # 1. Tabel Cabang
     cur.execute("""
         CREATE TABLE IF NOT EXISTS branches (
             id SERIAL PRIMARY KEY,
@@ -45,7 +43,6 @@ def init_db():
     """)
     cur.execute("INSERT INTO branches (name) SELECT 'Cabang Pusat' WHERE NOT EXISTS (SELECT 1 FROM branches);")
     
-    # 2. Tabel Users (RBAC)
     cur.execute("""
         CREATE TABLE IF NOT EXISTS users (
             telegram_id BIGINT PRIMARY KEY,
@@ -59,7 +56,6 @@ def init_db():
             VALUES (%s, 'owner', 1) ON CONFLICT (telegram_id) DO NOTHING;
         """, (admin_id,))
 
-    # 3. Tabel Inti
     cur.execute("""
         CREATE TABLE IF NOT EXISTS products (
             id SERIAL PRIMARY KEY,
@@ -96,7 +92,6 @@ def init_db():
     """)
     cur.execute("ALTER TABLE expenses ADD COLUMN IF NOT EXISTS branch_id INTEGER DEFAULT 1;")
     
-    # 4. Tabel Jejak Audit
     cur.execute("""
         CREATE TABLE IF NOT EXISTS audit_logs (
             id SERIAL PRIMARY KEY,
@@ -245,17 +240,31 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     try:
-        # PERBAIKAN: Menggunakan model gemini-1.5-flash
-        client_ai = genai.GenerativeModel(
-            model_name="gemini-1.5-flash", 
-            tools=tools_declaration,
-            system_instruction="Anda adalah AZ.KO, asisten bisnis Enterprise. Analisis pesan user dan panggil fungsi database yang sesuai."
-        )
-        response = client_ai.generate_content(user_text)
+        # PERBAIKAN: Sistem AI Auto-Fallback untuk mencegah error 404
+        models_to_try = ["gemini-1.5-flash-latest", "gemini-1.5-flash-001", "gemini-pro"]
+        response = None
+        last_error = ""
+        
+        for m in models_to_try:
+            try:
+                client_ai = genai.GenerativeModel(
+                    model_name=m, 
+                    tools=tools_declaration,
+                    system_instruction="Anda adalah AZ.KO, asisten bisnis Enterprise. Analisis pesan user dan panggil fungsi database yang sesuai."
+                )
+                response = client_ai.generate_content(user_text)
+                break # Jika berhasil, langsung keluar dari loop
+            except Exception as e:
+                last_error = str(e)
+                continue # Coba model berikutnya jika 404
+                
+        if not response:
+            await update.message.reply_text(f"⚠️ Semua model AI sibuk atau gagal. Detail: {last_error}")
+            return
+            
     except Exception as e:
-        # PERBAIKAN: Log error yang lebih mendetail
-        logger.error(f"Error Gemini API: {e}")
-        await update.message.reply_text(f"⚠️ Koneksi AI terganggu. Detail: {e}") 
+        logger.error(f"Error AI Sistem: {e}")
+        await update.message.reply_text("⚠️ Sistem AI sedang mengalami kendala internal.") 
         return
         
     if response.candidates and response.candidates[0].content.parts:
@@ -294,15 +303,13 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # --- 7. MAIN APPLICATION RUNNER ---
 def main():
-    # Pengecekan Variabel yang Jauh Lebih Jelas
     missing_vars = []
     if not TELEGRAM_TOKEN: missing_vars.append("TELEGRAM_TOKEN / TELEGRAM_BOT_TOKEN")
     if not GEMINI_API_KEY: missing_vars.append("GEMINI_API_KEY")
     if not DATABASE_URL: missing_vars.append("DATABASE_URL")
     
     if missing_vars:
-        logger.error(f"❌ BOT DIBATALKAN MENYALA! Variabel berikut belum ada di Railway: {', '.join(missing_vars)}")
-        logger.error("Silakan buka tab 'Variables' di Railway dan tambahkan variabel yang kurang di atas.")
+        logger.error(f"❌ BOT DIBATALKAN MENYALA! Variabel belum lengkap: {', '.join(missing_vars)}")
         return
         
     init_db()
