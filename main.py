@@ -6,6 +6,8 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import pandas as pd
 import openpyxl
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
 import json
 import re
 from datetime import datetime, timedelta
@@ -87,7 +89,6 @@ def init_db():
     except:
         pass
 
-    # Tabel expenses diperbarui dengan kolom invoice_no untuk audit nomor nota
     cur.execute("""
         CREATE TABLE IF NOT EXISTS expenses (
             id SERIAL PRIMARY KEY, 
@@ -164,7 +165,7 @@ def log_audit(telegram_id: int, action: str, details: str, branch_id: int = None
     cur.close()
     conn.close()
 
-# --- 4. TOOL DATABASE & OCR INVOICE SCANNER ---
+# --- 4. TOOL DATABASE & PROFESSIONAL EXCEL EXPORTER v9.3 ---
 def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: float, hpp: float, stok: int):
     if price < hpp:
         return f"❌ **MARGIN SAFETY ERROR**: Harga jual (Rp {price:,.0f}) tidak boleh lebih rendah dari modal/HPP (Rp {hpp:,.0f})!"
@@ -429,7 +430,7 @@ def db_backup_database(telegram_id: int):
     tables = ["branches", "users", "products_enterprise", "sales_transactions", "expenses", "purchases", "shifts", "pending_approvals", "audit_logs"]
     
     with open(backup_filename, "w", encoding="utf-8") as f:
-        f.write(f"-- BACKUP DATABASE AZ.KO ENTERPRISE v9.2 (Invoice OCR Suite) --\n\n")
+        f.write(f"-- BACKUP DATABASE AZ.KO ENTERPRISE v9.3 (Pro Excel Styling) --\n\n")
         for table in tables:
             try:
                 cur.execute(f"SELECT * FROM {table};")
@@ -505,24 +506,24 @@ def db_get_sales_analytics(branch_id: int):
     categories = ['Omset', 'HPP Modal', 'Pajak PPN', 'Pengeluaran', 'Laba Bersih']
     values = [float(total_omset), float(total_hpp), float(total_tax), float(total_expense), float(laba_bersih)]
     ax2.bar(categories, values, color=['green', 'orange', 'purple', 'red', 'blue'], edgecolor='black')
-    ax2.set_title('Komparasi Keuangan Pro v9.2')
+    ax2.set_title('Komparasi Keuangan Pro v9.3')
     ax2.set_ylabel('Rupiah (Rp)')
     ax2.tick_params(axis='x', rotation=25)
 
     plt.tight_layout()
-    chart_path = 'sales_analytics_prov92.png'
+    chart_path = 'sales_analytics_prov93.png'
     plt.savefig(chart_path)
     plt.close()
 
     summary_text = (
-        f"📊 **LAPORAN KEUANGAN PRO ULTIMATE v9.2**\n\n"
+        f"📊 **LAPORAN KEUANGAN PRO ULTIMATE v9.3**\n\n"
         f"• Total Terjual: `{total_terjual} unit`\n"
         f"• Total Omset: `Rp {total_omset:,.0f}`\n"
         f"• Total PPN (11%): `Rp {total_tax:,.0f}`\n"
         f"• Total HPP Modal: `Rp {total_hpp:,.0f}`\n"
-        f"• Total Pengeluaran: `Rp {total_expense:,.0f}`\n"
+        f"• Total Pengeluaran (OCR Nota): `Rp {total_expense:,.0f}`\n"
         f"• **Laba Bersih Akhir: Rp {laba_bersih:,.0f}**\n\n"
-        f"👑 *AI CFO Suite Active*: Dilengkapi Prediksi Cash Flow, gTTS Voice, & Invoice OCR Tracking."
+        f"👑 *AI CFO Suite Active*: Dilengkapi Prediksi Cash Flow, gTTS Voice, & Pro Styled Excel."
     )
     return summary_text, chart_path
 
@@ -537,17 +538,87 @@ def db_export_excel(branch_id: int):
     df_score = pd.read_sql_query("SELECT telegram_id, COUNT(id) as total_transaksi, SUM(total_revenue) as total_omset FROM sales_transactions WHERE branch_id = %s GROUP BY telegram_id;", conn, params=(branch_id,))
     conn.close()
 
-    excel_path = 'laporan_enterprise_v92.xlsx'
-    with pd.ExcelWriter(excel_path, engine='openpyxl') as writer:
-        df_sales.to_excel(writer, sheet_name='Penjualan', index=False)
-        df_exp.to_excel(writer, sheet_name='Pengeluaran', index=False)
-        df_prod.to_excel(writer, sheet_name='Stok Produk', index=False)
-        df_pur.to_excel(writer, sheet_name='Pembelian PO', index=False)
-        df_shift.to_excel(writer, sheet_name='Shift Kasir', index=False)
-        df_app.to_excel(writer, sheet_name='Approval Log', index=False)
-        df_score.to_excel(writer, sheet_name='Rapor Kasir', index=False)
+    excel_path = 'laporan_enterprise_v93.xlsx'
+    
+    # Styling Professional OpenPyXL
+    wb = openpyxl.Workbook()
+    # Hapus sheet default
+    default_sheet = wb.active
+    wb.remove(default_sheet)
 
+    sheets_data = {
+        'Penjualan': df_sales,
+        'Pengeluaran': df_exp,
+        'Stok Produk': df_prod,
+        'Pembelian PO': df_pur,
+        'Shift Kasir': df_shift,
+        'Approval Log': df_app,
+        'Rapor Kasir': df_score
+    }
+
+    header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid") # Dark Navy Blue
+    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    zebra_fill = PatternFill(start_color="F9FBFD", end_color="F9FBFD", fill_type="solid")
+    border_thin = Border(
+        left=Side(style='thin', color='D9D9D9'),
+        right=Side(style='thin', color='D9D9D9'),
+        top=Side(style='thin', color='D9D9D9'),
+        bottom=Side(style='thin', color='D9D9D9')
+    )
+
+    for sheet_name, df in sheets_data.items():
+        ws = wb.create_sheet(title=sheet_name)
+        ws.views.sheetView[0].showGridLines = True
+        
+        if df.empty:
+            ws.append(["Belum ada data tercatat."])
+            continue
+
+        # Tulis Header
+        headers = list(df.columns)
+        ws.append(headers)
+        for col_num in range(1, len(headers) + 1):
+            cell = ws.cell(row=1, column=col_num)
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+            cell.border = border_thin
+
+        # Tulis Data Baris
+        for row_idx, row in enumerate(dataframe_to_rows(df, index=False, header=False), start=2):
+            ws.append(row)
+            is_even = (row_idx % 2 == 0)
+            for col_num in range(1, len(row) + 1):
+                cell = ws.cell(row=row_idx, column=col_num)
+                cell.font = Font(name="Calibri", size=11)
+                cell.border = border_thin
+                if is_even:
+                    cell.fill = zebra_fill
+                
+                # Format angka / mata uang otomatis jika kolom mengandung kata kunci harga/omset/amount/hpp/tax/diskon
+                col_name = str(headers[col_num - 1]).lower()
+                if any(k in col_name for k in ['price', 'hpp', 'revenue', 'tax', 'discount', 'amount', 'cost', 'cash', 'omset']):
+                    if isinstance(cell.value, (int, float)):
+                        cell.number_format = '"Rp"#,##0'
+                        cell.alignment = Alignment(horizontal="right")
+
+        # Auto-fit Column Widths (Mencegah ########)
+        for col in ws.columns:
+            max_len = 0
+            col_letter = get_column_letter(col[0].column)
+            for cell in col:
+                if cell.value is not None:
+                    val_str = str(cell.value)
+                    if len(val_str) > max_len:
+                        max_len = len(val_str)
+            ws.column_dimensions[col_letter].width = max(max_len + 4, 15)
+
+    wb.save(excel_path)
     return excel_path
+
+def dataframe_to_rows(df, index, header):
+    for row in df.itertuples(index=index, name=None):
+        yield row
 
 def db_get_audit_logs():
     conn = get_db_connection()
@@ -595,9 +666,9 @@ async def daily_financial_broadcast():
             
             if chart_path and os.path.exists(chart_path):
                 with open(chart_path, 'rb') as photo:
-                    await telegram_app.bot.send_photo(chat_id=admin_id, photo=photo, caption="🔔 **BROADCAST OTOMATIS AI CFO v9.2**\n\n" + msg, parse_mode="Markdown")
+                    await telegram_app.bot.send_photo(chat_id=admin_id, photo=photo, caption="🔔 **BROADCAST OTOMATIS AI CFO v9.3**\n\n" + msg, parse_mode="Markdown")
             else:
-                await telegram_app.bot.send_message(chat_id=admin_id, text="🔔 **BROADCAST OTOMATIS AI CFO v9.2**\n\n" + msg, parse_mode="Markdown")
+                await telegram_app.bot.send_message(chat_id=admin_id, text="🔔 **BROADCAST OTOMATIS AI CFO v9.3**\n\n" + msg, parse_mode="Markdown")
             
             if os.path.exists(audio_file):
                 with open(audio_file, 'rb') as voice:
@@ -610,7 +681,7 @@ async def post_init(application: Application):
     scheduler = AsyncIOScheduler()
     scheduler.add_job(daily_financial_broadcast, 'cron', hour=21, minute=0)
     scheduler.start()
-    logger.info("✅ APScheduler v9.2 AI CFO berhasil dimulai!")
+    logger.info("✅ APScheduler v9.3 AI CFO berhasil dimulai!")
 
 # --- 7. TELEGRAM HANDLERS (TEXT & PHOTO OCR INVOICE) ---
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -673,7 +744,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         system_prompt = f"""
-        Anda adalah AZ.KO, Virtual Chief Financial Officer (CFO) Autonomous Enterprise v9.2. Role user: '{role}', Cabang aktif: {branch_id}.
+        Anda adalah AZ.KO, Virtual Chief Financial Officer (CFO) Autonomous Enterprise v9.3. Role user: '{role}', Cabang aktif: {branch_id}.
         Analisis pesan user dan balas HANYA dengan format JSON valid murni tanpa teks lain.
         Fungsi yang tersedia:
         1. db_add_product (params: product_name, price, hpp, stok) -> Tambah produk
@@ -688,8 +759,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         10. db_backup_database (params: kosong {{}}) -> Buat file backup database SQL
         11. db_switch_branch (params: branch_id) -> Pindah cabang (1 atau 2)
         12. db_get_stock_status (params: kosong {{}}) -> Cek stok & AI Forecasting
-        13. db_get_sales_analytics (params: kosong {{}}) -> Analisis keuangan & grafik pro v9.2
-        14. db_export_excel (params: kosong {{}}) -> Ekspor laporan lengkap Excel v9.2
+        13. db_get_sales_analytics (params: kosong {{}}) -> Analisis keuangan & grafik pro v9.3
+        14. db_export_excel (params: kosong {{}}) -> Ekspor laporan lengkap Excel pro v9.3
         15. db_get_audit_logs (params: kosong {{}}) -> Lihat audit log
         16. chat (params: reply) -> Tanya jawab umum
         
@@ -786,7 +857,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             audio_file, script_text = db_generate_gtts_audio(branch_id)
             if os.path.exists(audio_file):
                 with open(audio_file, 'rb') as voice:
-                    await update.message.reply_voice(voice=voice, caption=f"🎙️ **gTTS VOICE BRIEFING v9.2**\n\n\"{script_text}\"", parse_mode="Markdown")
+                    await update.message.reply_voice(voice=voice, caption=f"🎙️ **gTTS VOICE BRIEFING v9.3**\n\n\"{script_text}\"", parse_mode="Markdown")
                 os.remove(audio_file)
             else:
                 await update.message.reply_text("❌ Gagal merender file audio gTTS.")
@@ -818,7 +889,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             excel_path = db_export_excel(branch_id)
             if os.path.exists(excel_path):
                 with open(excel_path, 'rb') as doc:
-                    await update.message.reply_document(document=InputFile(doc, filename="Laporan_Enterprise_v92.xlsx"), caption="📁 Laporan Enterprise v9.2 AI CFO lengkap siap diarsipkan, Bos!")
+                    await update.message.reply_document(document=InputFile(doc, filename="Laporan_Enterprise_v93.xlsx"), caption="📁 Laporan Enterprise v9.3 Professional Styled Excel siap diarsipkan, Bos!")
             else:
                 await update.message.reply_text("❌ Gagal menghasilkan file Excel.")
         elif action == "db_get_audit_logs":
@@ -828,7 +899,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             msg = args.get("reply", "Perintah diterima, Bos.")
             await update.message.reply_text(msg)
         else:
-            await update.message.reply_text("Perintah tidak dikenali oleh sistem AI CFO v9.2.")
+            await update.message.reply_text("Perintah tidak dikenali oleh sistem AI CFO v9.3.")
 
     except Exception as fatal_err:
         logger.error(f"SISTEM ERROR: {fatal_err}")
@@ -861,7 +932,7 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         await query.edit_message_text(text="❌ **DITOLAK OLEH OWNER**\nPermintaan telah dibatalkan.", parse_mode="Markdown")
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("🤖 **AZ.KO Enterprise Pro Ultimate v9.2 (AI CFO + Invoice OCR Tracking)**\n\nFitur lengkap: OCR No. Nota & Struk, Predictive Cash Flow, gTTS Voice, Staff Scorecard, Approval, & Analytics.")
+    await update.message.reply_text("🤖 **AZ.KO Enterprise Pro Ultimate v9.3 (AI CFO + Pro Styled Excel)**\n\nFitur lengkap: Professional Styled Excel, Invoice OCR Tracking, Predictive Cash Flow, & gTTS Voice.")
 
 # --- 8. MAIN RUNNER ---
 def main():
@@ -880,7 +951,7 @@ def main():
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise Ultimate v9.2 Berjalan Stabil!")
+    logger.info("✅ Bot AZ.KO Enterprise Ultimate v9.3 Berjalan Stabil!")
     app.run_polling()
 
 if __name__ == "__main__":
