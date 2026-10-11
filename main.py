@@ -16,21 +16,19 @@ from telegram.ext import (
     filters,
     ContextTypes,
 )
-from groq import Groq
+import google.generativeai as genai
 
 # --- 1. KONFIGURASI API ---
 logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 DATABASE_URL = os.getenv("DATABASE_URL")
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
-# Menggunakan model Groq 8B Instant yang aktif di semua akun gratis
-GROQ_MODEL = "llama-3.1-8b-instant"
-
-client_groq = Groq(api_key=GROQ_API_KEY)
+genai.configure(api_key=GEMINI_API_KEY)
+GEMINI_MODEL = "gemini-1.5-flash"
 
 # --- 2. DATABASE MIGRATION & MULTI-BRANCH INIT ---
 def get_db_connection():
@@ -179,17 +177,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         {"action": "chat", "params": {"reply": "Halo Bos, ada yang bisa saya bantu?"}}
         """
 
-        completion = client_groq.chat.completions.create(
-            model=GROQ_MODEL,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_text}
-            ],
-            temperature=0.1,
-            max_tokens=500
+        model = genai.GenerativeModel(
+            model_name=GEMINI_MODEL,
+            system_instruction=system_prompt
         )
         
-        ai_response_text = completion.choices[0].message.content
+        response = model.generate_content(user_text)
+        ai_response_text = response.text
         data = extract_json(ai_response_text)
         
         if not data:
@@ -216,17 +210,17 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(msg, parse_mode="Markdown")
 
     except Exception as fatal_err:
-        logger.error(f"SISTEM GROQ ERROR: {fatal_err}")
+        logger.error(f"SISTEM GEMINI ERROR: {fatal_err}")
         await update.message.reply_text(f"🚨 **SYSTEM ERROR**\n`{fatal_err}`", parse_mode="Markdown")
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("🤖 **AZ.KO Enterprise Active (Groq 8B Engine)**\n\nSistem manajemen operasional perusahaan siap digunakan.", parse_mode="Markdown")
+    await update.message.reply_text("🤖 **AZ.KO Enterprise Active (Gemini Engine)**\n\nSistem manajemen operasional perusahaan siap digunakan.", parse_mode="Markdown")
 
 # --- 7. MAIN APPLICATION RUNNER ---
 def main():
     missing_vars = []
     if not TELEGRAM_TOKEN: missing_vars.append("TELEGRAM_TOKEN")
-    if not GROQ_API_KEY: missing_vars.append("GROQ_API_KEY")
+    if not GEMINI_API_KEY: missing_vars.append("GEMINI_API_KEY")
     if not DATABASE_URL: missing_vars.append("DATABASE_URL")
     
     if missing_vars:
@@ -239,7 +233,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info(f"✅ Bot AZ.KO aktif menggunakan mesin Groq: {GROQ_MODEL}")
+    logger.info(f"✅ Bot AZ.KO aktif menggunakan mesin Gemini: {GEMINI_MODEL}")
     app.run_polling()
 
 if __name__ == "__main__":
