@@ -132,7 +132,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• `/deleteproduct Nama` - Hapus produk\n"
         f"• `/market <nama>` - Analisis intelijen pasar & margin\n"
         f"• `/export` - Unduh laporan audit database lengkap (.csv)\n\n"
-        f"💬 *Tips:* Kirim pesan teks bebas untuk berkonsultasi strategi bisnis dengan AI."
+        f"💬 *Tips:* Gunakan perintah terstruktur dengan awalan garis miring (`/`) untuk mengeksekusi perubahan ke database."
     )
     await update.message.reply_text(pesan, parse_mode="Markdown")
 
@@ -469,7 +469,11 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         prompt = (
             "Kamu adalah Asisten AI Enterprise Back Office sistem AZ.KO. "
             f"Katalog Gudang & Finansial:\n{catalog_str}\n\n"
-            f"Pesan Admin: {user_text}"
+            f"Pesan Admin: {user_text}\n\n"
+            "Catatan Penting: Jika Admin meminta menambah, mengubah, atau memperbarui produk secara langsung lewat pesan percakapan, ingatkan Admin untuk menggunakan format perintah resmi berikut agar data tersimpan permanen ke database SQLite:\n"
+            "• Tambah Produk: `/addproduct Nama | Kategori | HargaJual | HargaModal | Stok | MinStok`\n"
+            "• Restock: `/restock Nama | Jumlah`\n"
+            "• Barang Keluar: `/outbound Nama | Jumlah`"
         )
 
         response = await asyncio.wait_for(
