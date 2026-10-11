@@ -31,8 +31,8 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
 genai.configure(api_key=GEMINI_API_KEY)
-# Memperbarui daftar model AI yang valid dan stabil
-FALLBACK_MODELS = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash"]
+# Mengatur urutan model utama 3.5 dan cadangan 1.5 sesuai permintaan
+FALLBACK_MODELS = ["gemini-3.5-flash", "gemini-1.5-flash"]
 
 # --- 2. KONEKSI & INISIALISASI DATABASE BERSIH ---
 def get_db_connection():
@@ -74,10 +74,8 @@ def init_db():
         );
     """)
 
-    # RESET TOTAL: Menghapus dan membuat ulang tabel expenses agar bersih tanpa error kolom
-    cur.execute("DROP TABLE IF EXISTS expenses CASCADE;")
     cur.execute("""
-        CREATE TABLE expenses (
+        CREATE TABLE IF NOT EXISTS expenses (
             id SERIAL PRIMARY KEY, 
             description TEXT NOT NULL, 
             amount NUMERIC(12, 2) NOT NULL, 
@@ -374,7 +372,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO All-in-One Enterprise berjalan stabil!")
+    logger.info("✅ Bot AZ.KO All-in-One Enterprise berjalan stabil dengan model 3.5 & 1.5!")
     app.run_polling()
 
 if __name__ == "__main__":
