@@ -2,6 +2,8 @@ import os
 import sqlite3
 import json
 import csv
+import io
+import matplotlib.pyplot as plt
 from dotenv import load_dotenv
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes
@@ -252,15 +254,13 @@ async def catalog_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def export_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id not in ADMIN_IDS:
-        await update.message.reply_text("⛔ Akses ditolak: Hanya Admin yang dapat mengunduh laporan.")
+        await update.message.reply_text("⛔ Akses ditolak.")
         return
 
     await update.message.reply_text("⏳ Sedang menyusun laporan database, mohon tunggu...")
-
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
-        
         cursor.execute("SELECT id, created_at, nama_produk, jumlah, total_omset, laba_kotor FROM sales_transactions ORDER BY id DESC")
         sales = cursor.fetchall()
         conn.close()
@@ -272,13 +272,52 @@ async def export_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             writer.writerows(sales)
 
         with open(filename, 'rb') as file:
-            await update.message.reply_document(document=file, caption="📁 *Data Laporan Penjualan (CSV)*\nBisa dibuka menggunakan Microsoft Excel atau Google Sheets.", parse_mode="Markdown")
+            await update.message.reply_document(document=file, caption="📁 *Data Laporan Penjualan (CSV)*", parse_mode="Markdown")
 
         if os.path.exists(filename):
             os.remove(filename)
-
     except Exception as e:
         await update.message.reply_text(f"⚠️ Gagal mengekspor laporan: {str(e)}")
+
+async def chart_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        await update.message.reply_text("⛔ Akses ditolak.")
+        return
+
+    await update.message.reply_text("📊 Sedang menggambar grafik analitik visual...")
+    try:
+        # Ambil data dari database (30 hari terakhir)
+        data = get_pnl_report(30)
+        
+        # Siapkan data untuk grafik
+        kategori = ['Omset', 'HPP', 'Pengeluaran', 'Laba Bersih']
+        nilai = [data['total_omset'], data['total_hpp'], data['total_pengeluaran'], data['laba_bersih']]
+        warna = ['#4CAF50', '#FF9800', '#F44336', '#2196F3'] # Hijau, Orange, Merah, Biru
+
+        # Buat figure grafik
+        plt.figure(figsize=(8, 5))
+        bars = plt.bar(kategori, nilai, color=warna)
+        
+        # Tambahkan label angka di atas setiap batang
+        for bar in bars:
+            yval = bar.get_height()
+            plt.text(bar.get_x() + bar.get_width()/2, yval, f"Rp {int(yval):,}", ha='center', va='bottom', fontweight='bold')
+
+        plt.title("Grafik Kinerja Finansial AZ.KO (30 Hari Terakhir)", fontweight='bold')
+        plt.ylabel("Nominal Rupiah (Rp)")
+        plt.grid(axis='y', linestyle='--', alpha=0.6)
+
+        # Simpan grafik ke dalam memory (BytesIO) agar tidak perlu membuat file fisik di server
+        buf = io.BytesIO()
+        plt.savefig(buf, format='png', bbox_inches='tight')
+        buf.seek(0)
+        plt.close()
+
+        # Kirim foto grafik ke Telegram
+        await update.message.reply_photo(photo=buf, caption="📈 *Visualisasi Kinerja Finansial (30 Hari)*", parse_mode="Markdown")
+
+    except Exception as e:
+        await update.message.reply_text(f"⚠️ Gagal membuat grafik: {str(e)}")
 
 async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_text = update.message.text
@@ -321,6 +360,9 @@ def main():
     app.add_handler(CommandHandler("stock", catalog_handler))
     app.add_handler(CommandHandler("pnl", pnl_handler))
     app.add_handler(CommandHandler("export", export_handler))
+    
+    # DAFTARKAN COMMAND CHART BARU DI SINI
+    app.add_handler(CommandHandler("chart", chart_handler))
     
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_ai_chat))
     
