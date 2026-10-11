@@ -44,7 +44,7 @@ telegram_app = None
 
 USER_CARTS = {}
 USER_LAST_ACTION = {}
-SPAM_COOLDOWN_SECONDS = 2.0
+SPAM_COOLDOWN_SECONDS = 1.5
 
 def check_rate_limit(user_id: int) -> bool:
     now = time.time()
@@ -192,24 +192,12 @@ def db_set_user_role_branch(admin_id: int, target_id: int, new_role: str, branch
         cur.execute("INSERT INTO users (telegram_id, role, branch_id) VALUES (%s, %s, %s) ON CONFLICT (telegram_id) DO UPDATE SET role = %s, branch_id = %s;", 
                     (target_id, new_role.lower(), branch_id, new_role.lower(), branch_id))
         conn.commit()
-        log_audit(admin_id, "SET_USER_RBAC", f"Mengubah user {target_id} jadi {new_role} di Cabang {branch_id}", branch_id)
         return f"✅ **RBAC BERHASIL**\n• User ID: `{target_id}`\n• Peran: `{new_role.upper()}`\n• Cabang: ID `{branch_id}`"
     except Exception as e:
         return f"❌ Gagal update RBAC: {e}"
     finally:
         cur.close()
         conn.close()
-
-def log_audit(telegram_id: int, action: str, details: str, branch_id: int = None):
-    try:
-        conn = get_db_connection()
-        cur = conn.cursor()
-        cur.execute("INSERT INTO audit_logs (telegram_id, action, details, branch_id) VALUES (%s, %s, %s, %s);", (telegram_id, action, details, branch_id))
-        conn.commit()
-        cur.close()
-        conn.close()
-    except Exception as e:
-        logger.error(f"Gagal mencatat audit log: {e}")
 
 # --- 5. CORE LOGIC ---
 def db_get_master_consolidation():
@@ -222,7 +210,7 @@ def db_get_master_consolidation():
     df_exp_all = pd.read_sql_query("SELECT amount, branch_id FROM expenses;", conn)
     conn.close()
 
-    res = "👑 **MASTER CONSOLIDATED DASHBOARD (v11.9)**\n\n"
+    res = "👑 **MASTER CONSOLIDATED DASHBOARD (v12.1)**\n\n"
     grand_omset = 0
     grand_expense = 0
     grand_net = 0
@@ -262,7 +250,6 @@ def db_void_last_sale_direct(telegram_id: int, branch_id: int):
     conn.commit()
     cur.close()
     conn.close()
-    log_audit(telegram_id, "VOID_SALE", f"Void {qty}x {product_name}", branch_id)
     return f"✅ **TRANSAKSI DI-VOID**\n• Produk: {qty}x {product_name}"
 
 def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: float, hpp: float, stok: int):
@@ -281,7 +268,6 @@ def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: f
         cur.close()
         conn.close()
 
-# --- SUPER AI MATCHER UNTUK KERANJANG BELANJA ---
 def cart_add_item_smart(user_id: int, branch_id: int, line: str, qty: int):
     conn = get_db_connection()
     cur = conn.cursor()
@@ -294,27 +280,21 @@ def cart_add_item_smart(user_id: int, branch_id: int, line: str, qty: int):
         return "❌ Belum ada produk terdaftar di cabang ini."
 
     matched_prod = None
-    line_lower = line.lower()
+    fallback_name = re.sub(r'tambah|masuk|keranjang', '', line, flags=re.IGNORECASE)
+    fallback_name = re.sub(r'^\s*\d+\s*', '', fallback_name.strip()).strip()
 
-    # 1. Substring Match Anti-Gagal (Cari dari yang terpanjang ke terpendek)
     all_products_sorted = sorted(all_products, key=lambda x: len(x[0]), reverse=True)
     for prod in all_products_sorted:
-        db_name_lower = prod[0].strip().lower()
-        if db_name_lower in line_lower:
+        if prod[0].strip().lower() in fallback_name.lower() or fallback_name.lower() in prod[0].strip().lower():
             matched_prod = prod
             break
             
-    # 2. Fuzzy Match jika Typo / Ada Karakter Tersembunyi
-    fallback_name = re.sub(r'tambah|masuk|keranjang', '', line, flags=re.IGNORECASE)
-    fallback_name = re.sub(r'^\s*\d+\s*', '', fallback_name.strip()).strip()
-    
     if not matched_prod and fallback_name:
         db_names = {p[0].strip().lower(): p for p in all_products}
-        matches = difflib.get_close_matches(fallback_name.lower(), db_names.keys(), n=1, cutoff=0.5)
+        matches = difflib.get_close_matches(fallback_name.lower(), db_names.keys(), n=1, cutoff=0.4)
         if matches:
             matched_prod = db_names[matches[0]]
 
-    # 3. Jika benar-benar tidak ditemukan (Auto-Diagnostic)
     if not matched_prod:
         avail = [p[0] for p in all_products]
         avail_str = ", ".join(avail) if avail else "Kosong/Belum ada produk"
@@ -341,19 +321,14 @@ def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False):
     
     conn = get_db_connection()
     cur = conn.cursor()
-    
     cart_items = USER_CARTS[telegram_id]
-    summary_msg = "🧾 **STRUK TRANSAKSI v11.9**\n\n"
+    summary_msg = "🧾 **STRUK TRANSAKSI (LITE AI v12.1)**\n\n"
     grand_total_rev = 0
     low_stock_alerts = []
 
     try:
         for item in cart_items:
-            p_name = item["product_name"]
-            qty = item["qty"]
-            price = item["price"]
-            hpp = item["hpp"]
-
+            p_name, qty, price, hpp = item["product_name"], item["qty"], item["price"], item["hpp"]
             base_rev = price * qty
             tax_amount = base_rev * 0.11 if use_tax else 0.0
             total_rev = base_rev + tax_amount
@@ -368,14 +343,10 @@ def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False):
 
             cur.execute("INSERT INTO sales_transactions (telegram_id, product_name, qty, total_revenue, total_hpp, tax, discount, branch_id, status) VALUES (%s, %s, %s, %s, %s, %s, 0, %s, 'ACTIVE');", 
                         (telegram_id, p_name, qty, total_rev, total_hpp, tax_amount, branch_id))
-            
             grand_total_rev += total_rev
             summary_msg += f"• {qty}x {p_name} = Rp {total_rev:,.0f}\n"
 
         conn.commit()
-        cur.close()
-        conn.close()
-
         USER_CARTS[telegram_id] = []
         summary_msg += f"\n💰 **Total: Rp {grand_total_rev:,.0f}**"
         if low_stock_alerts:
@@ -383,6 +354,9 @@ def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False):
         return summary_msg
     except Exception as e:
         return f"❌ Gagal Checkout: {e}"
+    finally:
+        cur.close()
+        conn.close()
 
 def db_add_purchase(telegram_id: int, branch_id: int, supplier_name: str, product_name: str, qty: int, total_cost: float):
     conn = get_db_connection()
@@ -487,7 +461,7 @@ def db_export_excel(branch_id: int):
     df_shift = pd.read_sql_query("SELECT * FROM shifts WHERE branch_id = %s;", conn, params=(branch_id,))
     conn.close()
 
-    excel_path = 'laporan_enterprise_v119.xlsx'
+    excel_path = 'laporan_enterprise_v12.xlsx'
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
 
@@ -525,7 +499,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if role == 'owner':
         keyboard.append([InlineKeyboardButton("👑 Master Konsolidasi", callback_data="menu_master")])
         
-    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite v11.9 (FINAL ULTIMATE)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite (Lite AI Engine)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
 
 async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -545,7 +519,7 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
     elif data == "menu_excel":
         path = db_export_excel(branch_id)
         with open(path, 'rb') as doc:
-            await query.message.reply_document(document=InputFile(doc, filename="Laporan_Ultimate.xlsx"), caption="📁 Excel siap!")
+            await query.message.reply_document(document=InputFile(doc, filename="Laporan_Enterprise.xlsx"), caption="📁 Excel siap!")
     elif data == "menu_voice":
         audio, text = db_generate_gtts_audio(branch_id)
         if os.path.exists(audio):
@@ -570,25 +544,21 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
-    if not check_rate_limit(user_id):
-        return
-
-    if update.message.sticker:
-        return
+    if not check_rate_limit(user_id): return
+    if update.message.sticker: return
 
     role, branch_id = get_user_context(user_id)
-    await update.message.reply_text("📸 **OCR Vision Scanner**: Menganalisa struk/nota...")
+    await update.message.reply_text("📸 **OCR Vision Scanner**: Menganalisa struk/nota menggunakan Lite AI...")
 
     try:
         photo_file = await update.message.photo[-1].get_file()
         photo_bytes = await photo_file.download_as_bytearray()
-
-        vision_model = genai.GenerativeModel("gemini-1.5-flash")
-        prompt = (
-            "Analisis gambar nota ini. Balas HANYA JSON: "
-            "{\"invoice_no\": \"nomor\", \"description\": \"keterangan barang/toko\", \"amount\": angka_total_tanpa_titik}"
-        )
+        
+        # MURNI MENGGUNAKAN gemini-3.5-flash-lite SESUAI REQUEST
+        vision_model = genai.GenerativeModel("gemini-3.5-flash-lite")
+        prompt = "Analisis gambar nota ini. Balas HANYA JSON: {\"invoice_no\": \"nomor\", \"description\": \"keterangan toko\", \"amount\": angka_total_tanpa_titik}"
         response = vision_model.generate_content([prompt, {"mime_type": "image/jpeg", "data": bytes(photo_bytes)}])
+
         match = re.search(r'```(?:json)?(.*?)```', response.text, re.DOTALL)
         data = json.loads(match.group(1).strip() if match else response.text.strip())
 
@@ -596,12 +566,11 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(msg, parse_mode="Markdown")
     except Exception as e:
         logger.error(f"OCR ERROR: {e}")
-        await update.message.reply_text(f"❌ Gagal memproses gambar nota: {e}")
+        await update.message.reply_text(f"❌ Gagal memproses gambar nota: AI Lite Model Error.")
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
-    if not check_rate_limit(user_id):
-        return
+    if not check_rate_limit(user_id): return
 
     full_text = update.message.text
     user_text = full_text.lower()
@@ -632,17 +601,25 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             name = match.group(1).strip().title() if match else "Produk"
             await update.message.reply_text(db_add_product(user_id, branch_id, name, price, hpp, stok), parse_mode="Markdown")
             return
-        except:
-            pass
+        except: pass
 
-    # 4. RBAC (GANTI ROLE)
-    if "set role" in user_text:
+    # 4. RBAC (SET ROLE)
+    if user_text.startswith("set role"):
         if role == 'owner':
-            parts = user_text.split()
-            await update.message.reply_text(db_set_user_role_branch(user_id, int(parts[-3]), parts[-2], int(parts[-1])), parse_mode="Markdown")
-            return
+            try:
+                parts = full_text.split()
+                target_id = int(parts[2])
+                new_role = parts[3].lower()
+                b_id = int(parts[4])
+                msg = db_set_user_role_branch(user_id, target_id, new_role, b_id)
+                await update.message.reply_text(msg, parse_mode="Markdown")
+            except Exception as e:
+                await update.message.reply_text("⚠️ Format salah. Contoh: `set role 11223344 cashier 2`", parse_mode="Markdown")
+        else:
+            await update.message.reply_text("⛔ Hanya Owner yang bisa mengatur RBAC.")
+        return
 
-    # 5. CART ENGINE (SUPER SMART MATCHER v11.9)
+    # 5. CART ENGINE
     if "tambah keranjang" in user_text or "masuk keranjang" in user_text:
         try:
             msgs = []
@@ -659,12 +636,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
     # 6. CHECKOUT KERANJANG
-    if "checkout" in user_text or "bayar" in user_text:
+    if "checkout" in user_text or "bayar keranjang" in user_text:
         use_tax = "pajak" in user_text or "ppn" in user_text
         await update.message.reply_text(cart_checkout(user_id, branch_id, use_tax=use_tax), parse_mode="Markdown")
         return
 
-    # 7. PEMBELIAN PO DARI SUPPLIER
+    # 7. PEMBELIAN PO
     if "pembelian" in user_text or "supplier" in user_text:
         try:
             nums = re.findall(r'\d+', user_text.replace('.', '').replace(',', ''))
@@ -673,40 +650,39 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             prod = re.search(r'produk\s+([a-zA-Z0-9\s]+?)(?=\s+sebanyak|$)', user_text)
             await update.message.reply_text(db_add_purchase(user_id, branch_id, supp.group(1).strip().title() if supp else "Umum", prod.group(1).strip().title() if prod else "Barang", int(qty), cost), parse_mode="Markdown")
             return
-        except:
-            pass
+        except: pass
 
-    # 8. PENGELUARAN & APPROVAL (Lebih dari 100k)
-    if "pengeluaran" in user_text or "beli" in user_text:
+    # 8. PENGELUARAN & APPROVAL
+    if any(w in user_text for w in ["catat", "pengeluaran", "beli", "bayar"]) and not "keranjang" in user_text:
         try:
             nums = re.findall(r'\d+', user_text.replace('.', '').replace(',', ''))
-            amount = float(nums[0]) if nums else 0
-            desc = user_text.replace("catat", "").replace("pengeluaran", "").replace("beli", "").strip().title()
-            
-            # TRIGGER APPROVAL
-            if amount > 100000 and role == 'cashier':
-                approval_id = request_approval_for_expense(user_id, branch_id, desc, amount)
-                keyboard = [[InlineKeyboardButton("✅ Setujui", callback_data=f"app_exp_{approval_id}"), InlineKeyboardButton("❌ Tolak", callback_data=f"rej_exp_{approval_id}")]]
-                for admin_id in ADMIN_IDS:
-                    await context.bot.send_message(chat_id=admin_id, text=f"⚠️ **Persetujuan Pengeluaran**\nCabang {branch_id}: {desc} (Rp {amount:,.0f})", reply_markup=InlineKeyboardMarkup(keyboard))
-                await update.message.reply_text("⏳ Pengeluaran > Rp 100rb memerlukan persetujuan Owner.")
+            if nums:
+                amount = float(nums[0])
+                desc = re.sub(r'catat|pengeluaran|beli|bayar|\b\d+\b', '', full_text, flags=re.IGNORECASE).strip().title()
+                if not desc: desc = "Pengeluaran Operasional"
+                
+                if amount > 100000 and role == 'cashier':
+                    approval_id = request_approval_for_expense(user_id, branch_id, desc, amount)
+                    keyboard = [[InlineKeyboardButton("✅ Setujui", callback_data=f"app_exp_{approval_id}"), InlineKeyboardButton("❌ Tolak", callback_data=f"rej_exp_{approval_id}")]]
+                    for admin_id in ADMIN_IDS:
+                        await context.bot.send_message(chat_id=admin_id, text=f"⚠️ **Persetujuan Pengeluaran**\nCabang {branch_id}: {desc} (Rp {amount:,.0f})", reply_markup=InlineKeyboardMarkup(keyboard))
+                    await update.message.reply_text("⏳ Pengeluaran > Rp 100rb memerlukan persetujuan Owner.")
+                    return
+                
+                conn = get_db_connection()
+                cur = conn.cursor()
+                cur.execute("INSERT INTO expenses (telegram_id, invoice_no, description, amount, branch_id) VALUES (%s, '-', %s, %s, %s);", (user_id, desc, amount, branch_id))
+                conn.commit()
+                cur.close()
+                conn.close()
+                await update.message.reply_text(f"✅ Pengeluaran dicatat: {desc} (Rp {amount:,.0f})", parse_mode="Markdown")
                 return
-            
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute("INSERT INTO expenses (telegram_id, invoice_no, description, amount, branch_id) VALUES (%s, '-', %s, %s, %s);", (user_id, desc, amount, branch_id))
-            conn.commit()
-            cur.close()
-            conn.close()
-            await update.message.reply_text(f"✅ Pengeluaran dicatat: {desc} (Rp {amount:,.0f})", parse_mode="Markdown")
-            return
-        except:
-            pass
+        except: pass
 
-    # 9. AI CHAT FALLBACK (MENGGUNAKAN GEMINI 1.5 FLASH)
+    # 9. AI CHAT FALLBACK MURNI MENGGUNAKAN gemini-3.5-flash-lite
     try:
-        model = genai.GenerativeModel("gemini-1.5-flash")
-        res = model.generate_content(f"Kamu adalah asisten korporat. Jawab profesional dan ringkas. User bilang: {full_text}")
+        model = genai.GenerativeModel("gemini-3.5-flash-lite")
+        res = model.generate_content(f"Kamu adalah AZ.KO CFO v12. Jawab profesional dan ringkas. User bilang: {full_text}")
         await update.message.reply_text(res.text)
     except Exception as e:
         await update.message.reply_text("Ketik /start untuk membuka menu utama interaktif.")
@@ -728,7 +704,7 @@ def main():
     app.add_handler(MessageHandler(filters.PHOTO | filters.Sticker.ALL, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise FINAL ULTIMATE v11.9 Berjalan 100% Lengkap & Cerdas!")
+    logger.info("✅ Bot AZ.KO Enterprise v12.1 LITE AI Berjalan!")
     app.run_polling()
 
 if __name__ == "__main__":
