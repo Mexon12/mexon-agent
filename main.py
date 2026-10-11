@@ -26,7 +26,6 @@ client = genai.Client(api_key=GEMINI_API_KEY)
 # DATABASE & P&L ENGINE SETUP (POSTGRESQL ENTERPRISE)
 # -------------------------------------------------------------------------
 def get_db_connection():
-    # Pastikan DATABASE_URL tidak kosong
     if not DATABASE_URL:
         raise ValueError("DATABASE_URL belum diatur di Environment Variables!")
     return psycopg2.connect(DATABASE_URL)
@@ -36,7 +35,6 @@ def init_enterprise_tables():
         conn = get_db_connection()
         cursor = conn.cursor()
         
-        # Buat tabel produk
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS products (
                 id SERIAL PRIMARY KEY,
@@ -48,7 +46,6 @@ def init_enterprise_tables():
             )
         ''')
         
-        # Buat tabel transaksi penjualan
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS sales_transactions (
                 id SERIAL PRIMARY KEY,
@@ -64,7 +61,6 @@ def init_enterprise_tables():
             )
         ''')
 
-        # Buat tabel pengeluaran operasional
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS expenses (
                 id SERIAL PRIMARY KEY,
@@ -74,7 +70,6 @@ def init_enterprise_tables():
             )
         ''')
         
-        # Masukkan data sampel jika tabel produk masih kosong
         cursor.execute("SELECT COUNT(*) FROM products")
         if cursor.fetchone()[0] == 0:
             sample_products = [
@@ -319,6 +314,10 @@ async def chart_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_text = update.message.text
+    response = None
+    
+    # ----------------OGROK / FALLBACK SYSTEM ENTERPRISE ----------------
+    # Percobaan 1: Menggunakan model cerdas terbaru (3.8-Flash)
     try:
         response = client.models.generate_content(
             model='gemini-3.8-flash', contents=user_text,
@@ -328,9 +327,24 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 temperature=0.2
             )
         )
+    except Exception as primary_error:
+        print(f"⚠️ Model utama (3.8-flash) sibuk/error, mengalihkan ke cadangan (1.5-flash)... Error: {str(primary_error)}")
+        # Percobaan 2 (Fallback): Jika gagal karena error 503 / high demand, alihkan otomatis ke 1.5-flash
+        try:
+            response = client.models.generate_content(
+                model='gemini-1.5-flash', contents=user_text,
+                config=types.GenerateContentConfig(
+                    system_instruction=SYSTEM_INSTRUCTION,
+                    tools=[types.Tool(function_declarations=[sale_tool, restock_tool, expense_tool])],
+                    temperature=0.2
+                )
+            )
+        except Exception as fallback_error:
+            await update.message.reply_text(f"⚠️ Sistem AI sibuk secara total. Silakan coba beberapa saat lagi.")
+            return
 
-        # Logika iterasi multi-task yang sudah diperbaiki
-        if response.function_calls:
+    try:
+        if response and response.function_calls:
             balasan = "✅ *PROSES DATABASE ENTERPRISE SELESAI:*\n"
             for call in response.function_calls:
                 res = json.loads(execute_tool(call.name, call.args))
@@ -347,12 +361,11 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(balasan, parse_mode="Markdown")
             return
 
-        await update.message.reply_text(response.text)
+        await update.message.reply_text(response.text if response else "Respon kosong.")
     except Exception as e:
-        await update.message.reply_text(f"⚠️ Error AI: {str(e)}")
+        await update.message.reply_text(f"⚠️ Error Eksekusi: {str(e)}")
 
 def main():
-    # Hanya jalankan tabel jika DATABASE_URL ada
     if DATABASE_URL:
         init_enterprise_tables()
     else:
@@ -360,7 +373,7 @@ def main():
         return
 
     app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
-    app.add_handler(CommandHandler("start", lambda u, c: u.message.reply_text("🏢 AZ.KO Enterprise v3 Aktif (PostgreSQL).")))
+    app.add_handler(CommandHandler("start", lambda u, c: u.message.reply_text("🏢 AZ.KO Enterprise v3 Aktif (PostgreSQL + Fallback).")))
     app.add_handler(CommandHandler("catalog", catalog_handler))
     app.add_handler(CommandHandler("stock", catalog_handler))
     app.add_handler(CommandHandler("pnl", pnl_handler))
@@ -368,7 +381,7 @@ def main():
     app.add_handler(CommandHandler("chart", chart_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_ai_chat))
     
-    print("🚀 AZ.KO Enterprise v3 (Postgres) Menunggu Deploy Railway...")
+    print("🚀 AZ.KO Enterprise v3 (Postgres + Fallback) Menunggu Deploy Railway...")
     app.run_polling(drop_pending_updates=True)
 
 if __name__ == '__main__':
