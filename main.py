@@ -28,7 +28,7 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
 genai.configure(api_key=GEMINI_API_KEY)
-GEMINI_MODEL = "gemini-1.5-flash"
+GEMINI_MODEL = "gemini-pro"
 
 # --- 2. DATABASE MIGRATION & MULTI-BRANCH INIT ---
 def get_db_connection():
@@ -214,7 +214,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"🚨 **SYSTEM ERROR**\n`{fatal_err}`", parse_mode="Markdown")
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("🤖 **AZ.KO Enterprise Active (Gemini Engine)**\n\nSistem manajemen operasional perusahaan siap digunakan.", parse_mode="Markdown")
+    await update.message.reply_text("🤖 **AZ.KO Enterprise Active (Gemini Pro Engine)**\n\nSistem manajemen operasional perusahaan siap digunakan.", parse_mode="Markdown")
 
 # --- 7. MAIN APPLICATION RUNNER ---
 def main():
