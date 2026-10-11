@@ -702,6 +702,25 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(msg, parse_mode="Markdown")
         return
 
+    # --- KEYWORD INTERCEPTOR UNTUK PEMBELIAN (PO) ---
+    if "pembelian" in user_text or "supplier" in user_text or "kulakan" in user_text:
+        try:
+            numbers = re.findall(r'\d+', user_text.replace('.', '').replace(',', ''))
+            total_cost = float(numbers[-1]) if numbers else 0
+            qty = float(numbers[-2]) if len(numbers) >= 2 else 1
+            
+            supp_match = re.search(r'supplier\s+([a-zA-Z0-9\s]+?)(?=\s+untuk|\s+produk|\s+sebanyak|\s+dengan|$)', user_text)
+            supplier_name = supp_match.group(1).strip().title() if supp_match else "Toko Umum"
+            
+            prod_match = re.search(r'produk\s+([a-zA-Z0-9\s]+?)(?=\s+sebanyak|\s+dengan|$)', user_text)
+            product_name = prod_match.group(1).strip().title() if prod_match else "Barang Umum"
+            
+            msg = db_add_purchase(user_id, branch_id, supplier_name, product_name, int(qty), total_cost)
+            await update.message.reply_text(msg, parse_mode="Markdown")
+            return
+        except Exception as e:
+            logger.error(f"Interceptor Purchase Error: {e}")
+
     try:
         system_prompt = f"""
         Anda adalah AZ.KO CFO v10.5. Role: {role}, Cabang: {branch_id}. Balas HANYA JSON valid.
