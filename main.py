@@ -1,6 +1,5 @@
 import os
 import sqlite3
-import csv
 import io
 import asyncio
 import logging
@@ -140,6 +139,40 @@ def db_outbound_product(nama: str, jumlah: int) -> str:
     except Exception as e:
         return f"Error: {str(e)}"
 
+def db_update_product(nama: str, harga_baru: int = None, modal_baru: int = None, kategori_baru: str = None) -> str:
+    try:
+        conn = sqlite3.connect(DB_NAME)
+        cursor = conn.cursor()
+        cursor.execute("SELECT id FROM products WHERE nama = ?", (nama.title(),))
+        if not cursor.fetchone():
+            conn.close()
+            return f"Produk '{nama}' tidak ditemukan di database."
+
+        updates = []
+        params = []
+        if harga_baru is not None:
+            updates.append("harga = ?")
+            params.append(harga_baru)
+        if modal_baru is not None:
+            updates.append("modal = ?")
+            params.append(modal_baru)
+        if kategori_baru is not None:
+            updates.append("kategori = ?")
+            params.append(kategori_baru.title())
+
+        if not updates:
+            conn.close()
+            return "Tidak ada data yang diubah."
+
+        query = f"UPDATE products SET {', '.join(updates)} WHERE nama = ?"
+        params.append(nama.title())
+        cursor.execute(query, tuple(params))
+        conn.commit()
+        conn.close()
+        return f"Berhasil memperbarui data produk '{nama}'!"
+    except Exception as e:
+        return f"Error update: {str(e)}"
+
 # --- LAPORAN OTOMATIS ENTERPRISE ---
 def send_daily_briefing(application: Application):
     if not ADMIN_ID or not ADMIN_ID.isdigit():
@@ -173,7 +206,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await update.message.reply_text(
         "🏢 **AZ.KO Enterprise Intelligence Agent Aktif**\n\n"
-        "💬 *Silakan mengobrol santai untuk mengelola gudang atau gunakan perintah:* `/catalog`, `/stock`, `/export`",
+        "🔐 **Daftar Perintah Operasional:**\n"
+        "• `/catalog` - Lihat ringkasan inventaris & total valuasi\n"
+        "• `/stock` - Audit stok gudang & peringatan barang menipis\n"
+        "• `/updateprice Nama | HargaBaru` - Ubah harga jual produk\n"
+        "• `/market <nama>` - Analisis intelijen pasar & margin produk\n"
+        "• `/export` - Unduh laporan audit database lengkap (.xlsx)\n\n"
+        "💬 *Atau ngobrol santai untuk mengubah harga, kategori, atau stok secara otomatis!*",
         parse_mode="Markdown"
     )
 
@@ -214,6 +253,75 @@ async def stock_audit(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pesan += f"✅ **{nama}**: Stok `{stok}` (Aman)\n"
     await update.message.reply_text(pesan, parse_mode="Markdown")
 
+async def update_price(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_admin_access(update):
+        return
+
+    text = " ".join(context.args)
+    if "|" not in text:
+        await update.message.reply_text("⚠️ Format salah! Gunakan: `/updateprice Nama Produk | Harga Baru`", parse_mode="Markdown")
+        return
+
+    try:
+        parts = text.split("|")
+        nama = parts[0].strip()
+        harga_baru = int(parts[1].strip())
+        res = db_update_product(nama=nama, harga_baru=harga_baru)
+        await update.message.reply_text(f"✏️ {res}", parse_mode="Markdown")
+    except ValueError:
+        await update.message.reply_text("⚠️ Harga harus berupa angka valid.")
+
+async def market_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_admin_access(update):
+        return
+
+    raw_query = " ".join(context.args).strip()
+    if not raw_query:
+        await update.message.reply_text("⚠️ Sertakan nama produk. Contoh: `/market Kemeja Flanel`", parse_mode="Markdown")
+        return
+
+    clean_query = f"%{raw_query.replace(' ', '')}%"
+    conn = sqlite3.connect(DB_NAME)
+    cursor = conn.cursor()
+    cursor.execute("SELECT nama, kategori, harga, modal, stok FROM products WHERE REPLACE(LOWER(nama), ' ', '') LIKE LOWER(?)", (clean_query,))
+    row = cursor.fetchone()
+    conn.close()
+
+    if not row:
+        await update.message.reply_text(f"❌ Produk **'{raw_query}'** tidak ditemukan di database.")
+        return
+
+    nama_produk, kategori, harga_jual, harga_modal, stok = row
+    margin = ((harga_jual - harga_modal) / harga_jual * 100) if harga_jual > 0 else 0
+
+    await update.message.reply_text(f"🔍 *Menganalisis intelijen pasar & margin untuk {nama_produk}...*", parse_mode="Markdown")
+
+    prompt = (
+        f"Berikan analisis pasar dan strategi bisnis ringkas untuk produk '{nama_produk}' "
+        f"(Kategori: {kategori}, Harga Jual: Rp {harga_jual:,}, Harga Modal: Rp {harga_modal:,}, Margin: {margin:.1f}%, Stok Gudang: {stok}). "
+        "Format 3 poin to the point: 1. Estimasi Daya Saing Pasar, 2. Evaluasi Margin Keuntungan, 3. Rekomendasi Strategis."
+    )
+
+    try:
+        response = await asyncio.wait_for(
+            asyncio.to_thread(
+                client.models.generate_content,
+                model='gemini-2.5-flash',
+                contents=prompt
+            ),
+            timeout=45.0
+        )
+        pesan_laporan = (
+            f"📊 **ENTERPRISE INTELLIGENCE REPORT**\n"
+            f"🏷️ Produk: **{nama_produk}** *({kategori})*\n"
+            f"💰 Jual: Rp {harga_jual:,} | Modal: Rp {harga_modal:,} `({margin:.1f}% Margin)`\n"
+            f"📦 Stok Tersedia: {stok} unit\n\n"
+            f"🧠 **Analisis AI:**\n{response.text}"
+        )
+        await update.message.reply_text(pesan_laporan)
+    except Exception as e:
+        await update.message.reply_text(f"⚠️ Gagal mendapatkan analisis: {str(e)}")
+
 async def export_excel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_admin_access(update):
         return
@@ -225,23 +333,16 @@ async def export_excel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     conn.close()
 
     if not rows:
-        await update.message.reply_text("📁 Database kosong, belum ada data untuk diexport.")
+        await update.message.reply_text("📁 Database kosong.")
         return
 
-    # Membuat file Excel (.xlsx) menggunakan openpyxl
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Katalog AZ.KO"
-
-    # Header Kolom
-    headers = ['ID', 'Nama Produk', 'Kategori', 'Harga Jual (IDR)', 'Harga Modal (IDR)', 'Stok', 'Minimum Stok']
-    ws.append(headers)
-
-    # Masukkan Data Baris
+    ws.append(['ID', 'Nama Produk', 'Kategori', 'Harga Jual (IDR)', 'Harga Modal (IDR)', 'Stok', 'Minimum Stok'])
     for row in rows:
         ws.append(row)
 
-    # Simpan ke buffer memori bytes
     excel_buffer = io.BytesIO()
     wb.save(excel_buffer)
     excel_buffer.seek(0)
@@ -276,7 +377,7 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if rows:
             catalog_str = "\n".join([f"- {r[0]} ({r[1]}): Stok {r[4]} | Jual: Rp {r[2]:,} | Modal: Rp {r[3]:,}" for r in rows])
 
-        my_tools = [db_add_product, db_restock_product, db_outbound_product]
+        my_tools = [db_add_product, db_restock_product, db_outbound_product, db_update_product]
 
         prompt = (
             "Kamu adalah Asisten AI Enterprise Back Office sistem AZ.KO yang bertindak cerdas seperti karyawan profesional. "
@@ -309,6 +410,8 @@ async def handle_ai_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     result_msg = db_restock_product(**args)
                 elif name == "db_outbound_product":
                     result_msg = db_outbound_product(**args)
+                elif name == "db_update_product":
+                    result_msg = db_update_product(**args)
 
                 await update.message.reply_text(f"⚡ **Aksi Eksekusi Otomatis ERP:**\n{result_msg}", parse_mode="Markdown")
                 return
@@ -338,10 +441,12 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("catalog", catalog))
     app.add_handler(CommandHandler("stock", stock_audit))
+    app.add_handler(CommandHandler("updateprice", update_price))
+    app.add_handler(CommandHandler("market", market_report))
     app.add_handler(CommandHandler("export", export_excel))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_ai_chat))
 
-    print("🏢 AZ.KO Enterprise Agent with Excel Export Running...")
+    print("🏢 AZ.KO Enterprise Agent with Update Functionality Running...")
     app.run_polling(drop_pending_updates=True)
 
 if __name__ == '__main__':
