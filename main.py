@@ -288,7 +288,7 @@ def db_get_stock_forecasting(branch_id: int):
         
     return res
 
-# --- 8. NEW ADVANCED ENTERPRISE FEATURES (v12.8.1) ---
+# --- 8. NEW ADVANCED ENTERPRISE FEATURES (v12.8.2) ---
 
 def db_get_tax_compliance_report(branch_id: int):
     conn = get_db_connection()
@@ -313,7 +313,7 @@ def db_get_tax_compliance_report(branch_id: int):
 def db_get_stock_balancing_recommendation():
     conn = get_db_connection()
     try:
-        df_all = pd.read_sql_query("SELECT branch_id, product_name, stok FROM products_enterprise;", conn)
+        df_all = pd.read_sql_query("SELECT branch_id, product_name, SUM(stok) as stok FROM products_enterprise GROUP BY branch_id, product_name;", conn)
     finally:
         release_db_connection(conn)
         
@@ -321,11 +321,16 @@ def db_get_stock_balancing_recommendation():
         return "⚖️ Belum cukup data stok untuk balancing antar cabang."
         
     res = "⚖️ **AI MULTI-BRANCH STOCK BALANCING RECOMMENDATION**\n\n"
-    pivot_stok = df_all.pivot(index='product_name', columns='branch_id', values='stok').fillna(0)
+    try:
+        pivot_stok = df_all.pivot(index='product_name', columns='branch_id', values='stok').fillna(0)
+    except Exception as e:
+        return f"⚖️ Gagal memproses balancing stok: {e}"
     
     recommendations_found = False
     for prod in pivot_stok.index:
         row = pivot_stok.loc[prod]
+        if len(row) < 2:
+            continue
         max_branch = row.idxmax()
         min_branch = row.idxmin()
         max_val = row[max_branch]
@@ -335,7 +340,7 @@ def db_get_stock_balancing_recommendation():
             recommendations_found = True
             b_from = BRANCH_CACHE.get(int(max_branch), f"Cabang {max_branch}")
             b_to = BRANCH_CACHE.get(int(min_branch), f"Cabang {min_branch}")
-            res += f"• **{prod}**:\n  - *Overstock* di **{b_from}** ({max_val} unit)\n  - *Defisit* di **{b_to}** ({min_val} unit)\n  👉 **Rekomendasi**: Transfer 5-10 unit dari {b_from} ke {b_to}.\n\n"
+            res += f"• **{prod}**:\n  - *Overstock* di **{b_from}** ({int(max_val)} unit)\n  - *Defisit* di **{b_to}** ({int(min_val)} unit)\n  👉 **Rekomendasi**: Transfer 5-10 unit dari {b_from} ke {b_to}.\n\n"
             
     if not recommendations_found:
         res += "✅ Seluruh stok antar cabang saat ini dalam kondisi seimbang."
@@ -406,6 +411,12 @@ def db_set_user_role_branch(admin_id: int, target_id: int, new_role: str, branch
 
 # --- 10. AI NLU & ADVANCED INTENT PARSING ---
 def parse_intent_with_ai(user_text: str):
+    text_lower = user_text.lower()
+    if any(w in text_lower for w in ["balancing", "transfer", "rekomendasi"]):
+        return {"intent": "STOCK_BALANCING", "branch_hint": None}
+    if any(w in text_lower for w in ["evaluasi", "strategi", "saran", "bagaimana", "keuangan", "konsul", "peningkatan", "omset"]):
+        return {"intent": "CONSULTANT", "branch_hint": None}
+        
     try:
         model = genai.GenerativeModel("gemini-3.5-flash-lite")
         prompt = f"""
@@ -429,12 +440,6 @@ def parse_intent_with_ai(user_text: str):
         clean_json = re.sub(r'```(?:json)?|```', '', res.text).strip()
         return json.loads(clean_json)
     except Exception:
-        # Fallback cerdas jika NLU gagal memproses
-        text_lower = user_text.lower()
-        if any(w in text_lower for w in ["balancing", "transfer"]):
-            return {"intent": "STOCK_BALANCING", "branch_hint": None}
-        if any(w in text_lower for w in ["evaluasi", "strategi", "saran", "bagaimana", "keuangan", "konsul"]):
-            return {"intent": "CONSULTANT", "branch_hint": None}
         return {"intent": "OTHER", "branch_hint": None}
 
 def extract_branch_id_from_hint(hint: str, default_branch_id: int) -> int:
@@ -974,7 +979,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if role == 'owner':
         keyboard.append([InlineKeyboardButton("👑 Master Konsolidasi 250+ Cabang", callback_data="menu_master")])
         
-    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite (v12.8.1 ULTIMATE BOARD ADVISOR)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\nSilakan pilih menu operasional atau ajak saya berdiskusi bisnis:", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite (v12.8.2 ULTIMATE BOARD ADVISOR)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\nSilakan pilih menu operasional atau ajak saya berdiskusi bisnis:", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
 
 async def test_fraud_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
@@ -1320,7 +1325,7 @@ def main():
     app.add_handler(MessageHandler(filters.PHOTO | filters.Sticker.ALL, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise v12.8.1 Berjalan!")
+    logger.info("✅ Bot AZ.KO Enterprise v12.8.2 Berjalan!")
     app.run_polling()
 
 if __name__ == "__main__":
