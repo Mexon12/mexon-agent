@@ -16,6 +16,7 @@ from datetime import datetime, timedelta
 from gtts import gTTS
 import time
 import difflib
+from apscheduler.schedulers.background import BackgroundScheduler
 
 from telegram import Update, InputFile, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -46,7 +47,7 @@ USER_CARTS = {}
 USER_LAST_ACTION = {}
 SPAM_COOLDOWN_SECONDS = 1.0
 
-# --- 2. CONNECTION POOLING POSTGRESQL (OPTIMASI KINERJA) ---
+# --- 2. CONNECTION POOLING POSTGRESQL ---
 db_pool = None
 
 def init_connection_pool():
@@ -212,7 +213,21 @@ def init_db():
     release_db_connection(conn)
     load_branch_cache()
 
-# --- 5. KONTROL AKSES & RBAC ---
+# --- 5. AUDIT TRAIL LOGGING ---
+def log_audit_action(telegram_id: int, action: str, details: str, branch_id: int):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("INSERT INTO audit_logs (telegram_id, action, details, branch_id) VALUES (%s, %s, %s, %s);",
+                    (telegram_id, action, details, branch_id))
+        conn.commit()
+    except Exception as e:
+        logger.error(f"Gagal mencatat audit log: {e}")
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+# --- 6. KONTROL AKSES & RBAC ---
 def get_user_context(telegram_id):
     conn = get_db_connection()
     cur = conn.cursor()
@@ -234,6 +249,7 @@ def db_set_user_role_branch(admin_id: int, target_id: int, new_role: str, branch
         cur.execute("INSERT INTO users (telegram_id, role, branch_id) VALUES (%s, %s, %s) ON CONFLICT (telegram_id) DO UPDATE SET role = %s, branch_id = %s;", 
                     (target_id, new_role.lower(), branch_id, new_role.lower(), branch_id))
         conn.commit()
+        log_audit_action(admin_id, "SET_ROLE", f"Update user {target_id} ke {new_role} di cabang {branch_id}", branch_id)
         return f"✅ **RBAC BERHASIL**\n• User ID: `{target_id}`\n• Peran: `{new_role.upper()}`\n• Cabang: ID `{branch_id}`"
     except Exception as e:
         return f"❌ Gagal update RBAC: {e}"
@@ -241,22 +257,22 @@ def db_set_user_role_branch(admin_id: int, target_id: int, new_role: str, branch
         cur.close()
         release_db_connection(conn)
 
-# --- 6. CORE LOGIC & AI NLU INTENT PARSING ---
+# --- 7. AI NLU & ADVANCED INTENT PARSING ---
 def parse_intent_with_ai(user_text: str):
-    """ Menggunakan Gemini Flash Lite untuk mendeteksi intent secara cerdas dan fleksibel """
     try:
         model = genai.GenerativeModel("gemini-3.5-flash-lite")
         prompt = f"""
         Analisis teks perintah operasional berikut: "{user_text}"
-        Tentukan maksud (intent) dari perintah ini ke dalam salah satu kategori berikut:
-        - "CHECK_STOCK": jika ingin melihat stok atau inventaris barang.
-        - "DOWNLOAD_EXCEL": jika ingin unduh/minta file excel atau laporan laporan excel.
+        Tentukan maksud (intent) ke dalam kategori:
+        - "CHECK_STOCK": jika ingin melihat stok/inventaris.
+        - "DOWNLOAD_EXCEL": jika ingin unduh file excel laporan.
         - "ANALYTICS": jika ingin melihat grafik atau analisis keuangan.
-        - "OTHER": jika percintaan umum atau CFO chat.
+        - "PURCHASE_ORDER": jika ingin membuat pesanan stok/pembelian ke supplier.
+        - "OTHER": lainnya.
         
-        Sertakan juga nomor cabang atau nama cabang jika disebutkan (misal: "lahat", "cabang 2", "pusat").
+        Sertakan juga cabang (branch_hint), nama supplier, nama produk, dan jumlah (qty) jika disebutkan dalam teks pemesanan (PURCHASE_ORDER).
         Balas HANYA format JSON valid tanpa markdown tambahan:
-        {{"intent": "KATEGORI", "branch_hint": "nama_atau_nomor_cabang_jika_ada"}}
+        {{"intent": "KATEGORI", "branch_hint": "cabang", "supplier": "nama_supplier", "product": "nama_produk", "qty": angka}}
         """
         res = model.generate_content(prompt)
         clean_json = re.sub(r'```(?:json)?|```', '', res.text).strip()
@@ -327,6 +343,7 @@ def db_void_last_sale_direct(telegram_id: int, branch_id: int):
         cur.execute("UPDATE products_enterprise SET stok = stok + %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (qty, product_name, branch_id))
         cur.execute("UPDATE sales_transactions SET status = 'VOIDED' WHERE id = %s;", (sale_id,))
         conn.commit()
+        log_audit_action(telegram_id, "VOID_SALE", f"Void {qty}x {product_name}", branch_id)
         return f"✅ **TRANSAKSI DI-VOID**\n• Produk: {qty}x {product_name}"
     except Exception as e:
         return f"❌ Gagal Void: {e}"
@@ -343,6 +360,7 @@ def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: f
         cur.execute("INSERT INTO products_enterprise (product_name, price, hpp, stok, branch_id) VALUES (%s, %s, %s, %s, %s);",
                     (product_name.strip().title(), price, hpp, stok, branch_id))
         conn.commit()
+        log_audit_action(telegram_id, "ADD_PRODUCT", f"Tambah produk {product_name}", branch_id)
         return f"✅ **PRODUK DITAMBAHKAN**\n• Nama: {product_name.strip().title()}\n• Jual: Rp {price:,.0f}\n• Stok: {stok} unit"
     except Exception as e:
         return f"❌ Gagal: {e}"
@@ -478,6 +496,7 @@ def db_add_purchase(telegram_id: int, branch_id: int, supplier_name: str, produc
         cur.execute("INSERT INTO purchases (supplier_name, product_name, qty, total_cost, branch_id) VALUES (%s, %s, %s, %s, %s);", 
                     (supplier_name.strip().title(), product_name.strip().title(), qty, total_cost, branch_id))
         conn.commit()
+        log_audit_action(telegram_id, "PURCHASE_ORDER", f"PO ke {supplier_name} produk {product_name} ({qty} pcs)", branch_id)
         return f"✅ **PEMBELIAN STOK BERHASIL**\n• Supplier: {supplier_name}\n• Produk: {product_name} ({qty} unit)"
     except Exception as e:
         return f"❌ Gagal: {e}"
@@ -712,6 +731,7 @@ def db_process_ocr_expense(telegram_id: int, branch_id: int, invoice_no: str, de
         cur.execute("INSERT INTO expenses (telegram_id, invoice_no, description, amount, branch_id) VALUES (%s, %s, %s, %s, %s);", 
                     (telegram_id, invoice_no, description, amount, branch_id))
         conn.commit()
+        log_audit_action(telegram_id, "OCR_EXPENSE", f"Nota {invoice_no} Rp {amount}", branch_id)
         return f"✅ **OCR NOTA TERCATAT!**\n• No. Nota: `{invoice_no}`\n• Keterangan: {description}\n• Nominal: Rp {amount:,.0f}"
     except Exception as e:
         return f"❌ Gagal OCR: {e}"
@@ -719,7 +739,31 @@ def db_process_ocr_expense(telegram_id: int, branch_id: int, invoice_no: str, de
         cur.close()
         release_db_connection(conn)
 
-# --- 7. HANDLERS TELEGRAM ---
+# --- 8. AUTOMATED CRON SCHEDULER (DAILY DIGEST) ---
+async def send_daily_digest(app_context):
+    """ Mengirim rekap harian otomatis ke semua Owner di ADMIN_IDS """
+    for admin_id in ADMIN_IDS:
+        try:
+            conn = get_db_connection()
+            df_sales = pd.read_sql_query("SELECT SUM(total_revenue) as omset FROM sales_transactions WHERE status = 'ACTIVE';", conn)
+            df_exp = pd.read_sql_query("SELECT SUM(amount) as exp FROM expenses;", conn)
+            release_db_connection(conn)
+            
+            total_omset = float(df_sales['omset'].iloc[0]) if not df_sales.empty and pd.notna(df_sales['omset'].iloc[0]) else 0
+            total_exp = float(df_exp['exp'].iloc[0]) if not df_exp.empty and pd.notna(df_exp['exp'].iloc[0]) else 0
+            
+            digest_msg = (
+                f"🌙 **AUTOMATED DAILY DIGEST (KORPORAT)**\n\n"
+                f"• Total Omset Hari Ini: `Rp {total_omset:,.0f}`\n"
+                f"• Total Pengeluaran: `Rp {total_exp:,.0f}`\n"
+                f"• **Net Korporat: Rp {total_omset - total_exp:,.0f}**\n\n"
+                f"✅ *Sistem berjalan normal dan stabil.*"
+            )
+            await app_context.bot.send_message(chat_id=admin_id, text=digest_msg, parse_mode="Markdown")
+        except Exception as e:
+            logger.error(f"Gagal mengirim daily digest ke {admin_id}: {e}")
+
+# --- 9. HANDLERS TELEGRAM ---
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     role, branch_id = get_user_context(user_id)
@@ -732,7 +776,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if role == 'owner':
         keyboard.append([InlineKeyboardButton("👑 Master Konsolidasi 250+ Cabang", callback_data="menu_master")])
         
-    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite (v12.5 ULTIMATE AI NLU)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\nSilakan pilih menu operasional:", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite (v12.6 ULTIMATE)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\nSilakan pilih menu operasional:", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
 
 async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -852,6 +896,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     try:
                         cur.execute("DELETE FROM users WHERE telegram_id = %s;", (target_id,))
                         conn.commit()
+                        log_audit_action(user_id, "REMOVE_USER", f"Hapus user {target_id}", branch_id)
                     finally:
                         cur.close()
                         release_db_connection(conn)
@@ -939,6 +984,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 try:
                     cur.execute("INSERT INTO expenses (telegram_id, invoice_no, description, amount, branch_id) VALUES (%s, '-', %s, %s, %s);", (user_id, desc, amount, branch_id))
                     conn.commit()
+                    log_audit_action(user_id, "ADD_EXPENSE", f"Pengeluaran {desc} Rp {amount}", branch_id)
                 finally:
                     cur.close()
                     release_db_connection(conn)
@@ -946,7 +992,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
         except: pass
 
-    # --- AI INTENT NLU PARSING UNTUK PERINTAH BEBAS ---
+    # --- AI INTENT NLU PARSING ---
     nlu_res = parse_intent_with_ai(full_text)
     intent = nlu_res.get("intent", "OTHER")
     branch_hint = nlu_res.get("branch_hint", None)
@@ -968,6 +1014,23 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         return
 
+    if intent == "PURCHASE_ORDER":
+        supplier = nlu_res.get("supplier", "Supplier Umum")
+        product = nlu_res.get("product", "Barang")
+        qty = int(nlu_res.get("qty", 10))
+        res_po = db_add_purchase(user_id, target_b_id, supplier, product, qty, qty * 15000)
+        await update.message.reply_text(res_po, parse_mode="Markdown")
+        return
+
+    if intent == "ANALYTICS":
+        msg, chart_path = db_get_sales_analytics(target_b_id)
+        if chart_path and os.path.exists(chart_path):
+            with open(chart_path, 'rb') as photo:
+                await update.message.reply_photo(photo=photo, caption=msg, parse_mode="Markdown")
+        else:
+            await update.message.reply_text(msg)
+        return
+
     # Fallback CFO AI General Response
     try:
         model = genai.GenerativeModel("gemini-3.5-flash-lite")
@@ -976,7 +1039,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         await update.message.reply_text("Ketik /start untuk membuka menu utama.")
 
-# --- 8. MAIN RUNNER ---
+# --- 10. MAIN RUNNER ---
 def main():
     if not TELEGRAM_TOKEN or not GEMINI_API_KEY or not DATABASE_URL:
         logger.error("❌ Environment belum lengkap!")
@@ -988,13 +1051,18 @@ def main():
     
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     
+    # Scheduler untuk Daily Digest otomatis setiap jam 21:00
+    scheduler = BackgroundScheduler()
+    scheduler.add_job(lambda: app.job_queue.run_once(send_daily_digest, 0), 'cron', hour=21, minute=0)
+    scheduler.start()
+    
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CallbackQueryHandler(menu_callback_handler, pattern="^menu_"))
     app.add_handler(CallbackQueryHandler(button_callback_handler, pattern="^(app|rej)_"))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Sticker.ALL, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise v12.5 ULTIMATE AI NLU Berjalan!")
+    logger.info("✅ Bot AZ.KO Enterprise v12.6 ULTIMATE Berjalan!")
     app.run_polling()
 
 if __name__ == "__main__":
