@@ -17,6 +17,9 @@ from gtts import gTTS
 import time
 import difflib
 from apscheduler.schedulers.background import BackgroundScheduler
+import threading
+import uvicorn
+from fastapi import FastAPI, HTTPException, Header, Request
 
 from telegram import Update, InputFile, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -39,6 +42,7 @@ logger = logging.getLogger(__name__)
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 DATABASE_URL = os.getenv("DATABASE_URL")
+ERP_API_KEY = os.getenv("ERP_API_KEY", "azko_enterprise_secret_2026")
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
 genai.configure(api_key=GEMINI_API_KEY)
@@ -227,7 +231,66 @@ def log_audit_action(telegram_id: int, action: str, details: str, branch_id: int
         cur.close()
         release_db_connection(conn)
 
-# --- 6. KONTROL AKSES & RBAC ---
+# --- 6. AUTONOMOUS ANOMALY & FRAUD DETECTION AI ---
+def check_and_alert_fraud(branch_id: int, telegram_application):
+    """ Memeriksa anomali pembatalan (void) atau pengeluaran tidak wajar """
+    conn = get_db_connection()
+    try:
+        df_void = pd.read_sql_query("SELECT COUNT(id) as jml FROM sales_transactions WHERE branch_id = %s AND status = 'VOIDED' AND created_at >= NOW() - INTERVAL '24 hours';", conn, params=(branch_id,))
+        df_exp_large = pd.read_sql_query("SELECT description, amount FROM expenses WHERE branch_id = %s AND amount > 5000000 AND created_at >= NOW() - INTERVAL '24 hours';", conn, params=(branch_id,))
+    finally:
+        release_db_connection(conn)
+        
+    void_count = int(df_void['jml'].iloc[0]) if not df_void.empty else 0
+    branch_name = BRANCH_CACHE.get(branch_id, f"Cabang {branch_id}")
+    
+    alerts = []
+    if void_count >= 3:
+        alerts.append(f"🚨 **FRAUD ALERT**: Terdeteksi {void_count} pembatalan (void) transaksi dalam 24 jam terakhir di {branch_name}!")
+        
+    if not df_exp_large.empty:
+        for _, row in df_exp_large.iterrows():
+            alerts.append(f"⚠️ **ANOMALY EXPENSE**: Pengeluaran besar mencurigakan sebesar Rp {row['amount']:,.0f} ({row['description']}) di {branch_name}!")
+            
+    return alerts
+
+# --- 7. PREDICTIVE STOCK DEMAND FORECASTING ---
+def db_get_stock_forecasting(branch_id: int):
+    """ Memprediksi perkiraan hari habis stok produk berdasarkan kecepatan penjualan """
+    conn = get_db_connection()
+    try:
+        df_prod = pd.read_sql_query("SELECT product_name, stok FROM products_enterprise WHERE branch_id = %s;", conn, params=(branch_id,))
+        df_sales = pd.read_sql_query("SELECT product_name, SUM(qty) as terjual FROM sales_transactions WHERE branch_id = %s AND status = 'ACTIVE' AND created_at >= NOW() - INTERVAL '7 days' GROUP BY product_name;", conn, params=(branch_id,))
+    finally:
+        release_db_connection(conn)
+        
+    if df_prod.empty:
+        return "📦 Belum ada data produk untuk forecasting."
+        
+    branch_name = BRANCH_CACHE.get(branch_id, f"Cabang {branch_id}")
+    res = f"🔮 **AI STOCK DEMAND FORECASTING ({branch_name.upper()})**\n\n"
+    
+    sales_dict = dict(zip(df_sales['product_name'].str.lower(), df_sales['terjual'])) if not df_sales.empty else {}
+    
+    for _, row in df_prod.iterrows():
+        p_name = row['product_name']
+        stok = row['stok']
+        terjual_7_hari = sales_dict.get(p_name.lower(), 0)
+        kecepatan_per_hari = terjual_7_hari / 7.0 if terjual_7_hari > 0 else 0.1 # Minimal asumsi
+        
+        estimasi_hari_habis = int(stok / kecepatan_per_hari) if kecepatan_per_hari > 0 else 999
+        
+        status_forecast = "🟢 Aman"
+        if estimasi_hari_habis <= 3:
+            status_forecast = "🔴 KRITIS (Segera Reorder!)"
+        elif estimasi_hari_habis <= 7:
+            status_forecast = "🟡 Perlu Perhatian"
+            
+        res += f"• **{p_name}** (Sisa: {stok} unit):\n  - Kecepatan jual: ~{kecepatan_per_hari:.1f} pcs/hari\n  - Estimasi habis: **{estimasi_hari_habis} hari lagi** | Status: {status_forecast}\n\n"
+        
+    return res
+
+# --- 8. KONTROL AKSES & RBAC ---
 def get_user_context(telegram_id):
     conn = get_db_connection()
     cur = conn.cursor()
@@ -257,7 +320,7 @@ def db_set_user_role_branch(admin_id: int, target_id: int, new_role: str, branch
         cur.close()
         release_db_connection(conn)
 
-# --- 7. AI NLU & ADVANCED INTENT PARSING ---
+# --- 9. AI NLU & ADVANCED INTENT PARSING ---
 def parse_intent_with_ai(user_text: str):
     try:
         model = genai.GenerativeModel("gemini-3.5-flash-lite")
@@ -265,12 +328,13 @@ def parse_intent_with_ai(user_text: str):
         Analisis teks perintah operasional berikut: "{user_text}"
         Tentukan maksud (intent) ke dalam kategori:
         - "CHECK_STOCK": jika ingin melihat stok/inventaris.
+        - "FORECAST": jika ingin melihat prediksi stok atau demand forecasting.
         - "DOWNLOAD_EXCEL": jika ingin unduh file excel laporan.
         - "ANALYTICS": jika ingin melihat grafik atau analisis keuangan.
         - "PURCHASE_ORDER": jika ingin membuat pesanan stok/pembelian ke supplier.
         - "OTHER": lainnya.
         
-        Sertakan juga cabang (branch_hint), nama supplier, nama produk, dan jumlah (qty) jika disebutkan dalam teks pemesanan (PURCHASE_ORDER).
+        Sertakan juga cabang (branch_hint), nama supplier, nama produk, dan jumlah (qty) jika disebutkan dalam teks pemesanan.
         Balas HANYA format JSON valid tanpa markdown tambahan:
         {{"intent": "KATEGORI", "branch_hint": "cabang", "supplier": "nama_supplier", "product": "nama_produk", "qty": angka}}
         """
@@ -739,9 +803,44 @@ def db_process_ocr_expense(telegram_id: int, branch_id: int, invoice_no: str, de
         cur.close()
         release_db_connection(conn)
 
-# --- 8. AUTOMATED CRON SCHEDULER (DAILY DIGEST) ---
+# --- 10. FASTAPI ERP & POS WEBHOOK BRIDGE ---
+app_api = FastAPI(title="AZ.KO Enterprise API Bridge", version="2.0")
+
+@app_api.post("/api/v1/sync-transaction")
+def sync_external_pos_transaction(data: dict, x_api_key: str = Header(None)):
+    if x_api_key != ERP_API_KEY:
+        raise HTTPException(status_code=403, detail="Unauthorized ERP API Key")
+    
+    branch_id = data.get("branch_id", 1)
+    product_name = data.get("product_name")
+    qty = int(data.get("qty", 1))
+    total_revenue = float(data.get("total_revenue", 0))
+    total_hpp = float(data.get("total_hpp", 0))
+    
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            INSERT INTO sales_transactions (telegram_id, product_name, qty, total_revenue, total_hpp, tax, discount, branch_id, status)
+            VALUES (0, %s, %s, %s, %s, 0, 0, %s, 'ACTIVE');
+            """,
+            (product_name, qty, total_revenue, total_hpp, branch_id)
+        )
+        cur.execute("UPDATE products_enterprise SET stok = stok - %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (qty, product_name, branch_id))
+        conn.commit()
+        return {"status": "success", "message": f"Transaksi POS luar '{product_name}' ({qty} pcs) berhasil disinkronkan ke Cabang {branch_id}"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+def run_fastapi_server():
+    uvicorn.run(app_api, host="0.0.0.0", port=int(os.getenv("PORT", 8000)), log_level="warning")
+
+# --- 11. AUTOMATED CRON SCHEDULER (DAILY DIGEST & FRAUD CHECK) ---
 async def send_daily_digest(app_context):
-    """ Mengirim rekap harian otomatis ke semua Owner di ADMIN_IDS """
     for admin_id in ADMIN_IDS:
         try:
             conn = get_db_connection()
@@ -753,17 +852,23 @@ async def send_daily_digest(app_context):
             total_exp = float(df_exp['exp'].iloc[0]) if not df_exp.empty and pd.notna(df_exp['exp'].iloc[0]) else 0
             
             digest_msg = (
-                f"🌙 **AUTOMATED DAILY DIGEST (KORPORAT)**\n\n"
-                f"• Total Omset Hari Ini: `Rp {total_omset:,.0f}`\n"
+                f"🌙 **AUTOMATED DAILY DIGEST & FRAUD MONITOR**\n\n"
+                f"• Total Omset Korporat: `Rp {total_omset:,.0f}`\n"
                 f"• Total Pengeluaran: `Rp {total_exp:,.0f}`\n"
                 f"• **Net Korporat: Rp {total_omset - total_exp:,.0f}**\n\n"
-                f"✅ *Sistem berjalan normal dan stabil.*"
             )
+            
+            # Cek Fraud & Anomali untuk setiap cabang terdaftar
+            for b_id in BRANCH_CACHE.keys():
+                fraud_alerts = check_and_alert_fraud(b_id, app_context)
+                if fraud_alerts:
+                    digest_msg += "\n".join(fraud_alerts) + "\n"
+                    
             await app_context.bot.send_message(chat_id=admin_id, text=digest_msg, parse_mode="Markdown")
         except Exception as e:
             logger.error(f"Gagal mengirim daily digest ke {admin_id}: {e}")
 
-# --- 9. HANDLERS TELEGRAM ---
+# --- 12. HANDLERS TELEGRAM ---
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     role, branch_id = get_user_context(user_id)
@@ -776,7 +881,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if role == 'owner':
         keyboard.append([InlineKeyboardButton("👑 Master Konsolidasi 250+ Cabang", callback_data="menu_master")])
         
-    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite (v12.6 ULTIMATE)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\nSilakan pilih menu operasional:", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite (v12.7 ULTIMATE ERP BRIDGE & AI FORECASTING)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\nSilakan pilih menu operasional:", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
 
 async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -866,7 +971,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_text = full_text.lower()
     role, branch_id = get_user_context(user_id)
 
-    # PERINTAH KHUSUS RBAC & KELOLA KASIR
     if user_text.startswith("set role"):
         if role == 'owner':
             try:
@@ -1003,6 +1107,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(stock_report_msg, parse_mode="Markdown")
         return
 
+    if intent == "FORECAST":
+        forecast_msg = db_get_stock_forecasting(target_b_id)
+        await update.message.reply_text(forecast_msg, parse_mode="Markdown")
+        return
+
     if intent == "DOWNLOAD_EXCEL":
         excel_path = db_export_excel(target_b_id)
         branch_label = BRANCH_CACHE.get(target_b_id, f"Cabang ID {target_b_id}")
@@ -1039,7 +1148,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         await update.message.reply_text("Ketik /start untuk membuka menu utama.")
 
-# --- 10. MAIN RUNNER ---
+# --- 13. MAIN RUNNER ---
 def main():
     if not TELEGRAM_TOKEN or not GEMINI_API_KEY or not DATABASE_URL:
         logger.error("❌ Environment belum lengkap!")
@@ -1049,9 +1158,14 @@ def main():
     init_local_sqlite()
     init_connection_pool()
     
+    # Jalankan FastAPI di Background Thread untuk ERP Webhook Bridge
+    api_thread = threading.Thread(target=run_fastapi_server, daemon=True)
+    api_thread.start()
+    logger.info("🚀 Enterprise ERP & POS API Bridge (FastAPI) Berjalan di Background!")
+    
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     
-    # Scheduler untuk Daily Digest otomatis setiap jam 21:00
+    # Scheduler untuk Daily Digest & Fraud Monitor otomatis setiap jam 21:00
     scheduler = BackgroundScheduler()
     scheduler.add_job(lambda: app.job_queue.run_once(send_daily_digest, 0), 'cron', hour=21, minute=0)
     scheduler.start()
@@ -1062,7 +1176,7 @@ def main():
     app.add_handler(MessageHandler(filters.PHOTO | filters.Sticker.ALL, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise v12.6 ULTIMATE Berjalan!")
+    logger.info("✅ Bot AZ.KO Enterprise v12.7 ULTIMATE Berjalan!")
     app.run_polling()
 
 if __name__ == "__main__":
