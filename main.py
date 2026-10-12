@@ -267,6 +267,42 @@ def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: f
         cur.close()
         conn.close()
 
+# --- FITUR BARU: CEK STOK SPESIFIK BERDASARKAN CABANG ---
+def db_get_branch_stock_report(text_query: str):
+    target_branch_id = 1
+    if "cabang 2" in text_query or "lahat" in text_query:
+        target_branch_id = 2
+    elif "cabang 1" in text_query or "pusat" in text_query:
+        target_branch_id = 1
+    else:
+        # Ekstraksi angka umum jika ada (misal: "stok cabang 3")
+        nums = re.findall(r'\d+', text_query)
+        if nums:
+            target_branch_id = int(nums[-1])
+
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT name FROM branches WHERE id = %s;", (target_branch_id,))
+    b_row = cur.fetchone()
+    branch_name = b_row[0] if b_row else f"Cabang ID {target_branch_id}"
+
+    cur.execute("SELECT product_name, stok, price FROM products_enterprise WHERE branch_id = %s;", (target_branch_id,))
+    rows = cur.fetchall()
+    cur.close()
+    conn.close()
+
+    if not rows:
+        return f"📦 **INVENTARIS {branch_name.upper()}**\n\n⚠️ Belum ada data produk terdaftar di cabang ini."
+
+    res = f"📦 **INVENTARIS & STOK: {branch_name.upper()}**\n"
+    res += "----------------------------------------\n"
+    for prod_name, stok_qty, price in rows:
+        status_icon = "🔴 (Menipis!)" if stok_qty <= 5 else "🟢 (Aman)"
+        res += f"• **{prod_name}**: `{stok_qty} unit` (@Rp {float(price):,.0f}) {status_icon}\n"
+    res += "----------------------------------------\n"
+    res += "💡 *Data diambil secara real-time dari database.*"
+    return res
+
 def cart_add_item_smart(user_id: int, branch_id: int, line: str, qty: int):
     conn = get_db_connection()
     cur = conn.cursor()
@@ -691,6 +727,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     full_text = update.message.text
     user_text = full_text.lower()
     role, branch_id = get_user_context(user_id)
+
+    # --- PENANGANAN CEK STOK SPESIFIK PER CABANG ---
+    if "stok" in user_text or "stock" in user_text or "inventaris" in user_text:
+        if "cabang" in user_text or "lahat" in user_text or "pusat" in user_text or any(char.isdigit() for char in user_text):
+            stock_report_msg = db_get_branch_stock_report(user_text)
+            await update.message.reply_text(stock_report_msg, parse_mode="Markdown")
+            return
 
     if "batalkan" in user_text or "void" in user_text:
         await update.message.reply_text(db_void_last_sale_direct(user_id, branch_id), parse_mode="Markdown")
