@@ -288,9 +288,8 @@ def db_get_stock_forecasting(branch_id: int):
         
     return res
 
-# --- 8. NEW ADVANCED ENTERPRISE FEATURES (v12.8.0) ---
+# --- 8. NEW ADVANCED ENTERPRISE FEATURES (v12.8.1) ---
 
-# A. AI Tax & VAT (PPN) Auto-Compliance Report
 def db_get_tax_compliance_report(branch_id: int):
     conn = get_db_connection()
     try:
@@ -311,7 +310,6 @@ def db_get_tax_compliance_report(branch_id: int):
         f"• Status Kepatuhan: `🟢 Audit-Ready / Siap Lapor KPP`"
     )
 
-# B. Multi-Branch AI Stock Balancing & Transfer Recommendation
 def db_get_stock_balancing_recommendation():
     conn = get_db_connection()
     try:
@@ -337,13 +335,12 @@ def db_get_stock_balancing_recommendation():
             recommendations_found = True
             b_from = BRANCH_CACHE.get(int(max_branch), f"Cabang {max_branch}")
             b_to = BRANCH_CACHE.get(int(min_branch), f"Cabang {min_branch}")
-            res = f"• **{prod}**:\n  - *Overstock* di **{b_from}** ({max_val} unit)\n  - *Defisit* di **{b_to}** ({min_val} unit)\n  👉 **Rekomendasi**: Transfer 5-10 unit dari {b_from} ke {b_to}.\n\n"
+            res += f"• **{prod}**:\n  - *Overstock* di **{b_from}** ({max_val} unit)\n  - *Defisit* di **{b_to}** ({min_val} unit)\n  👉 **Rekomendasi**: Transfer 5-10 unit dari {b_from} ke {b_to}.\n\n"
             
     if not recommendations_found:
         res += "✅ Seluruh stok antar cabang saat ini dalam kondisi seimbang."
     return res
 
-# C. Interactive AI Business Advisor / Strategic Consultant Engine
 def ask_ai_strategic_consultant(user_query: str, branch_id: int):
     conn = get_db_connection()
     try:
@@ -396,6 +393,8 @@ def db_set_user_role_branch(admin_id: int, target_id: int, new_role: str, branch
     conn = get_db_connection()
     cur = conn.cursor()
     try:
+        cur.execute("INSERT INTO users (telegram_id, role, branch_id) VALUES (%s, %s, %s) ON CONFLICT (telegram_id) DO UPDATE SET role = %s, branch_id = %s;", 
+                    (target_id, new_role.lower(), branch_id, new_role.lower(), branch_id))
         conn.commit()
         log_audit_action(admin_id, "SET_ROLE", f"Update user {target_id} ke {new_role} di cabang {branch_id}", branch_id)
         return f"✅ **RBAC BERHASIL**\n• User ID: `{target_id}`\n• Peran: `{new_role.upper()}`\n• Cabang: ID `{branch_id}`"
@@ -415,11 +414,11 @@ def parse_intent_with_ai(user_text: str):
         - "CHECK_STOCK": jika ingin melihat stok/inventaris.
         - "FORECAST": jika ingin melihat prediksi stok atau demand forecasting.
         - "TAX_REPORT": jika ingin melihat laporan pajak atau PPN.
-        - "STOCK_BALANCING": jika ingin rekomendasi transfer stok antar cabang.
+        - "STOCK_BALANCING": jika ingin rekomendasi transfer stok antar cabang atau balancing.
         - "DOWNLOAD_EXCEL": jika ingin unduh file excel laporan.
         - "ANALYTICS": jika ingin melihat grafik atau analisis keuangan.
         - "PURCHASE_ORDER": jika ingin membuat pesanan stok/pembelian ke supplier.
-        - "CONSULTANT": jika ingin berdiskusi, meminta saran bisnis, atau evaluasi strategi.
+        - "CONSULTANT": jika ingin berdiskusi, meminta saran bisnis, evaluasi strategi, atau analisis keuangan.
         - "OTHER": lainnya.
         
         Sertakan juga cabang (branch_hint), nama supplier, nama produk, dan jumlah (qty) jika disebutkan dalam teks pemesanan.
@@ -430,6 +429,12 @@ def parse_intent_with_ai(user_text: str):
         clean_json = re.sub(r'```(?:json)?|```', '', res.text).strip()
         return json.loads(clean_json)
     except Exception:
+        # Fallback cerdas jika NLU gagal memproses
+        text_lower = user_text.lower()
+        if any(w in text_lower for w in ["balancing", "transfer"]):
+            return {"intent": "STOCK_BALANCING", "branch_hint": None}
+        if any(w in text_lower for w in ["evaluasi", "strategi", "saran", "bagaimana", "keuangan", "konsul"]):
+            return {"intent": "CONSULTANT", "branch_hint": None}
         return {"intent": "OTHER", "branch_hint": None}
 
 def extract_branch_id_from_hint(hint: str, default_branch_id: int) -> int:
@@ -969,7 +974,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if role == 'owner':
         keyboard.append([InlineKeyboardButton("👑 Master Konsolidasi 250+ Cabang", callback_data="menu_master")])
         
-    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite (v12.8.0 ULTIMATE BOARD ADVISOR)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\nSilakan pilih menu operasional atau ajak saya berdiskusi bisnis:", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite (v12.8.1 ULTIMATE BOARD ADVISOR)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\nSilakan pilih menu operasional atau ajak saya berdiskusi bisnis:", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
 
 async def test_fraud_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
@@ -1270,7 +1275,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg, chart_path = db_get_sales_analytics(target_b_id)
         if chart_path and os.path.exists(chart_path):
             with open(chart_path, 'rb') as photo:
-                await query.message.reply_photo(photo=photo, caption=msg, parse_mode="Markdown")
+                await update.message.reply_photo(photo=photo, caption=msg, parse_mode="Markdown")
         else:
             await update.message.reply_text(msg)
         return
@@ -1315,7 +1320,7 @@ def main():
     app.add_handler(MessageHandler(filters.PHOTO | filters.Sticker.ALL, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise v12.8.0 Berjalan!")
+    logger.info("✅ Bot AZ.KO Enterprise v12.8.1 Berjalan!")
     app.run_polling()
 
 if __name__ == "__main__":
