@@ -288,7 +288,7 @@ def db_get_stock_forecasting(branch_id: int):
         
     return res
 
-# --- 8. NEW ADVANCED ENTERPRISE FEATURES (v12.8.4) ---
+# --- 8. NEW ADVANCED ENTERPRISE FEATURES (v12.8.5) ---
 
 def db_get_tax_compliance_report(branch_id: int):
     conn = get_db_connection()
@@ -970,16 +970,63 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     role, branch_id = get_user_context(user_id)
     
-    keyboard = [
-        [InlineKeyboardButton("📊 Laporan Keuangan", callback_data="menu_analytics"), InlineKeyboardButton("📦 Cek Stok", callback_data="menu_stock")],
-        [InlineKeyboardButton("📁 Unduh Excel Pro", callback_data="menu_excel"), InlineKeyboardButton("🔮 Prediksi Cash Flow", callback_data="menu_cashflow")],
-        [InlineKeyboardButton("🎙️ Voice Briefing", callback_data="menu_voice"), InlineKeyboardButton("🏆 Rapor Kasir", callback_data="menu_scorecard")],
-        [InlineKeyboardButton("📑 Cek Pajak PPN", callback_data="menu_tax"), InlineKeyboardButton("⚖️ Balancing Stok", callback_data="menu_balancing")],
-    ]
+    keyboard = []
+    
     if role == 'owner':
-        keyboard.append([InlineKeyboardButton("👑 Master Konsolidasi 250+ Cabang", callback_data="menu_master")])
+        keyboard = [
+            [InlineKeyboardButton("📊 Laporan Keuangan", callback_data="menu_analytics"), InlineKeyboardButton("📦 Cek Stok", callback_data="menu_stock")],
+            [InlineKeyboardButton("📁 Unduh Excel Pro", callback_data="menu_excel"), InlineKeyboardButton("🔮 Prediksi Cash Flow", callback_data="menu_cashflow")],
+            [InlineKeyboardButton("🎙️ Voice Briefing", callback_data="menu_voice"), InlineKeyboardButton("🏆 Rapor Kasir", callback_data="menu_scorecard")],
+            [InlineKeyboardButton("📑 Cek Pajak PPN", callback_data="menu_tax"), InlineKeyboardButton("⚖️ Balancing Stok", callback_data="menu_balancing")],
+            [InlineKeyboardButton("👑 Master Konsolidasi 250+ Cabang", callback_data="menu_master")]
+        ]
+    elif role == 'manager':
+        keyboard = [
+            [InlineKeyboardButton("📊 Laporan Keuangan", callback_data="menu_analytics"), InlineKeyboardButton("📦 Cek Stok", callback_data="menu_stock")],
+            [InlineKeyboardButton("📁 Unduh Excel Pro", callback_data="menu_excel"), InlineKeyboardButton("🔮 Prediksi Cash Flow", callback_data="menu_cashflow")],
+            [InlineKeyboardButton("🎙️ Voice Briefing", callback_data="menu_voice"), InlineKeyboardButton("🏆 Rapor Kasir", callback_data="menu_scorecard")],
+            [InlineKeyboardButton("📑 Cek Pajak PPN", callback_data="menu_tax"), InlineKeyboardButton("⚖️ Balancing Stok", callback_data="menu_balancing")]
+        ]
+    elif role == 'staff_gudang':
+        keyboard = [
+            [InlineKeyboardButton("📦 Cek Stok", callback_data="menu_stock"), InlineKeyboardButton("🔮 Prediksi Cash Flow", callback_data="menu_cashflow")],
+            [InlineKeyboardButton("⚖️ Balancing Stok", callback_data="menu_balancing")]
+        ]
+    else:  # cashier / default
+        keyboard = [
+            [InlineKeyboardButton("📊 Laporan Keuangan", callback_data="menu_analytics"), InlineKeyboardButton("📦 Cek Stok", callback_data="menu_stock")]
+        ]
         
-    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite (v12.8.4 ULTIMATE BOARD ADVISOR)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\nSilakan pilih menu operasional atau ajak saya berdiskusi bisnis:", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+    await update.message.reply_text(
+        f"🤖 **AZ.KO Enterprise Suite (v12.8.5 ULTIMATE RBAC)**\n"
+        f"• Peran Anda: `{role.upper()}` | Cabang: ID `{branch_id}`\n\n"
+        f"Silakan pilih menu operasional di bawah atau ketik perintah teks bebas:", 
+        reply_markup=InlineKeyboardMarkup(keyboard), 
+        parse_mode="Markdown"
+    )
+
+async def test_role_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    args = context.args
+    if not args:
+        await update.message.reply_text("⚠️ Gunakan format: `/test_role owner`, `/test_role manager`, `/test_role staff_gudang`, atau `/test_role cashier`", parse_mode="Markdown")
+        return
+    
+    simulated_role = args[0].lower()
+    if simulated_role not in ['owner', 'manager', 'staff_gudang', 'cashier']:
+        await update.message.reply_text("⚠️ Role tidak valid. Pilih: owner, manager, staff_gudang, atau cashier.")
+        return
+        
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("UPDATE users SET role = %s WHERE telegram_id = %s;", (simulated_role, user_id))
+        conn.commit()
+    finally:
+        cur.close()
+        release_db_connection(conn)
+        
+    await update.message.reply_text(f"🧪 **Simulasi Role Berhasil Diubah!**\nPeran Anda saat ini diuji sebagai: `{simulated_role.upper()}`.\n\nSilakan ketik /start untuk melihat perubahan menu tombol secara instan.", parse_mode="Markdown")
 
 async def test_fraud_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
@@ -1022,6 +1069,9 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
     data = query.data
 
     if data == "menu_analytics":
+        if role == 'staff_gudang':
+            await query.message.reply_text("⛔ Akses ditolak: Staff Gudang tidak memiliki izin melihat Laporan Keuangan.")
+            return
         msg, chart_path = db_get_sales_analytics(branch_id)
         if chart_path and os.path.exists(chart_path):
             with open(chart_path, 'rb') as photo:
@@ -1042,16 +1092,28 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
     elif data == "menu_cashflow":
         await query.message.reply_text(db_get_predictive_cashflow(branch_id), parse_mode="Markdown")
     elif data == "menu_scorecard":
+        if role == 'staff_gudang':
+            await query.message.reply_text("⛔ Akses ditolak.")
+            return
         await query.message.reply_text(db_get_staff_scorecard(branch_id), parse_mode="Markdown")
     elif data == "menu_tax":
+        if role == 'staff_gudang':
+            await query.message.reply_text("⛔ Akses ditolak.")
+            return
         await query.message.reply_text(db_get_tax_compliance_report(branch_id), parse_mode="Markdown")
     elif data == "menu_balancing":
         await query.message.reply_text(db_get_stock_balancing_recommendation(), parse_mode="Markdown")
     elif data == "menu_excel":
+        if role == 'staff_gudang':
+            await query.message.reply_text("⛔ Akses ditolak.")
+            return
         path = db_export_excel(branch_id)
         with open(path, 'rb') as doc:
             await query.message.reply_document(document=InputFile(doc, filename="Laporan_Enterprise_Pro.xlsx"), caption="📁 Excel Pro siap!")
     elif data == "menu_voice":
+        if role == 'staff_gudang':
+            await query.message.reply_text("⛔ Akses ditolak.")
+            return
         audio, text = db_generate_gtts_audio(branch_id)
         if os.path.exists(audio):
             with open(audio, 'rb') as voice:
@@ -1060,6 +1122,8 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
     elif data == "menu_master":
         if role == 'owner':
             await query.message.reply_text(db_get_master_consolidation(), parse_mode="Markdown")
+        else:
+            await query.message.reply_text("⛔ Hanya Owner yang dapat mengakses Master Konsolidasi.")
 
 async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -1079,6 +1143,10 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message.sticker: return
 
     role, branch_id = get_user_context(user_id)
+    if role == 'staff_gudang':
+        await update.message.reply_text("⛔ Staff Gudang tidak memiliki izin melakukan scan nota pengeluaran.")
+        return
+
     await update.message.reply_text("📸 **OCR Vision Scanner**: Menganalisa struk/nota...")
 
     try:
@@ -1109,7 +1177,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user_text.startswith("set role"):
         if role == 'owner':
             try:
-                match = re.search(r'set role\s+(\d+)\s+([a-zA-Z]+)\s+(\d+)', user_text)
+                match = re.search(r'set role\s+(\d+)\s+([a-zA-Z_]+)\s+(\d+)', user_text)
                 if match:
                     target_id = int(match.group(1))
                     new_role = match.group(2).lower()
@@ -1117,7 +1185,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     msg = db_set_user_role_branch(user_id, target_id, new_role, b_id)
                     await update.message.reply_text(msg, parse_mode="Markdown")
                 else:
-                    await update.message.reply_text("⚠️ Format salah. Contoh: `set role 11223344 cashier 2`", parse_mode="Markdown")
+                    await update.message.reply_text("⚠️ Format salah. Contoh: `set role 11223344 staff_gudang 2`", parse_mode="Markdown")
             except Exception as e:
                 await update.message.reply_text(f"⚠️ Error memproses RBAC: {e}")
         else:
@@ -1148,6 +1216,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("⛔ Hanya Owner yang bisa menghapus user.")
         return
 
+    # Pembatasan Akses Kasir & Gudang untuk transaksi
+    if role == 'staff_gudang' and any(w in user_text for w in ["checkout", "keranjang", "void", "batalkan", "shift"]):
+        await update.message.reply_text("⛔ Akses ditolak: Staff Gudang tidak memiliki izin melakukan transaksi kasir.")
+        return
+
     if "batalkan" in user_text or "void" in user_text:
         await update.message.reply_text(db_void_last_sale_direct(user_id, branch_id), parse_mode="Markdown")
         return
@@ -1163,6 +1236,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if "tambah produk" in user_text or "buat produk" in user_text:
+        if role == 'cashier':
+            await update.message.reply_text("⛔ Kasir tidak diizinkan menambah produk baru.")
+            return
         try:
             nums = [float(n.replace('.', '').replace(',', '')) for n in re.findall(r'\d+(?:[.,]\d+)?', user_text)]
             price, hpp, stok = nums[-3], nums[-2], int(nums[-1])
@@ -1203,6 +1279,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except: pass
 
     if any(w in user_text for w in ["catat", "pengeluaran", "beli", "bayar"]) and not "keranjang" in user_text:
+        if role == 'staff_gudang':
+            await update.message.reply_text("⛔ Staff Gudang tidak diizinkan mencatat pengeluaran operasional.")
+            return
         try:
             nums = re.findall(r'\d+', user_text.replace('.', '').replace(',', ''))
             if nums:
@@ -1248,6 +1327,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if intent == "TAX_REPORT":
+        if role == 'staff_gudang':
+            await update.message.reply_text("⛔ Akses ditolak.")
+            return
         tax_msg = db_get_tax_compliance_report(target_b_id)
         await update.message.reply_text(tax_msg, parse_mode="Markdown")
         return
@@ -1258,6 +1340,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if intent == "DOWNLOAD_EXCEL":
+        if role == 'staff_gudang':
+            await update.message.reply_text("⛔ Akses ditolak.")
+            return
         excel_path = db_export_excel(target_b_id)
         branch_label = BRANCH_CACHE.get(target_b_id, f"Cabang ID {target_b_id}")
         with open(excel_path, 'rb') as doc:
@@ -1277,6 +1362,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if intent == "ANALYTICS":
+        if role == 'staff_gudang':
+            await update.message.reply_text("⛔ Akses ditolak.")
+            return
         msg, chart_path = db_get_sales_analytics(target_b_id)
         if chart_path and os.path.exists(chart_path):
             with open(chart_path, 'rb') as photo:
@@ -1286,6 +1374,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if intent == "CONSULTANT" or any(w in user_text for w in ["saran", "strategi", "evaluasi", "bagaimana", "pendapat", "konsul"]):
+        if role == 'staff_gudang':
+            await update.message.reply_text("⛔ Akses ditolak.")
+            return
         consultant_reply = ask_ai_strategic_consultant(full_text, target_b_id)
         await update.message.reply_text(consultant_reply)
         return
@@ -1319,13 +1410,14 @@ def main():
     scheduler.start()
     
     app.add_handler(CommandHandler("start", start_command))
+    app.add_handler(CommandHandler("test_role", test_role_command))
     app.add_handler(CommandHandler("test_fraud", test_fraud_command))
     app.add_handler(CallbackQueryHandler(menu_callback_handler, pattern="^menu_"))
     app.add_handler(CallbackQueryHandler(button_callback_handler, pattern="^(app|rej)_"))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Sticker.ALL, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise v12.8.4 Berjalan!")
+    logger.info("✅ Bot AZ.KO Enterprise v12.8.5 Berjalan!")
     app.run_polling()
 
 if __name__ == "__main__":
