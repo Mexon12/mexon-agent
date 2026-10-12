@@ -233,7 +233,6 @@ def log_audit_action(telegram_id: int, action: str, details: str, branch_id: int
 
 # --- 6. AUTONOMOUS ANOMALY & FRAUD DETECTION AI ---
 def check_and_alert_fraud(branch_id: int, telegram_application):
-    """ Memeriksa anomali pembatalan (void) atau pengeluaran tidak wajar """
     conn = get_db_connection()
     try:
         df_void = pd.read_sql_query("SELECT COUNT(id) as jml FROM sales_transactions WHERE branch_id = %s AND status = 'VOIDED' AND created_at >= NOW() - INTERVAL '24 hours';", conn, params=(branch_id,))
@@ -256,7 +255,6 @@ def check_and_alert_fraud(branch_id: int, telegram_application):
 
 # --- 7. PREDICTIVE STOCK DEMAND FORECASTING ---
 def db_get_stock_forecasting(branch_id: int):
-    """ Memprediksi perkiraan hari habis stok produk berdasarkan kecepatan penjualan """
     conn = get_db_connection()
     try:
         df_prod = pd.read_sql_query("SELECT product_name, stok FROM products_enterprise WHERE branch_id = %s;", conn, params=(branch_id,))
@@ -276,7 +274,7 @@ def db_get_stock_forecasting(branch_id: int):
         p_name = row['product_name']
         stok = row['stok']
         terjual_7_hari = sales_dict.get(p_name.lower(), 0)
-        kecepatan_per_hari = terjual_7_hari / 7.0 if terjual_7_hari > 0 else 0.1 # Minimal asumsi
+        kecepatan_per_hari = terjual_7_hari / 7.0 if terjual_7_hari > 0 else 0.1
         
         estimasi_hari_habis = int(stok / kecepatan_per_hari) if kecepatan_per_hari > 0 else 999
         
@@ -858,7 +856,6 @@ async def send_daily_digest(app_context):
                 f"• **Net Korporat: Rp {total_omset - total_exp:,.0f}**\n\n"
             )
             
-            # Cek Fraud & Anomali untuk setiap cabang terdaftar
             for b_id in BRANCH_CACHE.keys():
                 fraud_alerts = check_and_alert_fraud(b_id, app_context)
                 if fraud_alerts:
@@ -881,7 +878,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if role == 'owner':
         keyboard.append([InlineKeyboardButton("👑 Master Konsolidasi 250+ Cabang", callback_data="menu_master")])
         
-    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite (v12.7 ULTIMATE ERP BRIDGE & AI FORECASTING)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\nSilakan pilih menu operasional:", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite (v12.7.1 ULTIMATE ERP BRIDGE & AI FORECASTING)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\nSilakan pilih menu operasional:", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
 
 async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -1135,7 +1132,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg, chart_path = db_get_sales_analytics(target_b_id)
         if chart_path and os.path.exists(chart_path):
             with open(chart_path, 'rb') as photo:
-                await update.message.reply_photo(photo=photo, caption=msg, parse_mode="Markdown")
+                await query.message.reply_photo(photo=photo, caption=msg, parse_mode="Markdown")
         else:
             await update.message.reply_text(msg)
         return
@@ -1158,14 +1155,12 @@ def main():
     init_local_sqlite()
     init_connection_pool()
     
-    # Jalankan FastAPI di Background Thread untuk ERP Webhook Bridge
     api_thread = threading.Thread(target=run_fastapi_server, daemon=True)
     api_thread.start()
     logger.info("🚀 Enterprise ERP & POS API Bridge (FastAPI) Berjalan di Background!")
     
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     
-    # Scheduler untuk Daily Digest & Fraud Monitor otomatis setiap jam 21:00
     scheduler = BackgroundScheduler()
     scheduler.add_job(lambda: app.job_queue.run_once(send_daily_digest, 0), 'cron', hour=21, minute=0)
     scheduler.start()
@@ -1176,7 +1171,7 @@ def main():
     app.add_handler(MessageHandler(filters.PHOTO | filters.Sticker.ALL, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise v12.7 ULTIMATE Berjalan!")
+    logger.info("✅ Bot AZ.KO Enterprise v12.7.1 Berjalan!")
     app.run_polling()
 
 if __name__ == "__main__":
