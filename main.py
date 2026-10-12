@@ -288,7 +288,7 @@ def db_get_stock_forecasting(branch_id: int):
         
     return res
 
-# --- 8. NEW ADVANCED ENTERPRISE FEATURES (v12.8.2) ---
+# --- 8. NEW ADVANCED ENTERPRISE FEATURES (v12.8.3) ---
 
 def db_get_tax_compliance_report(branch_id: int):
     conn = get_db_connection()
@@ -372,7 +372,7 @@ def ask_ai_strategic_consultant(user_query: str, branch_id: int):
         
         Pertanyaan / Instruksi Owner: "{user_query}"
         
-        Berikan jawaban eksekutif yang terstruktur dengan format Markdown (Analisis, Identifikasi Masalah, dan Action Plan Strategis).
+        Berikan jawaban eksekutif yang terstruktur dengan format teks profesional tanpa karakter Markdown yang berisiko merusak format pengiriman.
         """
         response = model.generate_content(prompt)
         return response.text
@@ -979,7 +979,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if role == 'owner':
         keyboard.append([InlineKeyboardButton("👑 Master Konsolidasi 250+ Cabang", callback_data="menu_master")])
         
-    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite (v12.8.2 ULTIMATE BOARD ADVISOR)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\nSilakan pilih menu operasional atau ajak saya berdiskusi bisnis:", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite (v12.8.3 ULTIMATE BOARD ADVISOR)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\nSilakan pilih menu operasional atau ajak saya berdiskusi bisnis:", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
 
 async def test_fraud_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
@@ -1287,7 +1287,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if intent == "CONSULTANT" or any(w in user_text for w in ["saran", "strategi", "evaluasi", "bagaimana", "pendapat", "konsul"]):
         consultant_reply = ask_ai_strategic_consultant(full_text, target_b_id)
-        await update.message.reply_text(consultant_reply, parse_mode="Markdown")
+        await update.message.reply_text(consultant_reply)
         return
 
     # Fallback CFO AI General Response
@@ -1325,7 +1325,7 @@ def main():
     app.add_handler(MessageHandler(filters.PHOTO | filters.Sticker.ALL, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise v12.8.2 Berjalan!")
+    logger.info("✅ Bot AZ.KO Enterprise v12.8.3 Berjalan!")
     app.run_polling()
 
 if __name__ == "__main__":
