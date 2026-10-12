@@ -288,7 +288,7 @@ def db_get_stock_forecasting(branch_id: int):
         
     return res
 
-# --- 8. NEW ADVANCED ENTERPRISE FEATURES (v12.8.5) ---
+# --- 8. NEW ADVANCED ENTERPRISE FEATURES (v12.8.6) ---
 
 def db_get_tax_compliance_report(branch_id: int):
     conn = get_db_connection()
@@ -980,6 +980,15 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("📑 Cek Pajak PPN", callback_data="menu_tax"), InlineKeyboardButton("⚖️ Balancing Stok", callback_data="menu_balancing")],
             [InlineKeyboardButton("👑 Master Konsolidasi 250+ Cabang", callback_data="menu_master")]
         ]
+        access_info = (
+            "👑 **AKSES & PERINTAH OWNER:**\n"
+            "• Master Konsolidasi 250+ Cabang\n"
+            "• Simulasi tes fraud (`/test_fraud`)\n"
+            "• Mengatur role user (`set role [id] [role] [branch_id]`)\n"
+            "• Menghapus user (`remove user [id]`)\n"
+            "• Approval pengeluaran besar & Konsultasi AI CFO\n"
+            "• Akses penuh seluruh fitur & laporan keuangan."
+        )
     elif role == 'manager':
         keyboard = [
             [InlineKeyboardButton("📊 Laporan Keuangan", callback_data="menu_analytics"), InlineKeyboardButton("📦 Cek Stok", callback_data="menu_stock")],
@@ -987,19 +996,43 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("🎙️ Voice Briefing", callback_data="menu_voice"), InlineKeyboardButton("🏆 Rapor Kasir", callback_data="menu_scorecard")],
             [InlineKeyboardButton("📑 Cek Pajak PPN", callback_data="menu_tax"), InlineKeyboardButton("⚖️ Balancing Stok", callback_data="menu_balancing")]
         ]
+        access_info = (
+            "👔 **AKSES & PERINTAH MANAGER:**\n"
+            "• Laporan keuangan & analitik cabang\n"
+            "• Prediksi cash flow & demand forecasting\n"
+            "• Export Excel Pro & Rapor kinerja kasir\n"
+            "• Cek pajak PPN & rekomendasi balancing stok\n"
+            "• Buka / tutup shift kasir."
+        )
     elif role == 'staff_gudang':
         keyboard = [
             [InlineKeyboardButton("📦 Cek Stok", callback_data="menu_stock"), InlineKeyboardButton("🔮 Prediksi Cash Flow", callback_data="menu_cashflow")],
             [InlineKeyboardButton("⚖️ Balancing Stok", callback_data="menu_balancing")]
         ]
+        access_info = (
+            "📦 **AKSES & PERINTAH STAFF GUDANG:**\n"
+            "• Cek inventaris stok produk real-time\n"
+            "• Prediksi stok habis (Demand Forecasting)\n"
+            "• Rekomendasi balancing & transfer stok antar cabang\n"
+            "• Pencatatan pembelian stok dari supplier (Purchase Order)."
+        )
     else:  # cashier / default
         keyboard = [
             [InlineKeyboardButton("📊 Laporan Keuangan", callback_data="menu_analytics"), InlineKeyboardButton("📦 Cek Stok", callback_data="menu_stock")]
         ]
+        access_info = (
+            "🛒 **AKSES & PERINTAH KASIR:**\n"
+            "• Menambah produk ke keranjang belanja\n"
+            "• Checkout transaksi dengan/tanpa PPN 11%\n"
+            "• Pembatalan transaksi terakhir (*void* / *batalkan*)\n"
+            "• Buka & tutup shift kasir\n"
+            "• Scan nota pengeluaran via kamera (OCR Vision)."
+        )
         
     await update.message.reply_text(
-        f"🤖 **AZ.KO Enterprise Suite (v12.8.5 ULTIMATE RBAC)**\n"
+        f"🤖 **AZ.KO Enterprise Suite (v12.8.6)**\n"
         f"• Peran Anda: `{role.upper()}` | Cabang: ID `{branch_id}`\n\n"
+        f"{access_info}\n\n"
         f"Silakan pilih menu operasional di bawah atau ketik perintah teks bebas:", 
         reply_markup=InlineKeyboardMarkup(keyboard), 
         parse_mode="Markdown"
@@ -1026,7 +1059,7 @@ async def test_role_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cur.close()
         release_db_connection(conn)
         
-    await update.message.reply_text(f"🧪 **Simulasi Role Berhasil Diubah!**\nPeran Anda saat ini diuji sebagai: `{simulated_role.upper()}`.\n\nSilakan ketik /start untuk melihat perubahan menu tombol secara instan.", parse_mode="Markdown")
+    await update.message.reply_text(f"🧪 **Simulasi Role Berhasil Diubah!**\nPeran Anda saat ini diuji sebagai: `{simulated_role.upper()}`.\n\nSilakan ketik /start untuk melihat perubahan menu tombol dan daftar akses secara instan.", parse_mode="Markdown")
 
 async def test_fraud_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
@@ -1291,7 +1324,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 
                 if amount > 100000 and role == 'cashier':
                     approval_id = request_approval_for_expense(user_id, branch_id, desc, amount)
-                    keyboard = [[InlineKeyboardButton("✅ Setujui", callback_data=f"app_exp_{approval_id}"), InlineKeyboardButton("❌ Tolak", callback_data=f"rej_exp_{approval_id}")]]
+                    keyboard = [[InlineKeyboardButton("✅ Setujui", callback_data=f"app_exp_{approval_id}"), InlineKeyboardButton("❌ Tolak", callback_data=f"rej_exp_{approval_id} কন্যা")]]
                     for admin_id in ADMIN_IDS:
                         await context.bot.send_message(chat_id=admin_id, text=f"⚠️ **Persetujuan Pengeluaran**\nCabang {branch_id}: {desc} (Rp {amount:,.0f})", reply_markup=InlineKeyboardMarkup(keyboard))
                     await update.message.reply_text("⏳ Pengeluaran > Rp 100rb memerlukan persetujuan Owner.")
@@ -1417,7 +1450,7 @@ def main():
     app.add_handler(MessageHandler(filters.PHOTO | filters.Sticker.ALL, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise v12.8.5 Berjalan!")
+    logger.info("✅ Bot AZ.KO Enterprise v12.8.6 Berjalan!")
     app.run_polling()
 
 if __name__ == "__main__":
