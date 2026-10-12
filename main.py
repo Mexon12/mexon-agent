@@ -2,6 +2,7 @@ import os
 import logging
 import sqlite3
 import psycopg2
+from psycopg2 import pool
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -43,7 +44,32 @@ genai.configure(api_key=GEMINI_API_KEY)
 
 USER_CARTS = {}
 USER_LAST_ACTION = {}
-SPAM_COOLDOWN_SECONDS = 1.5
+SPAM_COOLDOWN_SECONDS = 1.0
+
+# --- 2. CONNECTION POOLING POSTGRESQL (OPTIMASI KINERJA) ---
+db_pool = None
+
+def init_connection_pool():
+    global db_pool
+    try:
+        db_pool = pool.SimpleConnectionPool(1, 20, DATABASE_URL)
+        logger.info("✅ Database Connection Pool berhasil dibuat.")
+    except Exception as e:
+        logger.error(f"❌ Gagal membuat connection pool: {e}")
+
+def get_db_connection():
+    if db_pool:
+        return db_pool.getconn()
+    return psycopg2.connect(DATABASE_URL)
+
+def release_db_connection(conn):
+    if db_pool and conn:
+        try:
+            db_pool.putconn(conn)
+        except Exception:
+            pass
+    elif conn:
+        conn.close()
 
 def check_rate_limit(user_id: int) -> bool:
     now = time.time()
@@ -53,7 +79,7 @@ def check_rate_limit(user_id: int) -> bool:
     USER_LAST_ACTION[user_id] = now
     return True
 
-# --- 2. LOCAL SQLITE FALLBACK ---
+# --- 3. LOCAL SQLITE FALLBACK ---
 LOCAL_DB_FILE = "azko_local_offline.db"
 
 def init_local_sqlite():
@@ -70,9 +96,22 @@ def init_local_sqlite():
     conn.commit()
     conn.close()
 
-# --- 3. DATABASE POSTGRESQL ---
-def get_db_connection():
-    return psycopg2.connect(DATABASE_URL)
+# --- 4. INISIALISASI DATABASE & CACHE STATIS ---
+BRANCH_CACHE = {}
+
+def load_branch_cache():
+    global BRANCH_CACHE
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT id, name FROM branches;")
+        rows = cur.fetchall()
+        BRANCH_CACHE = {r[0]: r[1] for r in rows}
+    except Exception as e:
+        logger.error(f"Gagal memuat cache cabang: {e}")
+    finally:
+        cur.close()
+        release_db_connection(conn)
 
 def init_db():
     conn = get_db_connection()
@@ -170,16 +209,20 @@ def init_db():
     
     cur.execute("CREATE TABLE IF NOT EXISTS audit_logs (id SERIAL PRIMARY KEY, telegram_id BIGINT NOT NULL, action VARCHAR(100) NOT NULL, details TEXT NOT NULL, branch_id INTEGER, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);")
     cur.close()
-    conn.close()
+    release_db_connection(conn)
+    load_branch_cache()
 
-# --- 4. KONTROL AKSES & RBAC ---
+# --- 5. KONTROL AKSES & RBAC ---
 def get_user_context(telegram_id):
     conn = get_db_connection()
     cur = conn.cursor()
-    cur.execute("SELECT role, branch_id FROM users WHERE telegram_id = %s;", (telegram_id,))
-    row = cur.fetchone()
-    cur.close()
-    conn.close()
+    try:
+        cur.execute("SELECT role, branch_id FROM users WHERE telegram_id = %s;", (telegram_id,))
+        row = cur.fetchone()
+    finally:
+        cur.close()
+        release_db_connection(conn)
+        
     if not row:
         return 'cashier', 1
     return row[0].lower(), row[1]
@@ -196,23 +239,61 @@ def db_set_user_role_branch(admin_id: int, target_id: int, new_role: str, branch
         return f"❌ Gagal update RBAC: {e}"
     finally:
         cur.close()
-        conn.close()
+        release_db_connection(conn)
 
-# --- 5. CORE LOGIC ---
+# --- 6. CORE LOGIC & AI NLU INTENT PARSING ---
+def parse_intent_with_ai(user_text: str):
+    """ Menggunakan Gemini Flash Lite untuk mendeteksi intent secara cerdas dan fleksibel """
+    try:
+        model = genai.GenerativeModel("gemini-3.5-flash-lite")
+        prompt = f"""
+        Analisis teks perintah operasional berikut: "{user_text}"
+        Tentukan maksud (intent) dari perintah ini ke dalam salah satu kategori berikut:
+        - "CHECK_STOCK": jika ingin melihat stok atau inventaris barang.
+        - "DOWNLOAD_EXCEL": jika ingin unduh/minta file excel atau laporan laporan excel.
+        - "ANALYTICS": jika ingin melihat grafik atau analisis keuangan.
+        - "OTHER": jika percintaan umum atau CFO chat.
+        
+        Sertakan juga nomor cabang atau nama cabang jika disebutkan (misal: "lahat", "cabang 2", "pusat").
+        Balas HANYA format JSON valid tanpa markdown tambahan:
+        {{"intent": "KATEGORI", "branch_hint": "nama_atau_nomor_cabang_jika_ada"}}
+        """
+        res = model.generate_content(prompt)
+        clean_json = re.sub(r'```(?:json)?|```', '', res.text).strip()
+        return json.loads(clean_json)
+    except Exception:
+        return {"intent": "OTHER", "branch_hint": None}
+
+def extract_branch_id_from_hint(hint: str, default_branch_id: int) -> int:
+    if not hint:
+        return default_branch_id
+    hint_lower = hint.lower()
+    if "lahat" in hint_lower or "2" in hint_lower:
+        return 2
+    if "pusat" in hint_lower or "1" in hint_lower:
+        return 1
+    for b_id, b_name in BRANCH_CACHE.items():
+        if b_name.lower() in hint_lower:
+            return b_id
+    nums = re.findall(r'\d+', hint_lower)
+    if nums:
+        return int(nums[-1])
+    return default_branch_id
+
 def db_get_master_consolidation():
     conn = get_db_connection()
     cur = conn.cursor()
-    cur.execute("SELECT id, name FROM branches;")
-    branches = cur.fetchall()
-    
-    df_sales_all = pd.read_sql_query("SELECT total_revenue, total_hpp, tax, branch_id FROM sales_transactions WHERE status = 'ACTIVE';", conn)
-    df_exp_all = pd.read_sql_query("SELECT amount, branch_id FROM expenses;", conn)
-    conn.close()
+    try:
+        cur.execute("SELECT id, name FROM branches;")
+        branches = cur.fetchall()
+        df_sales_all = pd.read_sql_query("SELECT total_revenue, total_hpp, tax, branch_id FROM sales_transactions WHERE status = 'ACTIVE';", conn)
+        df_exp_all = pd.read_sql_query("SELECT amount, branch_id FROM expenses;", conn)
+    finally:
+        cur.close()
+        release_db_connection(conn)
 
     res = "👑 **MASTER CONSOLIDATED DASHBOARD**\n\n"
-    grand_omset = 0
-    grand_expense = 0
-    grand_net = 0
+    grand_omset, grand_expense, grand_net = 0, 0, 0
 
     for b_id, b_name in branches:
         s_branch = df_sales_all[df_sales_all['branch_id'] == b_id] if not df_sales_all.empty else pd.DataFrame()
@@ -236,20 +317,22 @@ def db_get_master_consolidation():
 def db_void_last_sale_direct(telegram_id: int, branch_id: int):
     conn = get_db_connection()
     cur = conn.cursor()
-    cur.execute("SELECT id, product_name, qty FROM sales_transactions WHERE branch_id = %s AND status = 'ACTIVE' ORDER BY created_at DESC LIMIT 1;", (branch_id,))
-    row = cur.fetchone()
-    if not row:
+    try:
+        cur.execute("SELECT id, product_name, qty FROM sales_transactions WHERE branch_id = %s AND status = 'ACTIVE' ORDER BY created_at DESC LIMIT 1;", (branch_id,))
+        row = cur.fetchone()
+        if not row:
+            return "⚠️ Tidak ada transaksi aktif untuk di-void."
+        
+        sale_id, product_name, qty = row
+        cur.execute("UPDATE products_enterprise SET stok = stok + %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (qty, product_name, branch_id))
+        cur.execute("UPDATE sales_transactions SET status = 'VOIDED' WHERE id = %s;", (sale_id,))
+        conn.commit()
+        return f"✅ **TRANSAKSI DI-VOID**\n• Produk: {qty}x {product_name}"
+    except Exception as e:
+        return f"❌ Gagal Void: {e}"
+    finally:
         cur.close()
-        conn.close()
-        return "⚠️ Tidak ada transaksi aktif untuk di-void."
-    
-    sale_id, product_name, qty = row
-    cur.execute("UPDATE products_enterprise SET stok = stok + %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (qty, product_name, branch_id))
-    cur.execute("UPDATE sales_transactions SET status = 'VOIDED' WHERE id = %s;", (sale_id,))
-    conn.commit()
-    cur.close()
-    conn.close()
-    return f"✅ **TRANSAKSI DI-VOID**\n• Produk: {qty}x {product_name}"
+        release_db_connection(conn)
 
 def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: float, hpp: float, stok: int):
     if price < hpp:
@@ -265,34 +348,18 @@ def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: f
         return f"❌ Gagal: {e}"
     finally:
         cur.close()
-        conn.close()
+        release_db_connection(conn)
 
-# --- HELPER: EKSTRAKSI TARGET CABANG DARI TEKS ---
-def extract_branch_id_from_text(text_query: str, default_branch_id: int) -> int:
-    if "cabang 2" in text_query or "lahat" in text_query:
-        return 2
-    elif "cabang 1" in text_query or "pusat" in text_query:
-        return 1
-    else:
-        nums = re.findall(r'\d+', text_query)
-        if nums:
-            return int(nums[-1])
-    return default_branch_id
-
-# --- FITUR: CEK STOK SPESIFIK BERDASARKAN CABANG ---
-def db_get_branch_stock_report(text_query: str, user_branch_id: int):
-    target_branch_id = extract_branch_id_from_text(text_query, user_branch_id)
-
+def db_get_branch_stock_report(target_branch_id: int):
+    branch_name = BRANCH_CACHE.get(target_branch_id, f"Cabang ID {target_branch_id}")
     conn = get_db_connection()
     cur = conn.cursor()
-    cur.execute("SELECT name FROM branches WHERE id = %s;", (target_branch_id,))
-    b_row = cur.fetchone()
-    branch_name = b_row[0] if b_row else f"Cabang ID {target_branch_id}"
-
-    cur.execute("SELECT product_name, stok, price FROM products_enterprise WHERE branch_id = %s;", (target_branch_id,))
-    rows = cur.fetchall()
-    cur.close()
-    conn.close()
+    try:
+        cur.execute("SELECT product_name, stok, price FROM products_enterprise WHERE branch_id = %s;", (target_branch_id,))
+        rows = cur.fetchall()
+    finally:
+        cur.close()
+        release_db_connection(conn)
 
     if not rows:
         return f"📦 **INVENTARIS {branch_name.upper()}**\n\n⚠️ Belum ada data produk terdaftar di cabang ini."
@@ -309,10 +376,12 @@ def db_get_branch_stock_report(text_query: str, user_branch_id: int):
 def cart_add_item_smart(user_id: int, branch_id: int, line: str, qty: int):
     conn = get_db_connection()
     cur = conn.cursor()
-    cur.execute("SELECT product_name, price, hpp, stok FROM products_enterprise WHERE branch_id = %s;", (branch_id,))
-    all_products = cur.fetchall()
-    cur.close()
-    conn.close()
+    try:
+        cur.execute("SELECT product_name, price, hpp, stok FROM products_enterprise WHERE branch_id = %s;", (branch_id,))
+        all_products = cur.fetchall()
+    finally:
+        cur.close()
+        release_db_connection(conn)
 
     if not all_products:
         return "❌ Belum ada produk terdaftar di cabang ini."
@@ -394,7 +463,7 @@ def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False):
         return f"❌ Gagal Checkout: {e}"
     finally:
         cur.close()
-        conn.close()
+        release_db_connection(conn)
 
 def db_add_purchase(telegram_id: int, branch_id: int, supplier_name: str, product_name: str, qty: int, total_cost: float):
     conn = get_db_connection()
@@ -414,7 +483,7 @@ def db_add_purchase(telegram_id: int, branch_id: int, supplier_name: str, produc
         return f"❌ Gagal: {e}"
     finally:
         cur.close()
-        conn.close()
+        release_db_connection(conn)
 
 def db_manage_shift(telegram_id: int, branch_id: int, action: str, cash_amount: float):
     conn = get_db_connection()
@@ -440,47 +509,52 @@ def db_manage_shift(telegram_id: int, branch_id: int, action: str, cash_amount: 
         return f"❌ Gagal: {e}"
     finally:
         cur.close()
-        conn.close()
+        release_db_connection(conn)
 
 def request_approval_for_expense(telegram_id: int, branch_id: int, description: str, amount: float):
     conn = get_db_connection()
     cur = conn.cursor()
-    action_data = json.dumps({"description": description, "amount": amount, "telegram_id": telegram_id})
-    cur.execute("INSERT INTO pending_approvals (requester_id, branch_id, action_type, action_data) VALUES (%s, %s, 'ADD_EXPENSE', %s) RETURNING id;", 
-                (telegram_id, branch_id, action_data))
-    approval_id = cur.fetchone()[0]
-    conn.commit()
-    cur.close()
-    conn.close()
-    return approval_id
+    try:
+        action_data = json.dumps({"description": description, "amount": amount, "telegram_id": telegram_id})
+        cur.execute("INSERT INTO pending_approvals (requester_id, branch_id, action_type, action_data) VALUES (%s, %s, 'ADD_EXPENSE', %s) RETURNING id;", 
+                    (telegram_id, branch_id, action_data))
+        approval_id = cur.fetchone()[0]
+        conn.commit()
+        return approval_id
+    finally:
+        cur.close()
+        release_db_connection(conn)
 
 def execute_approved_expense(approval_id: int):
     conn = get_db_connection()
     cur = conn.cursor()
-    cur.execute("SELECT action_data, branch_id FROM pending_approvals WHERE id = %s AND status = 'PENDING';", (approval_id,))
-    row = cur.fetchone()
-    if not row:
+    try:
+        cur.execute("SELECT action_data, branch_id FROM pending_approvals WHERE id = %s AND status = 'PENDING';", (approval_id,))
+        row = cur.fetchone()
+        if not row:
+            return False, "Permintaan tidak ditemukan."
+        data = json.loads(row[0])
+        branch_id = row[1]
+        desc = data["description"]
+        amount = data["amount"]
+        tg_id = data.get("telegram_id")
+        
+        cur.execute("INSERT INTO expenses (telegram_id, invoice_no, description, amount, branch_id) VALUES (%s, '-', %s, %s, %s);", (tg_id, desc, amount, branch_id))
+        cur.execute("UPDATE pending_approvals SET status = 'APPROVED' WHERE id = %s;", (approval_id,))
+        conn.commit()
+        return True, f"Pengeluaran '{desc}' sebesar Rp {amount:,.0f} disetujui & dicatat."
+    finally:
         cur.close()
-        conn.close()
-        return False, "Permintaan tidak ditemukan."
-    data = json.loads(row[0])
-    branch_id = row[1]
-    desc = data["description"]
-    amount = data["amount"]
-    tg_id = data.get("telegram_id")
-    
-    cur.execute("INSERT INTO expenses (telegram_id, invoice_no, description, amount, branch_id) VALUES (%s, '-', %s, %s, %s);", (tg_id, desc, amount, branch_id))
-    cur.execute("UPDATE pending_approvals SET status = 'APPROVED' WHERE id = %s;", (approval_id,))
-    conn.commit()
-    cur.close()
-    conn.close()
-    return True, f"Pengeluaran '{desc}' sebesar Rp {amount:,.0f} disetujui & dicatat."
+        release_db_connection(conn)
 
 def db_get_predictive_cashflow(branch_id: int):
     conn = get_db_connection()
-    df_sales = pd.read_sql_query("SELECT total_revenue, total_hpp, tax FROM sales_transactions WHERE branch_id = %s AND status = 'ACTIVE';", conn, params=(branch_id,))
-    df_exp = pd.read_sql_query("SELECT amount FROM expenses WHERE branch_id = %s;", conn, params=(branch_id,))
-    conn.close()
+    try:
+        df_sales = pd.read_sql_query("SELECT total_revenue, total_hpp, tax FROM sales_transactions WHERE branch_id = %s AND status = 'ACTIVE';", conn, params=(branch_id,))
+        df_exp = pd.read_sql_query("SELECT amount FROM expenses WHERE branch_id = %s;", conn, params=(branch_id,))
+    finally:
+        release_db_connection(conn)
+        
     if df_sales.empty:
         return f"🔮 **AI PREDICTIVE CASH FLOW (Cabang {branch_id})**: Belum cukup data."
     total_omset = df_sales['total_revenue'].sum()
@@ -494,8 +568,11 @@ def db_get_predictive_cashflow(branch_id: int):
 
 def db_get_staff_scorecard(branch_id: int):
     conn = get_db_connection()
-    df_score = pd.read_sql_query("SELECT telegram_id, COUNT(id) as total_transaksi, SUM(total_revenue) as total_omset FROM sales_transactions WHERE branch_id = %s AND status = 'ACTIVE' GROUP BY telegram_id;", conn, params=(branch_id,))
-    conn.close()
+    try:
+        df_score = pd.read_sql_query("SELECT telegram_id, COUNT(id) as total_transaksi, SUM(total_revenue) as total_omset FROM sales_transactions WHERE branch_id = %s AND status = 'ACTIVE' GROUP BY telegram_id;", conn, params=(branch_id,))
+    finally:
+        release_db_connection(conn)
+        
     if df_score.empty:
         return "👤 Belum ada data transaksi staf."
     res = f"🏆 **RAPOR KINERJA KASIR (Cabang {branch_id}):**\n\n"
@@ -506,9 +583,11 @@ def db_get_staff_scorecard(branch_id: int):
 
 def db_get_sales_analytics(branch_id: int):
     conn = get_db_connection()
-    df_sales = pd.read_sql_query("SELECT product_name, qty, total_revenue, total_hpp, tax FROM sales_transactions WHERE branch_id = %s AND status = 'ACTIVE';", conn, params=(branch_id,))
-    df_exp = pd.read_sql_query("SELECT amount FROM expenses WHERE branch_id = %s;", conn, params=(branch_id,))
-    conn.close()
+    try:
+        df_sales = pd.read_sql_query("SELECT product_name, qty, total_revenue, total_hpp, tax FROM sales_transactions WHERE branch_id = %s AND status = 'ACTIVE';", conn, params=(branch_id,))
+        df_exp = pd.read_sql_query("SELECT amount FROM expenses WHERE branch_id = %s;", conn, params=(branch_id,))
+    finally:
+        release_db_connection(conn)
 
     if df_sales.empty:
         return "Belum ada data transaksi aktif.", None
@@ -546,9 +625,12 @@ def db_get_sales_analytics(branch_id: int):
 
 def db_generate_gtts_audio(branch_id: int):
     conn = get_db_connection()
-    df_sales = pd.read_sql_query("SELECT SUM(total_revenue) as omset, SUM(qty) as qty FROM sales_transactions WHERE branch_id = %s AND status = 'ACTIVE';", conn, params=(branch_id,))
-    df_exp = pd.read_sql_query("SELECT SUM(amount) as exp FROM expenses WHERE branch_id = %s;", conn, params=(branch_id,))
-    conn.close()
+    try:
+        df_sales = pd.read_sql_query("SELECT SUM(total_revenue) as omset, SUM(qty) as qty FROM sales_transactions WHERE branch_id = %s AND status = 'ACTIVE';", conn, params=(branch_id,))
+        df_exp = pd.read_sql_query("SELECT SUM(amount) as exp FROM expenses WHERE branch_id = %s;", conn, params=(branch_id,))
+    finally:
+        release_db_connection(conn)
+        
     omset = float(df_sales['omset'].iloc[0]) if not df_sales.empty and pd.notna(df_sales['omset'].iloc[0]) else 0
     qty = int(df_sales['qty'].iloc[0]) if not df_sales.empty and pd.notna(df_sales['qty'].iloc[0]) else 0
     exp = float(df_exp['exp'].iloc[0]) if not df_exp.empty and pd.notna(df_exp['exp'].iloc[0]) else 0
@@ -561,14 +643,16 @@ def db_generate_gtts_audio(branch_id: int):
 # --- EXCEL PRO (7 SHEETS) ---
 def db_export_excel(branch_id: int):
     conn = get_db_connection()
-    df_sales = pd.read_sql_query("SELECT * FROM sales_transactions WHERE branch_id = %s;", conn, params=(branch_id,))
-    df_exp = pd.read_sql_query("SELECT * FROM expenses WHERE branch_id = %s;", conn, params=(branch_id,))
-    df_prod = pd.read_sql_query("SELECT * FROM products_enterprise WHERE branch_id = %s;", conn, params=(branch_id,))
-    df_pur = pd.read_sql_query("SELECT * FROM purchases WHERE branch_id = %s;", conn, params=(branch_id,))
-    df_shift = pd.read_sql_query("SELECT * FROM shifts WHERE branch_id = %s;", conn, params=(branch_id,))
-    df_app = pd.read_sql_query("SELECT * FROM pending_approvals WHERE branch_id = %s;", conn, params=(branch_id,))
-    df_score = pd.read_sql_query("SELECT telegram_id, COUNT(id) as total_transaksi, SUM(total_revenue) as total_omset FROM sales_transactions WHERE branch_id = %s GROUP BY telegram_id;", conn, params=(branch_id,))
-    conn.close()
+    try:
+        df_sales = pd.read_sql_query("SELECT * FROM sales_transactions WHERE branch_id = %s;", conn, params=(branch_id,))
+        df_exp = pd.read_sql_query("SELECT * FROM expenses WHERE branch_id = %s;", conn, params=(branch_id,))
+        df_prod = pd.read_sql_query("SELECT * FROM products_enterprise WHERE branch_id = %s;", conn, params=(branch_id,))
+        df_pur = pd.read_sql_query("SELECT * FROM purchases WHERE branch_id = %s;", conn, params=(branch_id,))
+        df_shift = pd.read_sql_query("SELECT * FROM shifts WHERE branch_id = %s;", conn, params=(branch_id,))
+        df_app = pd.read_sql_query("SELECT * FROM pending_approvals WHERE branch_id = %s;", conn, params=(branch_id,))
+        df_score = pd.read_sql_query("SELECT telegram_id, COUNT(id) as total_transaksi, SUM(total_revenue) as total_omset FROM sales_transactions WHERE branch_id = %s GROUP BY telegram_id;", conn, params=(branch_id,))
+    finally:
+        release_db_connection(conn)
 
     excel_path = 'Laporan_Enterprise_Pro.xlsx'
     wb = openpyxl.Workbook()
@@ -624,14 +708,18 @@ def db_export_excel(branch_id: int):
 def db_process_ocr_expense(telegram_id: int, branch_id: int, invoice_no: str, description: str, amount: float):
     conn = get_db_connection()
     cur = conn.cursor()
-    cur.execute("INSERT INTO expenses (telegram_id, invoice_no, description, amount, branch_id) VALUES (%s, %s, %s, %s, %s);", 
-                (telegram_id, invoice_no, description, amount, branch_id))
-    conn.commit()
-    cur.close()
-    conn.close()
-    return f"✅ **OCR NOTA TERCATAT!**\n• No. Nota: `{invoice_no}`\n• Keterangan: {description}\n• Nominal: Rp {amount:,.0f}"
+    try:
+        cur.execute("INSERT INTO expenses (telegram_id, invoice_no, description, amount, branch_id) VALUES (%s, %s, %s, %s, %s);", 
+                    (telegram_id, invoice_no, description, amount, branch_id))
+        conn.commit()
+        return f"✅ **OCR NOTA TERCATAT!**\n• No. Nota: `{invoice_no}`\n• Keterangan: {description}\n• Nominal: Rp {amount:,.0f}"
+    except Exception as e:
+        return f"❌ Gagal OCR: {e}"
+    finally:
+        cur.close()
+        release_db_connection(conn)
 
-# --- 6. HANDLERS TELEGRAM ---
+# --- 7. HANDLERS TELEGRAM ---
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     role, branch_id = get_user_context(user_id)
@@ -644,7 +732,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if role == 'owner':
         keyboard.append([InlineKeyboardButton("👑 Master Konsolidasi 250+ Cabang", callback_data="menu_master")])
         
-    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite (v12.4 ULTIMATE)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\nSilakan pilih menu operasional:", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite (v12.5 ULTIMATE AI NLU)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\nSilakan pilih menu operasional:", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
 
 async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -662,10 +750,13 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
             await query.message.reply_text(msg)
     elif data == "menu_stock":
         conn = get_db_connection()
-        cur = conn.cursor()
-        cur.execute("SELECT product_name, stok, price FROM products_enterprise WHERE branch_id = %s;", (branch_id,))
-        rows = cur.fetchall()
-        conn.close()
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT product_name, stok, price FROM products_enterprise WHERE branch_id = %s;", (branch_id,))
+            rows = cur.fetchall()
+        finally:
+            cur.close()
+            release_db_connection(conn)
         res = f"📦 **STOK (Cabang {branch_id}):**\n\n" + "".join([f"• {r[0]}: {r[1]} unit (Rp {float(r[2]):,.0f})\n" for r in rows]) if rows else "Stok kosong."
         await query.message.reply_text(res, parse_mode="Markdown")
     elif data == "menu_cashflow":
@@ -731,26 +822,47 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_text = full_text.lower()
     role, branch_id = get_user_context(user_id)
 
-    # --- PENANGANAN EXCEL BERBASIS CABANG SPESIFIK (DARI TEKS) ---
-    if "excel" in user_text or "laporan" in user_text:
-        if "cabang" in user_text or "lahat" in user_text or "pusat" in user_text or any(char.isdigit() for char in user_text):
-            target_branch_id = extract_branch_id_from_text(user_text, branch_id)
-            excel_path = db_export_excel(target_branch_id)
-            branch_label = "Cabang Lahat (ID 2)" if target_branch_id == 2 else f"Cabang ID {target_branch_id}"
-            with open(excel_path, 'rb') as doc:
-                await update.message.reply_document(
-                    document=InputFile(doc, filename=f"Laporan_Enterprise_{target_branch_id}.xlsx"),
-                    caption=f"📁 **Laporan Excel Pro ({branch_label}) siap!**",
-                    parse_mode="Markdown"
-                )
-            return
+    # PERINTAH KHUSUS RBAC & KELOLA KASIR
+    if user_text.startswith("set role"):
+        if role == 'owner':
+            try:
+                match = re.search(r'set role\s+(\d+)\s+([a-zA-Z]+)\s+(\d+)', user_text)
+                if match:
+                    target_id = int(match.group(1))
+                    new_role = match.group(2).lower()
+                    b_id = int(match.group(3))
+                    msg = db_set_user_role_branch(user_id, target_id, new_role, b_id)
+                    await update.message.reply_text(msg, parse_mode="Markdown")
+                else:
+                    await update.message.reply_text("⚠️ Format salah. Contoh: `set role 11223344 cashier 2`", parse_mode="Markdown")
+            except Exception as e:
+                await update.message.reply_text(f"⚠️ Error memproses RBAC: {e}")
+        else:
+            await update.message.reply_text("⛔ Hanya Owner yang bisa mengatur RBAC.")
+        return
 
-    # --- PENANGANAN CEK STOK SPESIFIK PER CABANG ---
-    if "stok" in user_text or "stock" in user_text or "inventaris" in user_text:
-        if "cabang" in user_text or "lahat" in user_text or "pusat" in user_text or any(char.isdigit() for char in user_text):
-            stock_report_msg = db_get_branch_stock_report(user_text, branch_id)
-            await update.message.reply_text(stock_report_msg, parse_mode="Markdown")
-            return
+    if user_text.startswith("remove user") or user_text.startswith("hapus user"):
+        if role == 'owner':
+            try:
+                match = re.search(r'(?:remove|hapus)\s+user\s+(\d+)', user_text)
+                if match:
+                    target_id = int(match.group(1))
+                    conn = get_db_connection()
+                    cur = conn.cursor()
+                    try:
+                        cur.execute("DELETE FROM users WHERE telegram_id = %s;", (target_id,))
+                        conn.commit()
+                    finally:
+                        cur.close()
+                        release_db_connection(conn)
+                    await update.message.reply_text(f"✅ **USER BERHASIL DIHAPUS**\n• User ID `{target_id}` telah dicabut aksesnya dari sistem.", parse_mode="Markdown")
+                else:
+                    await update.message.reply_text("⚠️ Format salah. Contoh: `remove user 11223344`", parse_mode="Markdown")
+            except Exception as e:
+                await update.message.reply_text(f"⚠️ Error menghapus user: {e}")
+        else:
+            await update.message.reply_text("⛔ Hanya Owner yang bisa menghapus user.")
+        return
 
     if "batalkan" in user_text or "void" in user_text:
         await update.message.reply_text(db_void_last_sale_direct(user_id, branch_id), parse_mode="Markdown")
@@ -775,47 +887,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(db_add_product(user_id, branch_id, name, price, hpp, stok), parse_mode="Markdown")
             return
         except: pass
-
-    # FITUR SET ROLE (RBAC)
-    if user_text.startswith("set role"):
-        if role == 'owner':
-            try:
-                match = re.search(r'set role\s+(\d+)\s+([a-zA-Z]+)\s+(\d+)', user_text)
-                if match:
-                    target_id = int(match.group(1))
-                    new_role = match.group(2).lower()
-                    b_id = int(match.group(3))
-                    msg = db_set_user_role_branch(user_id, target_id, new_role, b_id)
-                    await update.message.reply_text(msg, parse_mode="Markdown")
-                else:
-                    await update.message.reply_text("⚠️ Format salah. Contoh: `set role 11223344 cashier 2`", parse_mode="Markdown")
-            except Exception as e:
-                await update.message.reply_text(f"⚠️ Error memproses RBAC: {e}")
-        else:
-            await update.message.reply_text("⛔ Hanya Owner yang bisa mengatur RBAC.")
-        return
-
-    # FITUR REMOVE USER / HAPUS AKSES KASIR
-    if user_text.startswith("remove user") or user_text.startswith("hapus user"):
-        if role == 'owner':
-            try:
-                match = re.search(r'(?:remove|hapus)\s+user\s+(\d+)', user_text)
-                if match:
-                    target_id = int(match.group(1))
-                    conn = get_db_connection()
-                    cur = conn.cursor()
-                    cur.execute("DELETE FROM users WHERE telegram_id = %s;", (target_id,))
-                    conn.commit()
-                    cur.close()
-                    conn.close()
-                    await update.message.reply_text(f"✅ **USER BERHASIL DIHAPUS**\n• User ID `{target_id}` telah dicabut aksesnya dari sistem.", parse_mode="Markdown")
-                else:
-                    await update.message.reply_text("⚠️ Format salah. Contoh: `remove user 11223344`", parse_mode="Markdown")
-            except Exception as e:
-                await update.message.reply_text(f"⚠️ Error menghapus user: {e}")
-        else:
-            await update.message.reply_text("⛔ Hanya Owner yang bisa menghapus user.")
-        return
 
     if "tambah keranjang" in user_text or "masuk keranjang" in user_text:
         try:
@@ -865,17 +936,42 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 
                 conn = get_db_connection()
                 cur = conn.cursor()
-                cur.execute("INSERT INTO expenses (telegram_id, invoice_no, description, amount, branch_id) VALUES (%s, '-', %s, %s, %s);", (user_id, desc, amount, branch_id))
-                conn.commit()
-                cur.close()
-                conn.close()
+                try:
+                    cur.execute("INSERT INTO expenses (telegram_id, invoice_no, description, amount, branch_id) VALUES (%s, '-', %s, %s, %s);", (user_id, desc, amount, branch_id))
+                    conn.commit()
+                finally:
+                    cur.close()
+                    release_db_connection(conn)
                 await update.message.reply_text(f"✅ Pengeluaran dicatat: {desc} (Rp {amount:,.0f})", parse_mode="Markdown")
                 return
         except: pass
 
+    # --- AI INTENT NLU PARSING UNTUK PERINTAH BEBAS ---
+    nlu_res = parse_intent_with_ai(full_text)
+    intent = nlu_res.get("intent", "OTHER")
+    branch_hint = nlu_res.get("branch_hint", None)
+    target_b_id = extract_branch_id_from_hint(branch_hint, branch_id)
+
+    if intent == "CHECK_STOCK":
+        stock_report_msg = db_get_branch_stock_report(target_b_id)
+        await update.message.reply_text(stock_report_msg, parse_mode="Markdown")
+        return
+
+    if intent == "DOWNLOAD_EXCEL":
+        excel_path = db_export_excel(target_b_id)
+        branch_label = BRANCH_CACHE.get(target_b_id, f"Cabang ID {target_b_id}")
+        with open(excel_path, 'rb') as doc:
+            await update.message.reply_document(
+                document=InputFile(doc, filename=f"Laporan_Enterprise_{target_b_id}.xlsx"),
+                caption=f"📁 **Laporan Excel Pro ({branch_label}) siap!**",
+                parse_mode="Markdown"
+            )
+        return
+
+    # Fallback CFO AI General Response
     try:
         model = genai.GenerativeModel("gemini-3.5-flash-lite")
-        res = model.generate_content(f"Kamu adalah AZ.KO CFO. Jawab ringkas. User: {full_text}")
+        res = model.generate_content(f"Kamu adalah AZ.KO CFO Enterprise. Jawab ringkas dan profesional. User: {full_text}")
         await update.message.reply_text(res.text)
     except Exception as e:
         await update.message.reply_text("Ketik /start untuk membuka menu utama.")
@@ -888,6 +984,7 @@ def main():
         
     init_db()
     init_local_sqlite()
+    init_connection_pool()
     
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     
@@ -897,7 +994,7 @@ def main():
     app.add_handler(MessageHandler(filters.PHOTO | filters.Sticker.ALL, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise v12.4 ULTIMATE Berjalan!")
+    logger.info("✅ Bot AZ.KO Enterprise v12.5 ULTIMATE AI NLU Berjalan!")
     app.run_polling()
 
 if __name__ == "__main__":
