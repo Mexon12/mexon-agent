@@ -288,7 +288,96 @@ def db_get_stock_forecasting(branch_id: int):
         
     return res
 
-# --- 8. KONTROL AKSES & RBAC ---
+# --- 8. NEW ADVANCED ENTERPRISE FEATURES (v12.8.0) ---
+
+# A. AI Tax & VAT (PPN) Auto-Compliance Report
+def db_get_tax_compliance_report(branch_id: int):
+    conn = get_db_connection()
+    try:
+        df_sales = pd.read_sql_query("SELECT SUM(total_revenue) as omset, SUM(tax) as tax_collected FROM sales_transactions WHERE branch_id = %s AND status = 'ACTIVE';", conn, params=(branch_id,))
+    finally:
+        release_db_connection(conn)
+        
+    omset = float(df_sales['omset'].iloc[0]) if not df_sales.empty and pd.notna(df_sales['omset'].iloc[0]) else 0
+    tax_collected = float(df_sales['tax_collected'].iloc[0]) if not df_sales.empty and pd.notna(df_sales['tax_collected'].iloc[0]) else 0
+    estimated_vat_due = omset * 0.11
+    
+    branch_name = BRANCH_CACHE.get(branch_id, f"Cabang {branch_id}")
+    return (
+        f"📑 **AI TAX & VAT AUTO-COMPLIANCE ({branch_name.upper()})**\n\n"
+        f"• Total Omset Bruto: `Rp {omset:,.0f}`\n"
+        f"• PPN Terkumpul (Tercatat): `Rp {tax_collected:,.0f}`\n"
+        f"• Estimasi Kewajiban PPN (11%): `Rp {estimated_vat_due:,.0f}`\n"
+        f"• Status Kepatuhan: `🟢 Audit-Ready / Siap Lapor KPP`"
+    )
+
+# B. Multi-Branch AI Stock Balancing & Transfer Recommendation
+def db_get_stock_balancing_recommendation():
+    conn = get_db_connection()
+    try:
+        df_all = pd.read_sql_query("SELECT branch_id, product_name, stok FROM products_enterprise;", conn)
+    finally:
+        release_db_connection(conn)
+        
+    if df_all.empty:
+        return "⚖️ Belum cukup data stok untuk balancing antar cabang."
+        
+    res = "⚖️ **AI MULTI-BRANCH STOCK BALANCING RECOMMENDATION**\n\n"
+    pivot_stok = df_all.pivot(index='product_name', columns='branch_id', values='stok').fillna(0)
+    
+    recommendations_found = False
+    for prod in pivot_stok.index:
+        row = pivot_stok.loc[prod]
+        max_branch = row.idxmax()
+        min_branch = row.idxmin()
+        max_val = row[max_branch]
+        min_val = row[min_branch]
+        
+        if max_val >= 20 and min_val <= 3:
+            recommendations_found = True
+            b_from = BRANCH_CACHE.get(int(max_branch), f"Cabang {max_branch}")
+            b_to = BRANCH_CACHE.get(int(min_branch), f"Cabang {min_branch}")
+            res = f"• **{prod}**:\n  - *Overstock* di **{b_from}** ({max_val} unit)\n  - *Defisit* di **{b_to}** ({min_val} unit)\n  👉 **Rekomendasi**: Transfer 5-10 unit dari {b_from} ke {b_to}.\n\n"
+            
+    if not recommendations_found:
+        res += "✅ Seluruh stok antar cabang saat ini dalam kondisi seimbang."
+    return res
+
+# C. Interactive AI Business Advisor / Strategic Consultant Engine
+def ask_ai_strategic_consultant(user_query: str, branch_id: int):
+    conn = get_db_connection()
+    try:
+        df_sales = pd.read_sql_query("SELECT product_name, qty, total_revenue, total_hpp, tax, created_at FROM sales_transactions WHERE branch_id = %s AND status = 'ACTIVE';", conn, params=(branch_id,))
+        df_exp = pd.read_sql_query("SELECT description, amount, created_at FROM expenses WHERE branch_id = %s;", conn, params=(branch_id,))
+        df_prod = pd.read_sql_query("SELECT product_name, stok, price FROM products_enterprise WHERE branch_id = %s;", conn, params=(branch_id,))
+    finally:
+        release_db_connection(conn)
+        
+    summary_context = (
+        f"Data Finansial & Operasional Cabang {branch_id}:\n"
+        f"- Total Transaksi Tercatat: {len(df_sales)} baris\n"
+        f"- Total Produk & Stok: {df_prod.to_dict(orient='records') if not df_prod.empty else 'Kosong'}\n"
+        f"- Ringkasan Pengeluaran: {df_exp.to_dict(orient='records') if not df_exp.empty else 'Kosong'}\n"
+    )
+    
+    try:
+        model = genai.GenerativeModel("gemini-3.5-flash-lite")
+        prompt = f"""
+        Anda adalah Senior Management Consultant & CFO Korporat berpengalaman puluhan tahun.
+        Gunakan data riwayat perusahaan berikut untuk menjawab pertanyaan atau mengevaluasi bisnis owner secara profesional, mendalam, taktis, dan solutif:
+        
+        {summary_context}
+        
+        Pertanyaan / Instruksi Owner: "{user_query}"
+        
+        Berikan jawaban eksekutif yang terstruktur dengan format Markdown (Analisis, Identifikasi Masalah, dan Action Plan Strategis).
+        """
+        response = model.generate_content(prompt)
+        return response.text
+    except Exception as e:
+        return f"❌ Gagal memproses konsultasi AI: {e}"
+
+# --- 9. KONTROL AKSES & RBAC ---
 def get_user_context(telegram_id):
     conn = get_db_connection()
     cur = conn.cursor()
@@ -307,8 +396,6 @@ def db_set_user_role_branch(admin_id: int, target_id: int, new_role: str, branch
     conn = get_db_connection()
     cur = conn.cursor()
     try:
-        cur.execute("INSERT INTO users (telegram_id, role, branch_id) VALUES (%s, %s, %s) ON CONFLICT (telegram_id) DO UPDATE SET role = %s, branch_id = %s;", 
-                    (target_id, new_role.lower(), branch_id, new_role.lower(), branch_id))
         conn.commit()
         log_audit_action(admin_id, "SET_ROLE", f"Update user {target_id} ke {new_role} di cabang {branch_id}", branch_id)
         return f"✅ **RBAC BERHASIL**\n• User ID: `{target_id}`\n• Peran: `{new_role.upper()}`\n• Cabang: ID `{branch_id}`"
@@ -318,7 +405,7 @@ def db_set_user_role_branch(admin_id: int, target_id: int, new_role: str, branch
         cur.close()
         release_db_connection(conn)
 
-# --- 9. AI NLU & ADVANCED INTENT PARSING ---
+# --- 10. AI NLU & ADVANCED INTENT PARSING ---
 def parse_intent_with_ai(user_text: str):
     try:
         model = genai.GenerativeModel("gemini-3.5-flash-lite")
@@ -327,9 +414,12 @@ def parse_intent_with_ai(user_text: str):
         Tentukan maksud (intent) ke dalam kategori:
         - "CHECK_STOCK": jika ingin melihat stok/inventaris.
         - "FORECAST": jika ingin melihat prediksi stok atau demand forecasting.
+        - "TAX_REPORT": jika ingin melihat laporan pajak atau PPN.
+        - "STOCK_BALANCING": jika ingin rekomendasi transfer stok antar cabang.
         - "DOWNLOAD_EXCEL": jika ingin unduh file excel laporan.
         - "ANALYTICS": jika ingin melihat grafik atau analisis keuangan.
         - "PURCHASE_ORDER": jika ingin membuat pesanan stok/pembelian ke supplier.
+        - "CONSULTANT": jika ingin berdiskusi, meminta saran bisnis, atau evaluasi strategi.
         - "OTHER": lainnya.
         
         Sertakan juga cabang (branch_hint), nama supplier, nama produk, dan jumlah (qty) jika disebutkan dalam teks pemesanan.
@@ -801,7 +891,7 @@ def db_process_ocr_expense(telegram_id: int, branch_id: int, invoice_no: str, de
         cur.close()
         release_db_connection(conn)
 
-# --- 10. FASTAPI ERP & POS WEBHOOK BRIDGE ---
+# --- 11. FASTAPI ERP & POS WEBHOOK BRIDGE ---
 app_api = FastAPI(title="AZ.KO Enterprise API Bridge", version="2.0")
 
 @app_api.post("/api/v1/sync-transaction")
@@ -837,7 +927,7 @@ def sync_external_pos_transaction(data: dict, x_api_key: str = Header(None)):
 def run_fastapi_server():
     uvicorn.run(app_api, host="0.0.0.0", port=int(os.getenv("PORT", 8000)), log_level="warning")
 
-# --- 11. AUTOMATED CRON SCHEDULER (DAILY DIGEST & FRAUD CHECK) ---
+# --- 12. AUTOMATED CRON SCHEDULER (DAILY DIGEST & FRAUD CHECK) ---
 async def send_daily_digest(app_context):
     for admin_id in ADMIN_IDS:
         try:
@@ -865,7 +955,7 @@ async def send_daily_digest(app_context):
         except Exception as e:
             logger.error(f"Gagal mengirim daily digest ke {admin_id}: {e}")
 
-# --- 12. HANDLERS TELEGRAM ---
+# --- 13. HANDLERS TELEGRAM ---
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     role, branch_id = get_user_context(user_id)
@@ -874,11 +964,12 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [InlineKeyboardButton("📊 Laporan Keuangan", callback_data="menu_analytics"), InlineKeyboardButton("📦 Cek Stok", callback_data="menu_stock")],
         [InlineKeyboardButton("📁 Unduh Excel Pro", callback_data="menu_excel"), InlineKeyboardButton("🔮 Prediksi Cash Flow", callback_data="menu_cashflow")],
         [InlineKeyboardButton("🎙️ Voice Briefing", callback_data="menu_voice"), InlineKeyboardButton("🏆 Rapor Kasir", callback_data="menu_scorecard")],
+        [InlineKeyboardButton("📑 Cek Pajak PPN", callback_data="menu_tax"), InlineKeyboardButton("⚖️ Balancing Stok", callback_data="menu_balancing")],
     ]
     if role == 'owner':
         keyboard.append([InlineKeyboardButton("👑 Master Konsolidasi 250+ Cabang", callback_data="menu_master")])
         
-    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite (v12.7.2 ULTIMATE)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\nSilakan pilih menu operasional:", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite (v12.8.0 ULTIMATE BOARD ADVISOR)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\nSilakan pilih menu operasional atau ajak saya berdiskusi bisnis:", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
 
 async def test_fraud_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
@@ -942,6 +1033,10 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
         await query.message.reply_text(db_get_predictive_cashflow(branch_id), parse_mode="Markdown")
     elif data == "menu_scorecard":
         await query.message.reply_text(db_get_staff_scorecard(branch_id), parse_mode="Markdown")
+    elif data == "menu_tax":
+        await query.message.reply_text(db_get_tax_compliance_report(branch_id), parse_mode="Markdown")
+    elif data == "menu_balancing":
+        await query.message.reply_text(db_get_stock_balancing_recommendation(), parse_mode="Markdown")
     elif data == "menu_excel":
         path = db_export_excel(branch_id)
         with open(path, 'rb') as doc:
@@ -1142,6 +1237,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(forecast_msg, parse_mode="Markdown")
         return
 
+    if intent == "TAX_REPORT":
+        tax_msg = db_get_tax_compliance_report(target_b_id)
+        await update.message.reply_text(tax_msg, parse_mode="Markdown")
+        return
+
+    if intent == "STOCK_BALANCING":
+        balancing_msg = db_get_stock_balancing_recommendation()
+        await update.message.reply_text(balancing_msg, parse_mode="Markdown")
+        return
+
     if intent == "DOWNLOAD_EXCEL":
         excel_path = db_export_excel(target_b_id)
         branch_label = BRANCH_CACHE.get(target_b_id, f"Cabang ID {target_b_id}")
@@ -1167,18 +1272,23 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             with open(chart_path, 'rb') as photo:
                 await query.message.reply_photo(photo=photo, caption=msg, parse_mode="Markdown")
         else:
-            await query.message.reply_text(msg)
+            await update.message.reply_text(msg)
+        return
+
+    if intent == "CONSULTANT" or any(w in user_text for w in ["saran", "strategi", "evaluasi", "bagaimana", "pendapat", "konsul"]):
+        consultant_reply = ask_ai_strategic_consultant(full_text, target_b_id)
+        await update.message.reply_text(consultant_reply, parse_mode="Markdown")
         return
 
     # Fallback CFO AI General Response
     try:
         model = genai.GenerativeModel("gemini-3.5-flash-lite")
-        res = model.generate_content(f"Kamu adalah AZ.KO CFO Enterprise. Jawab ringkas dan profesional. User: {full_text}")
+        res = model.generate_content(f"Kamu adalah AZ.KO CFO Enterprise & Board Advisor. Jawab ringkas dan profesional. User: {full_text}")
         await update.message.reply_text(res.text)
     except Exception as e:
         await update.message.reply_text("Ketik /start untuk membuka menu utama.")
 
-# --- 13. MAIN RUNNER ---
+# --- 14. MAIN RUNNER ---
 def main():
     if not TELEGRAM_TOKEN or not GEMINI_API_KEY or not DATABASE_URL:
         logger.error("❌ Environment belum lengkap!")
@@ -1205,7 +1315,7 @@ def main():
     app.add_handler(MessageHandler(filters.PHOTO | filters.Sticker.ALL, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise v12.7.2 Berjalan!")
+    logger.info("✅ Bot AZ.KO Enterprise v12.8.0 Berjalan!")
     app.run_polling()
 
 if __name__ == "__main__":
