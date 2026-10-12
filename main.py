@@ -878,7 +878,40 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if role == 'owner':
         keyboard.append([InlineKeyboardButton("👑 Master Konsolidasi 250+ Cabang", callback_data="menu_master")])
         
-    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite (v12.7.1 ULTIMATE ERP BRIDGE & AI FORECASTING)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\nSilakan pilih menu operasional:", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite (v12.7.2 ULTIMATE)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\nSilakan pilih menu operasional:", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+
+async def test_fraud_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    role, branch_id = get_user_context(user_id)
+    
+    if role != 'owner':
+        await update.message.reply_text("⛔ Perintah ini khusus untuk Owner.")
+        return
+
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        for i in range(3):
+            cur.execute(
+                """
+                INSERT INTO sales_transactions (telegram_id, product_name, qty, total_revenue, total_hpp, tax, discount, branch_id, status)
+                VALUES (%s, 'Produk Dummy Test', 1, 50000, 30000, 0, 0, %s, 'VOIDED');
+                """,
+                (user_id, branch_id)
+            )
+        conn.commit()
+    except Exception as e:
+        await update.message.reply_text(f"❌ Gagal inject data fraud: {e}")
+        return
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+    alerts = check_and_alert_fraud(branch_id, context)
+    if alerts:
+        await update.message.reply_text("🧪 **Simulasi Fraud Berhasil Dijalankan!**\n\n" + "\n".join(alerts), parse_mode="Markdown")
+    else:
+        await update.message.reply_text("⚠️ Data void masuk, tetapi alert belum terpicu.")
 
 async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -1134,7 +1167,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             with open(chart_path, 'rb') as photo:
                 await query.message.reply_photo(photo=photo, caption=msg, parse_mode="Markdown")
         else:
-            await update.message.reply_text(msg)
+            await query.message.reply_text(msg)
         return
 
     # Fallback CFO AI General Response
@@ -1166,12 +1199,13 @@ def main():
     scheduler.start()
     
     app.add_handler(CommandHandler("start", start_command))
+    app.add_handler(CommandHandler("test_fraud", test_fraud_command))
     app.add_handler(CallbackQueryHandler(menu_callback_handler, pattern="^menu_"))
     app.add_handler(CallbackQueryHandler(button_callback_handler, pattern="^(app|rej)_"))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Sticker.ALL, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise v12.7.1 Berjalan!")
+    logger.info("✅ Bot AZ.KO Enterprise v12.7.2 Berjalan!")
     app.run_polling()
 
 if __name__ == "__main__":
