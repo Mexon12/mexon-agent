@@ -288,7 +288,7 @@ def db_get_stock_forecasting(branch_id: int):
         
     return res
 
-# --- 8. NEW ADVANCED ENTERPRISE FEATURES (v12.8.3) ---
+# --- 8. NEW ADVANCED ENTERPRISE FEATURES (v12.8.4) ---
 
 def db_get_tax_compliance_report(branch_id: int):
     conn = get_db_connection()
@@ -979,7 +979,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if role == 'owner':
         keyboard.append([InlineKeyboardButton("👑 Master Konsolidasi 250+ Cabang", callback_data="menu_master")])
         
-    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite (v12.8.3 ULTIMATE BOARD ADVISOR)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\nSilakan pilih menu operasional atau ajak saya berdiskusi bisnis:", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+    await update.message.reply_text(f"🤖 **AZ.KO Enterprise Suite (v12.8.4 ULTIMATE BOARD ADVISOR)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\nSilakan pilih menu operasional atau ajak saya berdiskusi bisnis:", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
 
 async def test_fraud_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
@@ -1325,7 +1325,7 @@ def main():
     app.add_handler(MessageHandler(filters.PHOTO | filters.Sticker.ALL, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise v12.8.3 Berjalan!")
+    logger.info("✅ Bot AZ.KO Enterprise v12.8.4 Berjalan!")
     app.run_polling()
 
 if __name__ == "__main__":
