@@ -267,18 +267,21 @@ def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: f
         cur.close()
         conn.close()
 
-# --- FITUR BARU: CEK STOK SPESIFIK BERDASARKAN CABANG ---
-def db_get_branch_stock_report(text_query: str):
-    target_branch_id = 1
+# --- HELPER: EKSTRAKSI TARGET CABANG DARI TEKS ---
+def extract_branch_id_from_text(text_query: str, default_branch_id: int) -> int:
     if "cabang 2" in text_query or "lahat" in text_query:
-        target_branch_id = 2
+        return 2
     elif "cabang 1" in text_query or "pusat" in text_query:
-        target_branch_id = 1
+        return 1
     else:
-        # Ekstraksi angka umum jika ada (misal: "stok cabang 3")
         nums = re.findall(r'\d+', text_query)
         if nums:
-            target_branch_id = int(nums[-1])
+            return int(nums[-1])
+    return default_branch_id
+
+# --- FITUR: CEK STOK SPESIFIK BERDASARKAN CABANG ---
+def db_get_branch_stock_report(text_query: str, user_branch_id: int):
+    target_branch_id = extract_branch_id_from_text(text_query, user_branch_id)
 
     conn = get_db_connection()
     cur = conn.cursor()
@@ -728,10 +731,24 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_text = full_text.lower()
     role, branch_id = get_user_context(user_id)
 
+    # --- PENANGANAN EXCEL BERBASIS CABANG SPESIFIK (DARI TEKS) ---
+    if "excel" in user_text or "laporan" in user_text:
+        if "cabang" in user_text or "lahat" in user_text or "pusat" in user_text or any(char.isdigit() for char in user_text):
+            target_branch_id = extract_branch_id_from_text(user_text, branch_id)
+            excel_path = db_export_excel(target_branch_id)
+            branch_label = "Cabang Lahat (ID 2)" if target_branch_id == 2 else f"Cabang ID {target_branch_id}"
+            with open(excel_path, 'rb') as doc:
+                await update.message.reply_document(
+                    document=InputFile(doc, filename=f"Laporan_Enterprise_{target_branch_id}.xlsx"),
+                    caption=f"📁 **Laporan Excel Pro ({branch_label}) siap!**",
+                    parse_mode="Markdown"
+                )
+            return
+
     # --- PENANGANAN CEK STOK SPESIFIK PER CABANG ---
     if "stok" in user_text or "stock" in user_text or "inventaris" in user_text:
         if "cabang" in user_text or "lahat" in user_text or "pusat" in user_text or any(char.isdigit() for char in user_text):
-            stock_report_msg = db_get_branch_stock_report(user_text)
+            stock_report_msg = db_get_branch_stock_report(user_text, branch_id)
             await update.message.reply_text(stock_report_msg, parse_mode="Markdown")
             return
 
