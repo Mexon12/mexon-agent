@@ -1747,18 +1747,22 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
             await update.message.reply_text("⚠️ Format belanja member salah. Contoh: `member belanja 08123456789 250000`", parse_mode="Markdown")
             return
 
+    # PERBAIKAN ERROR BCRYPT 72 BYTES LIMIT
     if user_text.startswith("set pin"):
         try:
             match = re.search(r'set pin\s+(\d+)', user_text)
             if match:
                 new_pin = match.group(1)
-                hashed_pin = pwd_context.hash(new_pin) # BCRYPT HASH
+                safe_pin = new_pin[:72] # Batasi max 72 karakter
+                hashed_pin = pwd_context.hash(safe_pin) 
+                
                 conn = get_db_connection()
                 cur = conn.cursor()
                 cur.execute("UPDATE users SET shift_pin = %s WHERE telegram_id = %s;", (hashed_pin, user_id))
                 conn.commit()
                 cur.close()
                 release_db_connection(conn)
+                
                 log_audit_action(user_id, "SET_PIN", f"Update security PIN shift", branch_id)
                 await update.message.reply_text(f"✅ PIN Shift Anda berhasil diperbarui dan telah dienkripsi.", parse_mode="Markdown")
             else:
