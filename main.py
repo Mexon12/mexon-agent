@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 DATABASE_URL = os.getenv("DATABASE_URL")
-ERP_API_KEY = os.getenv("ERP_API_KEY") # Diperketat: tanpa string default rawan
+ERP_API_KEY = os.getenv("ERP_API_KEY")
 
 if not ERP_API_KEY:
     logger.error("❌ CRITICAL: ERP_API_KEY belum disetel di environment variables!")
@@ -293,7 +293,73 @@ def db_get_stock_forecasting(branch_id: int):
         
     return res
 
-# --- 8. NEW ADVANCED ENTERPRISE FEATURES (v12.8.6) ---
+# --- 8. AUTONOMOUS RESTOCKING & AUTO-PURCHASE ORDER ---
+def check_and_trigger_autonomous_restock(app_context):
+    """Agen otonom memindai stok kritis di semua cabang dan membuat draf PO otomatis."""
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT branch_id, product_name, stok FROM products_enterprise WHERE stok <= 3;")
+        critical_items = cur.fetchall()
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+    if not critical_items:
+        return
+
+    for branch_id, product_name, stok in critical_items:
+        branch_name = BRANCH_CACHE.get(branch_id, f"Cabang {branch_id}")
+        reorder_qty = 20 # Standar restock otonom
+        est_cost = reorder_qty * 15000
+        supplier = "Supplier Utama Korporat"
+
+        # Simpan ke pending approvals untuk konfirmasi Owner
+        conn = get_db_connection()
+        cur = conn.cursor()
+        try:
+            action_data = json.dumps({
+                "supplier_name": supplier,
+                "product_name": product_name,
+                "qty": reorder_qty,
+                "total_cost": est_cost
+            })
+            cur.execute(
+                "INSERT INTO pending_approvals (requester_id, branch_id, action_type, action_data) VALUES (0, %s, 'AUTO_PO', %s) RETURNING id;",
+                (branch_id, action_data)
+            )
+            approval_id = cur.fetchone()[0]
+            conn.commit()
+
+            keyboard = [[
+                InlineKeyboardButton("📦 Setujui PO Otomatis", callback_data=f"app_po_{approval_id}"),
+                InlineKeyboardButton("❌ Tolak", callback_data=f"rej_po_{approval_id}")
+            ]]
+            
+            for admin_id in ADMIN_IDS:
+                app_context.job_queue.run_once(
+                    lambda ctx, aid=approval_id, b_n=branch_name, p_n=product_name, s_q=stok, r_q=reorder_qty: 
+                    ctx.bot.send_message(
+                        chat_id=admin_id,
+                        text=(
+                            f"🤖 **AUTONOMOUS RESTOCK AGENT**\n\n"
+                            f"• Cabang: `{b_n}`\n"
+                            f"• Produk Kritis: `{p_n}` (Sisa: {s_q} unit)\n"
+                            f"• **AI Rekomendasi**: Auto-Purchase Order sebanyak {r_q} unit ke {supplier}.\n\n"
+                            f"Setujui pemesanan ini?"
+                        ),
+                        reply_markup=InlineKeyboardMarkup(keyboard),
+                        parse_mode="Markdown"
+                    ),
+                    when=0
+                )
+        except Exception as e:
+            logger.error(f"Gagal memproses auto-PO otonom: {e}")
+        finally:
+            cur.close()
+            release_db_connection(conn)
+
+# --- 9. NEW ADVANCED ENTERPRISE FEATURES ---
 
 def db_get_tax_compliance_report(branch_id: int):
     conn = get_db_connection()
@@ -384,7 +450,7 @@ def ask_ai_strategic_consultant(user_query: str, branch_id: int):
     except Exception as e:
         return f"❌ Gagal memproses konsultasi AI: {e}"
 
-# --- 9. KONTROL AKSES & RBAC ---
+# --- 10. KONTROL AKSES & RBAC ---
 def get_user_context(telegram_id):
     conn = get_db_connection()
     cur = conn.cursor()
@@ -414,7 +480,7 @@ def db_set_user_role_branch(admin_id: int, target_id: int, new_role: str, branch
         cur.close()
         release_db_connection(conn)
 
-# --- 10. AI NLU & ADVANCED INTENT PARSING ---
+# --- 11. AI NLU & ADVANCED INTENT PARSING ---
 def parse_intent_with_ai(user_text: str):
     text_lower = user_text.lower()
     if any(w in text_lower for w in ["balancing", "transfer", "rekomendasi"]):
@@ -715,12 +781,26 @@ def execute_approved_expense(approval_id: int):
     conn = get_db_connection()
     cur = conn.cursor()
     try:
-        cur.execute("SELECT action_data, branch_id FROM pending_approvals WHERE id = %s AND status = 'PENDING';", (approval_id,))
+        cur.execute("SELECT action_data, branch_id, action_type FROM pending_approvals WHERE id = %s AND status = 'PENDING';", (approval_id,))
         row = cur.fetchone()
         if not row:
             return False, "Permintaan tidak ditemukan."
         data = json.loads(row[0])
         branch_id = row[1]
+        action_type = row[2]
+
+        if action_type == 'AUTO_PO':
+            supp = data.get("supplier_name", "Supplier Utama")
+            prod = data.get("product_name", "Barang")
+            qty = int(data.get("qty", 20))
+            cost = float(data.get("total_cost", 300000))
+            
+            cur.execute("UPDATE products_enterprise SET stok = stok + %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (qty, prod, branch_id))
+            cur.execute("INSERT INTO purchases (supplier_name, product_name, qty, total_cost, branch_id) VALUES (%s, %s, %s, %s, %s);", (supp, prod, qty, cost, branch_id))
+            cur.execute("UPDATE pending_approvals SET status = 'APPROVED' WHERE id = %s;", (approval_id,))
+            conn.commit()
+            return True, f"Auto-PO '{prod}' sebanyak {qty} unit berhasil disetujui & dimasukkan ke stok."
+
         desc = data["description"]
         amount = data["amount"]
         tg_id = data.get("telegram_id")
@@ -906,7 +986,7 @@ def db_process_ocr_expense(telegram_id: int, branch_id: int, invoice_no: str, de
         cur.close()
         release_db_connection(conn)
 
-# --- 11. FASTAPI ERP & POS WEBHOOK BRIDGE ---
+# --- 12. FASTAPI ERP & POS WEBHOOK BRIDGE ---
 app_api = FastAPI(title="AZ.KO Enterprise API Bridge", version="2.0")
 
 @app_api.post("/api/v1/sync-transaction")
@@ -942,7 +1022,7 @@ def sync_external_pos_transaction(data: dict, x_api_key: str = Header(None)):
 def run_fastapi_server():
     uvicorn.run(app_api, host="0.0.0.0", port=int(os.getenv("PORT", 8000)), log_level="warning")
 
-# --- 12. AUTOMATED CRON SCHEDULER (DAILY DIGEST & FRAUD CHECK) ---
+# --- 13. AUTOMATED CRON SCHEDULER ---
 async def send_daily_digest(app_context):
     for admin_id in ADMIN_IDS:
         try:
@@ -972,7 +1052,7 @@ async def send_daily_digest(app_context):
         except Exception as e:
             logger.error(f"Gagal mengirim daily digest ke {admin_id}: {e}")
 
-# --- 13. HANDLERS TELEGRAM ---
+# --- 14. HANDLERS TELEGRAM ---
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     role, branch_id = get_user_context(user_id)
@@ -1023,7 +1103,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "• Rekomendasi balancing & transfer stok antar cabang\n"
             "• Pencatatan pembelian stok dari supplier (Purchase Order)."
         )
-    else:  # cashier / default
+    else:
         keyboard = [
             [InlineKeyboardButton("📊 Laporan Keuangan", callback_data="menu_analytics"), InlineKeyboardButton("📦 Cek Stok", callback_data="menu_stock")]
         ]
@@ -1037,9 +1117,10 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         
     await update.message.reply_text(
-        f"🤖 **AZ.KO Enterprise Suite (v12.8.6)**\n"
+        f"🤖 **AZ.KO Enterprise Suite (v12.9.0)**\n"
         f"• Peran Anda: `{role.upper()}` | Cabang: ID `{branch_id}`\n\n"
         f"{access_info}\n\n"
+        f"💡 *Tips: Anda juga bisa mengirim Voice Note perintah operasional!*\n"
         f"Silakan pilih menu operasional di bawah atau ketik perintah teks bebas:", 
         reply_markup=InlineKeyboardMarkup(keyboard), 
         parse_mode="Markdown"
@@ -1175,7 +1256,16 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         success, msg = execute_approved_expense(approval_id)
         await query.edit_message_text(text=f"✅ **DISETUJUI**\n{msg}")
     elif parts[0] == "rej":
-        await query.edit_message_text(text="❌ Pengeluaran Ditolak.")
+        approval_id = int(parts[2])
+        conn = get_db_connection()
+        cur = conn.cursor()
+        try:
+            cur.execute("UPDATE pending_approvals SET status = 'REJECTED' WHERE id = %s;", (approval_id,))
+            conn.commit()
+        finally:
+            cur.close()
+            release_db_connection(conn)
+        await query.edit_message_text(text="❌ Permintaan/PO Ditolak.")
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
@@ -1205,6 +1295,35 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         logger.error(f"OCR ERROR: {e}")
         await update.message.reply_text(f"❌ Gagal memproses gambar nota: AI Lite Model Error.")
+
+async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Voice-to-Action Command: Menerima voice note, transkripsi dengan Gemini, dan eksekusi perintah."""
+    user_id = update.effective_user.id
+    if not check_rate_limit(user_id): return
+
+    await update.message.reply_text("🎙️ **Voice Intelligence**: Mendengarkan & memproses perintah suara Anda...")
+
+    try:
+        voice_file = await update.message.voice.get_file()
+        voice_bytes = await voice_file.download_as_bytearray()
+
+        audio_model = genai.GenerativeModel("gemini-3.5-flash-lite")
+        prompt = "Dengarkan audio perintah operasional bisnis ini. Ubah audio ini menjadi transkrip teks perintah operasional secara akurat dalam Bahasa Indonesia."
+        response = audio_model.generate_content([
+            prompt,
+            {"mime_type": "audio/ogg", "data": bytes(voice_bytes)}
+        ])
+        
+        transcribed_text = response.text.strip()
+        await update.message.reply_text(f"📝 *Transkrip Suara*: \"{transcribed_text}\"", parse_mode="Markdown")
+
+        # Inject transkrip ke fungsi handler pesan teks utama
+        update.message.text = transcribed_text
+        await handle_message(update, context)
+
+    except Exception as e:
+        logger.error(f"VOICE COMMAND ERROR: {e}")
+        await update.message.reply_text(f"❌ Gagal memproses perintah suara: {e}")
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
@@ -1256,7 +1375,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("⛔ Hanya Owner yang bisa menghapus user.")
         return
 
-    # Pembatasan Akses Kasir & Gudang untuk transaksi
     if role == 'staff_gudang' and any(w in user_text for w in ["checkout", "keranjang", "void", "batalkan", "shift"]):
         await update.message.reply_text("⛔ Akses ditolak: Staff Gudang tidak memiliki izin melakukan transaksi kasir.")
         return
@@ -1331,7 +1449,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 
                 if amount > 100000 and role == 'cashier':
                     approval_id = request_approval_for_expense(user_id, branch_id, desc, amount)
-                    # DIPERBAIKI: Karakter asing dibersihkan pada callback_data tolak
                     keyboard = [[InlineKeyboardButton("✅ Setujui", callback_data=f"app_exp_{approval_id}"), InlineKeyboardButton("❌ Tolak", callback_data=f"rej_exp_{approval_id}")]]
                     for admin_id in ADMIN_IDS:
                         await context.bot.send_message(chat_id=admin_id, text=f"⚠️ **Persetujuan Pengeluaran**\nCabang {branch_id}: {desc} (Rp {amount:,.0f})", reply_markup=InlineKeyboardMarkup(keyboard))
@@ -1409,7 +1526,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg, chart_path = db_get_sales_analytics(target_b_id)
         if chart_path and os.path.exists(chart_path):
             with open(chart_path, 'rb') as photo:
-                await update.message.reply_photo(photo=photo, caption=msg, parse_mode="Markdown")
+                await query.message.reply_photo(photo=photo, caption=msg, parse_mode="Markdown")
         else:
             await update.message.reply_text(msg)
         return
@@ -1430,7 +1547,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         await update.message.reply_text("Ketik /start untuk membuka menu utama.")
 
-# --- 14. MAIN RUNNER ---
+# --- 15. MAIN RUNNER ---
 def main():
     if not TELEGRAM_TOKEN or not GEMINI_API_KEY or not DATABASE_URL or not ERP_API_KEY:
         logger.error("❌ Environment belum lengkap! Pastikan TELEGRAM_TOKEN, GEMINI_API_KEY, DATABASE_URL, dan ERP_API_KEY sudah terisi.")
@@ -1448,6 +1565,7 @@ def main():
     
     scheduler = BackgroundScheduler()
     scheduler.add_job(lambda: app.job_queue.run_once(send_daily_digest, 0), 'cron', hour=21, minute=0)
+    scheduler.add_job(lambda: app.job_queue.run_once(check_and_trigger_autonomous_restock, 0), 'cron', hour=9, minute=0)
     scheduler.start()
     
     app.add_handler(CommandHandler("start", start_command))
@@ -1456,9 +1574,10 @@ def main():
     app.add_handler(CallbackQueryHandler(menu_callback_handler, pattern="^menu_"))
     app.add_handler(CallbackQueryHandler(button_callback_handler, pattern="^(app|rej)_"))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Sticker.ALL, handle_photo))
+    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise v12.8.6 Berjalan!")
+    logger.info("✅ Bot AZ.KO Enterprise v12.9.0 Berjalan!")
     app.run_polling()
 
 if __name__ == "__main__":
