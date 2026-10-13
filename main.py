@@ -1068,7 +1068,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         access_info = (
             "👑 **AKSES & PERINTAH OWNER:**\n"
             "• Master Konsolidasi 250+ Cabang\n"
-            "• Simulasi tes fraud (`/test_fraud`)\n"
+            "• Simulasi tes fraud (`/test_fraud`), Test Restock (`/test_restock`)\n"
             "• Mengatur role user (`set role [id] [role] [branch_id]`)\n"
             "• Menghapus user (`remove user [id]`)\n"
             "• Approval pengeluaran besar & Konsultasi AI CFO\n"
@@ -1115,7 +1115,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         
     await update.message.reply_text(
-        f"🤖 **AZ.KO Enterprise Suite (v12.9.1)**\n"
+        f"🤖 **AZ.KO Enterprise Suite (v12.9.2)**\n"
         f"• Peran Anda: `{role.upper()}` | Cabang: ID `{branch_id}`\n\n"
         f"{access_info}\n\n"
         f"💡 *Tips: Anda juga bisa mengirim Voice Note perintah operasional!*\n"
@@ -1179,6 +1179,75 @@ async def test_fraud_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await update.message.reply_text("🧪 **Simulasi Fraud Berhasil Dijalankan!**\n\n" + "\n".join(alerts), parse_mode="Markdown")
     else:
         await update.message.reply_text("⚠️ Data void masuk, tetapi alert belum terpicu.")
+
+async def test_restock_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Perintah manual untuk menguji Autonomous Restocking & Auto-PO seketika."""
+    user_id = update.effective_user.id
+    role, branch_id = get_user_context(user_id)
+    
+    if role != 'owner':
+        await update.message.reply_text("⛔ Perintah ini khusus untuk Owner.")
+        return
+
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT branch_id, product_name, stok FROM products_enterprise WHERE stok <= 3;")
+        critical_items = cur.fetchall()
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+    if not critical_items:
+        await update.message.reply_text("✅ Tidak ada produk dengan stok kritis (<= 3 unit) saat ini.")
+        return
+
+    count = 0
+    for b_id, product_name, stok in critical_items:
+        branch_name = BRANCH_CACHE.get(b_id, f"Cabang {b_id}")
+        reorder_qty = 20
+        est_cost = reorder_qty * 15000
+        supplier = "Supplier Utama Korporat"
+
+        conn = get_db_connection()
+        cur = conn.cursor()
+        try:
+            action_data = json.dumps({
+                "supplier_name": supplier,
+                "product_name": product_name,
+                "qty": reorder_qty,
+                "total_cost": est_cost
+            })
+            cur.execute(
+                "INSERT INTO pending_approvals (requester_id, branch_id, action_type, action_data) VALUES (0, %s, 'AUTO_PO', %s) RETURNING id;",
+                (b_id, action_data)
+            )
+            approval_id = cur.fetchone()[0]
+            conn.commit()
+
+            keyboard = [[
+                InlineKeyboardButton("📦 Setujui PO Otomatis", callback_data=f"app_po_{approval_id}"),
+                InlineKeyboardButton("❌ Tolak", callback_data=f"rej_po_{approval_id}")
+            ]]
+            
+            await update.message.reply_text(
+                f"🤖 **AUTONOMOUS RESTOCK AGENT (TEST)**\n\n"
+                f"• Cabang: `{branch_name}`\n"
+                f"• Produk Kritis: `{product_name}` (Sisa: {stok} unit)\n"
+                f"• **AI Rekomendasi**: Auto-Purchase Order sebanyak {reorder_qty} unit ke {supplier}.\n\n"
+                f"Setujui pemesanan ini?",
+                reply_markup=InlineKeyboardMarkup(keyboard),
+                parse_mode="Markdown"
+            )
+            count += 1
+        except Exception as e:
+            await update.message.reply_text(f"❌ Error test restock: {e}")
+        finally:
+            cur.close()
+            release_db_connection(conn)
+
+    if count == 0:
+        await update.message.reply_text("⚠️ Gagal memicu draf PO.")
 
 async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -1567,13 +1636,14 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("test_role", test_role_command))
     app.add_handler(CommandHandler("test_fraud", test_fraud_command))
+    app.add_handler(CommandHandler("test_restock", test_restock_command))
     app.add_handler(CallbackQueryHandler(menu_callback_handler, pattern="^menu_"))
     app.add_handler(CallbackQueryHandler(button_callback_handler, pattern="^(app|rej)_"))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Sticker.ALL, handle_photo))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise v12.9.1 Berjalan!")
+    logger.info("✅ Bot AZ.KO Enterprise v12.9.2 Berjalan!")
     app.run_polling()
 
 if __name__ == "__main__":
