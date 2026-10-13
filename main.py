@@ -329,7 +329,6 @@ def init_db():
             );
         """)
 
-        # Tabel baru untuk Inter-Branch Transfer Validation
         cur.execute("""
             CREATE TABLE IF NOT EXISTS inter_branch_transfers (
                 id SERIAL PRIMARY KEY,
@@ -342,7 +341,6 @@ def init_db():
             );
         """)
 
-        # 1. Multi-Currency Exchange Rates
         cur.execute("""
             CREATE TABLE IF NOT EXISTS currency_rates (
                 currency_code VARCHAR(10) PRIMARY KEY,
@@ -353,7 +351,6 @@ def init_db():
         cur.execute("INSERT INTO currency_rates (currency_code, rate_to_idr) VALUES ('USD', 16000.00) ON CONFLICT (currency_code) DO NOTHING;")
         cur.execute("INSERT INTO currency_rates (currency_code, rate_to_idr) VALUES ('SGD', 12000.00) ON CONFLICT (currency_code) DO NOTHING;")
 
-        # 2. Vendor Portal & Invoices Matching
         cur.execute("""
             CREATE TABLE IF NOT EXISTS vendor_invoices (
                 id SERIAL PRIMARY KEY,
@@ -367,7 +364,6 @@ def init_db():
             );
         """)
 
-        # 3. Customer Loyalty Memberships
         cur.execute("""
             CREATE TABLE IF NOT EXISTS customer_loyalty (
                 id SERIAL PRIMARY KEY,
@@ -380,7 +376,6 @@ def init_db():
             );
         """)
 
-        # 4. Immutable Forensics Audit Logs
         cur.execute("""
             CREATE TABLE IF NOT EXISTS immutable_forensics (
                 id SERIAL PRIMARY KEY,
@@ -432,7 +427,7 @@ def log_audit_action(telegram_id: int, action: str, details: str, branch_id: int
         cur.close()
         release_db_connection(conn)
 
-# --- 7. AUTONOMOUS ANOMALY & FRAUD DETECTION AI (DENGAN INTERACTIVE BUTTON) ---
+# --- 7. AUTONOMOUS ANOMALY & FRAUD DETECTION AI ---
 def check_and_alert_fraud(branch_id: int, telegram_application):
     conn = get_db_connection()
     try:
@@ -569,7 +564,6 @@ def db_initiate_inter_branch_transfer(product_name: str, qty: int, from_branch: 
         if not row or row[0] < qty:
             return f"⚠️ Stok produk '{product_name}' di cabang pengirim tidak mencukupi."
         
-        # Kurangi stok pengirim sementara & buat record transfer
         cur.execute("UPDATE products_enterprise SET stok = stok - %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (qty, product_name, from_branch))
         cur.execute("INSERT INTO inter_branch_transfers (product_name, qty, from_branch, to_branch, status) VALUES (%s, %s, %s, %s, 'PENDING_RECEIVE') RETURNING id;", 
                     (product_name.strip().title(), qty, from_branch, to_branch))
@@ -597,7 +591,6 @@ def db_confirm_inter_branch_transfer(transfer_id: int, to_branch: int):
         if status == 'COMPLETED':
             return False, "Transfer ini sudah dikonfirmasi sebelumnya."
         
-        # Tambahkan stok ke produk di cabang tujuan (jika belum ada, buat baru)
         cur.execute("SELECT id FROM products_enterprise WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (prod_name, to_branch))
         if not cur.fetchone():
             cur.execute("INSERT INTO products_enterprise (product_name, price, hpp, stok, branch_id) VALUES (%s, 50000, 30000, %s, %s);", (prod_name, qty, to_branch))
@@ -1458,7 +1451,6 @@ app_api = FastAPI(title="AZ.KO Enterprise API Bridge", version="14.1")
 
 @app_api.post("/telegram-webhook")
 async def telegram_webhook_endpoint(request: Request):
-    """Endpoint Webhook Telegram untuk menggantikan long-polling agar respons instan & stabil"""
     global telegram_app
     if not telegram_app:
         raise HTTPException(status_code=503, detail="Telegram application not initialized")
@@ -1508,7 +1500,6 @@ def run_fastapi_server():
 async def scheduled_background_tasks(app_context):
     sync_offline_queue_to_cloud()
     
-    # Automated Weekly Cloud Backup (Kirim Excel Pro ke Owner setiap Minggu Malam)
     if datetime.now().weekday() == 6: # Hari Minggu
         for admin_id in ADMIN_IDS:
             try:
@@ -1625,10 +1616,12 @@ async def test_role_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     args = context.args
     if not args:
-        await update.message.reply_text("⚠️ Gunakan format: `/test_role owner`, `/test_role manager`, `/test_role staff_gudang`, atau `/test_role cashier`", parse_mode="Markdown")
+        await update.message.reply_text("⚠️ Gunakan format: `/test_role staff_gudang 2` atau `/test_role owner 1`", parse_mode="Markdown")
         return
     
     simulated_role = args[0].lower()
+    simulated_branch = int(args[1]) if len(args) > 1 else 1
+    
     if simulated_role not in ['owner', 'manager', 'staff_gudang', 'cashier']:
         await update.message.reply_text("⚠️ Role tidak valid.")
         return
@@ -1636,13 +1629,13 @@ async def test_role_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     conn = get_db_connection()
     cur = conn.cursor()
     try:
-        cur.execute("UPDATE users SET role = %s WHERE telegram_id = %s;", (simulated_role, user_id))
+        cur.execute("UPDATE users SET role = %s, branch_id = %s WHERE telegram_id = %s;", (simulated_role, simulated_branch, user_id))
         conn.commit()
     finally:
         cur.close()
         release_db_connection(conn)
         
-    await update.message.reply_text(f"🧪 **Simulasi Role Berhasil Diubah!**\nPeran Anda saat ini: `{simulated_role.upper()}`.\nKetik /start untuk melihat menu.", parse_mode="Markdown")
+    await update.message.reply_text(f"🧪 **Simulasi Berhasil!**\n• Peran: `{simulated_role.upper()}`\n• Cabang ID: `{simulated_branch}`\nKetik /start untuk melihat menu.", parse_mode="Markdown")
 
 async def test_fraud_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
@@ -2220,15 +2213,12 @@ def main():
     logger.info("🚀 Enterprise ERP, POS & Webhook API Bridge (FastAPI) Berjalan di Background!")
     
     if WEBHOOK_URL:
-        # Menggunakan Webhook Telegram
         import requests
         webhook_endpoint = f"{WEBHOOK_URL.rstrip('/')}/telegram-webhook"
         requests.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/setWebhook?url={webhook_endpoint}")
         logger.info(f"✅ Telegram Webhook Berhasil Didaftarkan ke: {webhook_endpoint}")
-        # Jalankan app tanpa blocking polling karena ditangani FastAPI webhook endpoint
         telegram_app.run_webhook(listen="0.0.0.0", port=int(os.getenv("PORT", 8000)), url_path="telegram-webhook")
     else:
-        # Fallback ke Polling jika WEBHOOK_URL belum disetel di environment variables
         logger.info("✅ Bot AZ.KO Enterprise v14.1 Berjalan Menggunakan Polling!")
         telegram_app.run_polling()
 
