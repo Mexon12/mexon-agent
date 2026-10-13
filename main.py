@@ -295,7 +295,6 @@ def db_get_stock_forecasting(branch_id: int):
 
 # --- 8. AUTONOMOUS RESTOCKING & AUTO-PURCHASE ORDER ---
 def check_and_trigger_autonomous_restock(app_context):
-    """Agen otonom memindai stok kritis di semua cabang dan membuat draf PO otomatis."""
     conn = get_db_connection()
     cur = conn.cursor()
     try:
@@ -310,11 +309,10 @@ def check_and_trigger_autonomous_restock(app_context):
 
     for branch_id, product_name, stok in critical_items:
         branch_name = BRANCH_CACHE.get(branch_id, f"Cabang {branch_id}")
-        reorder_qty = 20 # Standar restock otonom
+        reorder_qty = 20
         est_cost = reorder_qty * 15000
         supplier = "Supplier Utama Korporat"
 
-        # Simpan ke pending approvals untuk konfirmasi Owner
         conn = get_db_connection()
         cur = conn.cursor()
         try:
@@ -1296,40 +1294,10 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.error(f"OCR ERROR: {e}")
         await update.message.reply_text(f"❌ Gagal memproses gambar nota: AI Lite Model Error.")
 
-async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Voice-to-Action Command: Menerima voice note, transkripsi dengan Gemini, dan eksekusi perintah."""
+async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYPE, full_text: str):
     user_id = update.effective_user.id
     if not check_rate_limit(user_id): return
 
-    await update.message.reply_text("🎙️ **Voice Intelligence**: Mendengarkan & memproses perintah suara Anda...")
-
-    try:
-        voice_file = await update.message.voice.get_file()
-        voice_bytes = await voice_file.download_as_bytearray()
-
-        audio_model = genai.GenerativeModel("gemini-3.5-flash-lite")
-        prompt = "Dengarkan audio perintah operasional bisnis ini. Ubah audio ini menjadi transkrip teks perintah operasional secara akurat dalam Bahasa Indonesia."
-        response = audio_model.generate_content([
-            prompt,
-            {"mime_type": "audio/ogg", "data": bytes(voice_bytes)}
-        ])
-        
-        transcribed_text = response.text.strip()
-        await update.message.reply_text(f"📝 *Transkrip Suara*: \"{transcribed_text}\"", parse_mode="Markdown")
-
-        # Inject transkrip ke fungsi handler pesan teks utama
-        update.message.text = transcribed_text
-        await handle_message(update, context)
-
-    except Exception as e:
-        logger.error(f"VOICE COMMAND ERROR: {e}")
-        await update.message.reply_text(f"❌ Gagal memproses perintah suara: {e}")
-
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    if not check_rate_limit(user_id): return
-
-    full_text = update.message.text
     user_text = full_text.lower()
     role, branch_id = get_user_context(user_id)
 
@@ -1526,7 +1494,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg, chart_path = db_get_sales_analytics(target_b_id)
         if chart_path and os.path.exists(chart_path):
             with open(chart_path, 'rb') as photo:
-                await query.message.reply_photo(photo=photo, caption=msg, parse_mode="Markdown")
+                await update.message.reply_photo(photo=photo, caption=msg, parse_mode="Markdown")
         else:
             await update.message.reply_text(msg)
         return
@@ -1539,13 +1507,41 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(consultant_reply)
         return
 
-    # Fallback CFO AI General Response
     try:
         model = genai.GenerativeModel("gemini-3.5-flash-lite")
         res = model.generate_content(f"Kamu adalah AZ.KO CFO Enterprise & Board Advisor. Jawab ringkas dan profesional. User: {full_text}")
         await update.message.reply_text(res.text)
     except Exception as e:
         await update.message.reply_text("Ketik /start untuk membuka menu utama.")
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await process_text_command(update, context, update.message.text)
+
+async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if not check_rate_limit(user_id): return
+
+    await update.message.reply_text("🎙️ **Voice Intelligence**: Mendengarkan & memproses perintah suara Anda...")
+
+    try:
+        voice_file = await update.message.voice.get_file()
+        voice_bytes = await voice_file.download_as_bytearray()
+
+        audio_model = genai.GenerativeModel("gemini-3.5-flash-lite")
+        prompt = "Dengarkan audio perintah operasional bisnis ini. Ubah audio ini menjadi transkrip teks perintah operasional secara akurat dalam Bahasa Indonesia."
+        response = audio_model.generate_content([
+            prompt,
+            {"mime_type": "audio/ogg", "data": bytes(voice_bytes)}
+        ])
+        
+        transcribed_text = response.text.strip()
+        await update.message.reply_text(f"📝 *Transkrip Suara*: \"{transcribed_text}\"", parse_mode="Markdown")
+
+        await process_text_command(update, context, transcribed_text)
+
+    except Exception as e:
+        logger.error(f"VOICE COMMAND ERROR: {e}")
+        await update.message.reply_text(f"❌ Gagal memproses perintah suara: {e}")
 
 # --- 15. MAIN RUNNER ---
 def main():
