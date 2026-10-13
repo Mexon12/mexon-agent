@@ -121,7 +121,6 @@ def log_offline_action(action_type: str, payload: dict):
         logger.error(f"Gagal mencatat antrean offline: {e}")
 
 def sync_offline_queue_to_cloud():
-    """Background worker untuk sinkronisasi antrean offline ke PostgreSQL saat online"""
     try:
         conn_sqlite = sqlite3.connect(LOCAL_DB_FILE)
         cur_sqlite = conn_sqlite.cursor()
@@ -267,7 +266,6 @@ def init_db():
         cur.execute("ALTER TABLE shifts ADD COLUMN IF NOT EXISTS expected_cash NUMERIC(12, 2) DEFAULT 0;")
         cur.execute("ALTER TABLE shifts ADD COLUMN IF NOT EXISTS discrepancy NUMERIC(12, 2) DEFAULT 0;")
 
-        # --- 1B. TABEL BARU: RETUR & REFUNDS ---
         cur.execute("""
             CREATE TABLE IF NOT EXISTS returns_refunds (
                 id SERIAL PRIMARY KEY,
@@ -281,7 +279,6 @@ def init_db():
             );
         """)
 
-        # --- 1C. TABEL BARU: ACCOUNTS RECEIVABLE (PIUTANG TEMPO B2B) ---
         cur.execute("""
             CREATE TABLE IF NOT EXISTS credit_ledger (
                 id SERIAL PRIMARY KEY,
@@ -291,6 +288,57 @@ def init_db():
                 due_date DATE,
                 status VARCHAR(20) DEFAULT 'UNPAID',
                 branch_id INTEGER DEFAULT 1,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+
+        # --- 1D. TABEL BARU ULTIMATE PRO ---
+        # 1. Multi-Currency Exchange Rates
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS currency_rates (
+                currency_code VARCHAR(10) PRIMARY KEY,
+                rate_to_idr NUMERIC(12, 2) NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+        cur.execute("INSERT INTO currency_rates (currency_code, rate_to_idr) VALUES ('USD', 16000.00) ON CONFLICT (currency_code) DO NOTHING;")
+        cur.execute("INSERT INTO currency_rates (currency_code, rate_to_idr) VALUES ('SGD', 12000.00) ON CONFLICT (currency_code) DO NOTHING;")
+
+        # 2. Vendor Portal & Invoices Matching
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS vendor_invoices (
+                id SERIAL PRIMARY KEY,
+                supplier_name VARCHAR(255) NOT NULL,
+                invoice_number VARCHAR(100) NOT NULL,
+                billed_amount NUMERIC(12, 2) NOT NULL,
+                matched_po_amount NUMERIC(12, 2) NOT NULL,
+                status VARCHAR(30) DEFAULT 'MATCHED',
+                branch_id INTEGER DEFAULT 1,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+
+        # 3. Customer Loyalty Memberships
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS customer_loyalty (
+                id SERIAL PRIMARY KEY,
+                customer_phone VARCHAR(50) UNIQUE NOT NULL,
+                customer_name VARCHAR(255) NOT NULL,
+                points INTEGER DEFAULT 0,
+                tier VARCHAR(20) DEFAULT 'BRONZE',
+                total_spend NUMERIC(12, 2) DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+
+        # 4. Immutable Forensics Audit Logs
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS immutable_forensics (
+                id SERIAL PRIMARY KEY,
+                actor_id BIGINT NOT NULL,
+                action_type VARCHAR(100) NOT NULL,
+                risk_score INTEGER DEFAULT 0,
+                details TEXT NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """)
@@ -313,13 +361,22 @@ def init_db():
         release_db_connection(conn)
     load_branch_cache()
 
-# --- 5. AUDIT TRAIL LOGGING ---
+# --- 5. AUDIT TRAIL & IMMUTABLE FORENSICS ---
 def log_audit_action(telegram_id: int, action: str, details: str, branch_id: int):
     conn = get_db_connection()
     cur = conn.cursor()
     try:
         cur.execute("INSERT INTO audit_logs (telegram_id, action, details, branch_id) VALUES (%s, %s, %s, %s);",
                     (telegram_id, action, details, branch_id))
+        
+        # Tambahan Immutable Forensics Risk Scoring
+        risk = 10
+        if "VOID" in action or "DISCREPANCY" in action or "DELETE" in action:
+            risk = 85
+        elif "PRICE" in action:
+            risk = 50
+        cur.execute("INSERT INTO immutable_forensics (actor_id, action_type, risk_score, details) VALUES (%s, %s, %s, %s);",
+                    (telegram_id, action, risk, details))
         conn.commit()
     except Exception as e:
         logger.error(f"Gagal mencatat audit log: {e}")
@@ -333,6 +390,7 @@ def check_and_alert_fraud(branch_id: int, telegram_application):
     try:
         df_void = pd.read_sql_query("SELECT COUNT(id) as jml FROM sales_transactions WHERE branch_id = %s AND status = 'VOIDED' AND created_at >= NOW() - INTERVAL '24 hours';", conn, params=(branch_id,))
         df_exp_large = pd.read_sql_query("SELECT description, amount FROM expenses WHERE branch_id = %s AND amount > 5000000 AND created_at >= NOW() - INTERVAL '24 hours';", conn, params=(branch_id,))
+        df_forensics = pd.read_sql_query("SELECT actor_id, action_type, risk_score, details FROM immutable_forensics WHERE risk_score >= 80 AND created_at >= NOW() - INTERVAL '24 hours';", conn)
     finally:
         release_db_connection(conn)
         
@@ -346,6 +404,10 @@ def check_and_alert_fraud(branch_id: int, telegram_application):
     if not df_exp_large.empty:
         for _, row in df_exp_large.iterrows():
             alerts.append(f"⚠️ **ANOMALY EXPENSE**: Pengeluaran besar mencurigakan sebesar Rp {row['amount']:,.0f} ({row['description']}) di {branch_name}!")
+
+    if not df_forensics.empty:
+        for _, row in df_forensics.iterrows():
+            alerts.append(f"🔒 **IMMUTABLE FORENSIC WARNING**: High-risk action oleh User {row['actor_id']} (`{row['action_type']}`) - Risk Score: {row['risk_score']}%")
             
     return alerts
 
@@ -448,7 +510,84 @@ def check_and_trigger_autonomous_restock(app_context):
             cur.close()
             release_db_connection(conn)
 
-# --- 9. NEW ADVANCED ENTERPRISE FEATURES ---
+# --- 9. NEW ULTIMATE PRO FEATURES ---
+
+# A. Multi-Currency Converter
+def db_convert_currency(amount: float, from_curr: str) -> str:
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT rate_to_idr FROM currency_rates WHERE currency_code = %s;", (from_curr.upper(),))
+        row = cur.fetchone()
+        if not row:
+            return f"⚠️ Mata uang '{from_curr}' belum terdaftar di sistem."
+        rate = float(row[0])
+        converted = amount * rate
+        return f"💱 **KONVERSI MATA UANG**\n• {amount:,.2f} {from_curr.upper()} = **Rp {converted:,.2f} IDR** (Kurs: {rate:,.0f})"
+    except Exception as e:
+        return f"❌ Gagal konversi: {e}"
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+# B. Vendor Portal & Invoice Matching
+def db_match_vendor_invoice(supplier: str, inv_no: str, billed_amt: float, branch_id: int):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT COALESCE(SUM(total_cost), 0) FROM purchases WHERE LOWER(supplier_name) = LOWER(%s) AND branch_id = %s;", (supplier, branch_id))
+        po_total = float(cur.fetchone()[0])
+        
+        status = "MATCHED (Sempurna)"
+        if billed_amt > po_total:
+            status = "DISCREPANCY (Tagihan Lebih Tinggi dari PO!)"
+        elif billed_amt < po_total:
+            status = "DISCREPANCY (Tagihan Lebih Rendah dari PO)"
+            
+        cur.execute("INSERT INTO vendor_invoices (supplier_name, invoice_number, billed_amount, matched_po_amount, status, branch_id) VALUES (%s, %s, %s, %s, %s, %s);",
+                    (supplier.strip().title(), inv_no, billed_amt, po_total, status, branch_id))
+        conn.commit()
+        return f"🧾 **VENDOR INVOICE MATCHING**\n• Supplier: {supplier}\n• No Nota: {inv_no}\n• Tagihan: Rp {billed_amt:,.0f}\n• Tercatat PO: Rp {po_total:,.0f}\n• Status: `{status}`"
+    except Exception as e:
+        return f"❌ Gagal mencocokkan invoice: {e}"
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+# C. Customer Loyalty & Membership Tier AI
+def db_manage_loyalty(action: str, phone: str, name: str, spend_amount: float = 0):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        if action.upper() == "REGISTER":
+            cur.execute("INSERT INTO customer_loyalty (customer_phone, customer_name, points, tier, total_spend) VALUES (%s, %s, 0, 'BRONZE', 0) ON CONFLICT (customer_phone) DO NOTHING;", (phone, name.strip().title()))
+            conn.commit()
+            return f"⭐ **MEMBER LOYALTY TERDAFTAR**\n• Nama: {name}\n• Telp: {phone}\n• Tier: `BRONZE`"
+        elif action.upper() == "ADD_SPEND":
+            cur.execute("SELECT points, total_spend, tier FROM customer_loyalty WHERE customer_phone = %s;", (phone,))
+            row = cur.fetchone()
+            if not row:
+                cur.execute("INSERT INTO customer_loyalty (customer_phone, customer_name, points, tier, total_spend) VALUES (%s, 'Member', %s, 'BRONZE', %s);", (phone, int(spend_amount / 10000), spend_amount))
+                conn.commit()
+                return f"⭐ Member baru otomatis terdaftar & poin ditambahkan."
+            pts, spend, tier = row
+            new_spend = float(spend) + spend_amount
+            earned_pts = int(spend_amount / 10000)
+            new_pts = int(pts) + earned_pts
+            
+            new_tier = "BRONZE"
+            if new_spend >= 5000000: new_tier = "GOLD"
+            elif new_spend >= 2000000: new_tier = "SILVER"
+            
+            cur.execute("UPDATE customer_loyalty SET points = %s, total_spend = %s, tier = %s WHERE customer_phone = %s;", (new_pts, new_spend, new_tier, phone))
+            conn.commit()
+            return f"⭐ **LOYALTY UPDATE**\n• Poin Bertambah: `+{earned_pts} poin` (Total: {new_pts})\n• Total Belanja: Rp {new_spend:,.0f}\n• Tier Saat Ini: `{new_tier}`"
+        return "⚠️ Aksi loyalty tidak valid."
+    except Exception as e:
+        return f"❌ Gagal proses loyalty: {e}"
+    finally:
+        cur.close()
+        release_db_connection(conn)
 
 def db_get_tax_compliance_report(branch_id: int):
     conn = get_db_connection()
@@ -817,7 +956,6 @@ def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False):
             summary_msg += "\n\n" + "\n".join(low_stock_alerts)
         return summary_msg
     except Exception as e:
-        # --- FITUR 1: OFFLINE-FIRST QUEUE FALLBACK ---
         logger.warning(f"Koneksi cloud gagal ({e}), menyimpan transaksi ke offline queue lokal...")
         for item in cart_items:
             p_name, qty, price, hpp = item["product_name"], item["qty"], item["price"], item["hpp"]
@@ -856,7 +994,6 @@ def db_add_purchase(telegram_id: int, branch_id: int, supplier_name: str, produc
         cur.close()
         release_db_connection(conn)
 
-# --- FITUR 2: MANAJEMEN RETUR & PEMBATALAN STOK PARSIAL ---
 def db_process_return(telegram_id: int, branch_id: int, sale_id: int, qty_to_return: int, reason: str):
     conn = get_db_connection()
     cur = conn.cursor()
@@ -873,9 +1010,7 @@ def db_process_return(telegram_id: int, branch_id: int, sale_id: int, qty_to_ret
         unit_price = float(total_rev) / original_qty
         refund_amt = unit_price * qty_to_return
 
-        # Kembalikan stok
         cur.execute("UPDATE products_enterprise SET stok = stok + %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (qty_to_return, prod_name, branch_id))
-        # Catat ke tabel returns
         cur.execute("INSERT INTO returns_refunds (sale_id, product_name, qty_returned, refund_amount, reason, branch_id) VALUES (%s, %s, %s, %s, %s, %s);",
                     (sale_id, prod_name, qty_to_return, refund_amt, reason, branch_id))
         conn.commit()
@@ -887,7 +1022,6 @@ def db_process_return(telegram_id: int, branch_id: int, sale_id: int, qty_to_ret
         cur.close()
         release_db_connection(conn)
 
-# --- FITUR 4: ACCOUNTS RECEIVABLE / B2B CREDIT LEDGER ---
 def db_manage_credit_ledger(action: str, branch_id: int, customer_name: str, amount: float, due_days: int = 30):
     conn = get_db_connection()
     cur = conn.cursor()
@@ -925,7 +1059,6 @@ def db_manage_credit_ledger(action: str, branch_id: int, customer_name: str, amo
         cur.close()
         release_db_connection(conn)
 
-# --- ADVANCED SHIFT & CASH DRAWER RECONCILIATION ---
 def db_manage_shift_advanced(telegram_id: int, branch_id: int, action: str, physical_cash: float = 0):
     conn = get_db_connection()
     cur = conn.cursor()
@@ -1032,7 +1165,6 @@ def execute_approved_expense(approval_id: int):
             cur.execute("INSERT INTO expenses (telegram_id, invoice_no, description, amount, branch_id) VALUES (%s, '-', %s, %s, %s);", (tg_id, desc, amount, branch_id))
             conn.commit()
         except Exception:
-            # Fallback offline
             log_offline_action("EXPENSE", {"telegram_id": tg_id, "description": desc, "amount": amount, "branch_id": branch_id})
 
         cur.execute("UPDATE pending_approvals SET status = 'APPROVED' WHERE id = %s;", (approval_id,))
@@ -1216,7 +1348,7 @@ def db_process_ocr_expense(telegram_id: int, branch_id: int, invoice_no: str, de
         release_db_connection(conn)
 
 # --- 12. FASTAPI ERP & POS WEBHOOK BRIDGE ---
-app_api = FastAPI(title="AZ.KO Enterprise API Bridge", version="3.0")
+app_api = FastAPI(title="AZ.KO Enterprise API Bridge", version="3.5")
 
 @app_api.post("/api/v1/sync-transaction")
 def sync_external_pos_transaction(data: dict, x_api_key: str = Header(None)):
@@ -1300,9 +1432,10 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         access_info = (
             "👑 **AKSES & PERINTAH OWNER:**\n"
             "• Master Konsolidasi Cabang\n"
-            "• Pelacakan Piutang (`piutang list`, `piutang bayar [nama] [jumlah]`)\n"
-            "• Keamanan PIN Shift (`set pin [nomor_pin]`)\n"
-            "• Approval pengeluaran & Konsultasi AI CFO."
+            "• Konversi Mata Uang (`konversi 150 usd`)\n"
+            "• Vendor Invoice Matching (`match vendor [nama] [no_nota] [jumlah]`)\n"
+            "• Loyalty Member (`member daftar [no_hp] [nama]`)\n"
+            "• Keamanan PIN Shift & Immutable Forensics."
         )
     elif role == 'manager':
         keyboard = [
@@ -1314,8 +1447,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         access_info = (
             "👔 **AKSES & PERINTAH MANAGER:**\n"
             "• Laporan keuangan & analitik cabang\n"
-            "• Manajemen retur barang (`retur [id_transaksi] [qty] [alasan]`)\n"
-            "• Manajemen piutang pelanggan B2B\n"
+            "• Manajemen retur barang & piutang B2B\n"
+            "• Pendaftaran member loyalty & validasi vendor invoice\n"
             "• Buka/tutup shift kasir dengan verifikasi PIN."
         )
     elif role == 'staff_gudang':
@@ -1336,16 +1469,16 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         access_info = (
             "🛒 **AKSES & PERINTAH KASIR:**\n"
             "• Menambah produk ke keranjang belanja & Checkout (Offline-First Ready)\n"
-            "• Buka shift dengan PIN (`buka shift [kas_awal] pin [PIN]`)\n"
-            "• Tutup shift dengan PIN (`tutup shift [kas_fisik] pin [PIN]`)\n"
+            "• Tambah belanja ke loyalty member (`member belanja [no_hp] [jumlah]`)\n"
+            "• Buka/tutup shift dengan PIN (`buka shift [kas_awal] pin [PIN]`)\n"
             "• Retur barang (`retur [id] [qty] [alasan]`)."
         )
         
     await update.message.reply_text(
-        f"🤖 **AZ.KO Enterprise Suite (v13.0.0 Pro)**\n"
+        f"🤖 **AZ.KO Enterprise Suite (v13.5.0 Ultimate Pro)**\n"
         f"• Peran Anda: `{role.upper()}` | Cabang: ID `{branch_id}`\n\n"
         f"{access_info}\n\n"
-        f"💡 *Fitur Baru: Offline Queue, Retur Parsial, PIN Shift Security, & Piutang B2B Ledger.*\n"
+        f"💡 *Fitur Baru Ultimate: Multi-Currency, Vendor Invoice Matching, Customer Loyalty, & Immutable Forensics.*\n"
         f"Silakan pilih menu di bawah atau ketik perintah teks bebas:", 
         reply_markup=InlineKeyboardMarkup(keyboard), 
         parse_mode="Markdown"
@@ -1517,7 +1650,68 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
     user_text = full_text.lower()
     role, branch_id = get_user_context(user_id)
 
-    # --- FITUR 3: OTOMASI KEAMANAN PIN SHIFT ---
+    # --- ULTIMATE PRO FEATURE 1: MULTI-CURRENCY CONVERTER ---
+    if user_text.startswith("konversi"):
+        try:
+            match = re.search(r'konversi\s+(\d+(?:[.,]\d+)?)\s+([a-z]+)', user_text)
+            if match:
+                amount = float(match.group(1).replace(',', '.'))
+                curr = match.group(2)
+                msg = db_convert_currency(amount, curr)
+                await update.message.reply_text(msg[:4000], parse_mode="Markdown")
+                return
+        except Exception:
+            pass
+        await update.message.reply_text("⚠️ Format konversi salah. Contoh: `konversi 150 usd` atau `konversi 500 sgd`", parse_mode="Markdown")
+        return
+
+    # --- ULTIMATE PRO FEATURE 2: VENDOR INVOICE MATCHING ---
+    if user_text.startswith("match vendor"):
+        try:
+            parts = full_text.split()
+            # Contoh: match vendor SupplierA INV-001 5000000
+            if len(parts) >= 5:
+                supplier = parts[2]
+                inv_no = parts[3]
+                billed_amt = float(parts[4].replace('.', '').replace(',', ''))
+                msg = db_match_vendor_invoice(supplier, inv_no, billed_amt, branch_id)
+                await update.message.reply_text(msg[:4000], parse_mode="Markdown")
+                return
+        except Exception:
+            pass
+        await update.message.reply_text("⚠️ Format match vendor salah. Contoh: `match vendor SupplierUtama INV-01 1500000`", parse_mode="Markdown")
+        return
+
+    # --- ULTIMATE PRO FEATURE 3: CUSTOMER LOYALTY ---
+    if user_text.startswith("member"):
+        if "daftar" in user_text:
+            try:
+                # Contoh: member daftar 08123456789 Budi Santoso
+                match = re.search(r'member daftar\s+([0-9+]+)\s+(.+)', full_text, flags=re.IGNORECASE)
+                if match:
+                    phone = match.group(1)
+                    name = match.group(2)
+                    msg = db_manage_loyalty("REGISTER", phone, name)
+                    await update.message.reply_text(msg[:4000], parse_mode="Markdown")
+                    return
+            except: pass
+            await update.message.reply_text("⚠️ Format daftar member salah. Contoh: `member daftar 08123456789 Budi`", parse_mode="Markdown")
+            return
+        elif "belanja" in user_text:
+            try:
+                nums = re.findall(r'\d+', user_text)
+                match_phone = re.search(r'([0-9+]{10,})', full_text)
+                if match_phone and nums:
+                    phone = match_phone.group(1)
+                    spend = float(nums[-1])
+                    msg = db_manage_loyalty("ADD_SPEND", phone, "", spend)
+                    await update.message.reply_text(msg[:4000], parse_mode="Markdown")
+                    return
+            except: pass
+            await update.message.reply_text("⚠️ Format belanja member salah. Contoh: `member belanja 08123456789 250000`", parse_mode="Markdown")
+            return
+
+    # --- PIN SHIFT SECURITY ---
     if user_text.startswith("set pin"):
         try:
             match = re.search(r'set pin\s+(\d+)', user_text)
@@ -1529,6 +1723,7 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
                 conn.commit()
                 cur.close()
                 release_db_connection(conn)
+                log_audit_action(user_id, "SET_PIN", f"Update security PIN shift", branch_id)
                 await update.message.reply_text(f"✅ PIN Shift Anda berhasil diperbarui menjadi: `{new_pin}`", parse_mode="Markdown")
             else:
                 await update.message.reply_text("⚠️ Format salah. Contoh: `set pin 5678`", parse_mode="Markdown")
@@ -1566,6 +1761,7 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
                     conn.commit()
                     cur.close()
                     release_db_connection(conn)
+                    log_audit_action(user_id, "REMOVE_USER", f"Hapus user {target_id}", branch_id)
                     await update.message.reply_text(f"✅ User ID `{target_id}` dihapus.", parse_mode="Markdown")
             except Exception as e:
                 await update.message.reply_text(f"❌ Error: {e}")
@@ -1573,7 +1769,6 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
             await update.message.reply_text("⛔ Hanya Owner.")
         return
 
-    # --- FITUR 4: ACCOUNTS RECEIVABLE / PIUTANG B2B ---
     if user_text.startswith("piutang"):
         if "list" in user_text:
             await update.message.reply_text(db_manage_credit_ledger("LIST", branch_id, "", 0)[:4000], parse_mode="Markdown")
@@ -1601,7 +1796,6 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
                 await update.message.reply_text("⚠️ Format piutang bayar salah. Contoh: `piutang bayar PT Maju Jaya 500000`", parse_mode="Markdown")
                 return
 
-    # --- FITUR 2: RETUR & REFUNDS PARSIAL ---
     if user_text.startswith("retur"):
         try:
             nums = re.findall(r'\d+', user_text)
@@ -1626,7 +1820,6 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         await update.message.reply_text(db_void_last_sale_direct(user_id, branch_id)[:4000], parse_mode="Markdown")
         return
 
-    # --- PENERAPAN PIN PADA BUKA/TUTUP SHIFT ---
     if "buka shift" in user_text:
         match_pin = re.search(r'pin\s+(\d+)', user_text)
         entered_pin = match_pin.group(1) if match_pin else '1234'
@@ -1860,7 +2053,7 @@ def main():
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise v13.0.0 Pro Berjalan!")
+    logger.info("✅ Bot AZ.KO Enterprise v13.5.0 Ultimate Pro Berjalan!")
     app.run_polling()
 
 if __name__ == "__main__":
