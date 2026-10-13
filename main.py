@@ -2021,7 +2021,7 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         msg, chart_path = await asyncio.to_thread(db_get_sales_analytics, target_b_id)
         if chart_path and os.path.exists(chart_path):
             with open(chart_path, 'rb') as photo:
-                await update.message.reply_photo(photo=photo, caption=msg[:1024], parse_mode="Markdown")
+                await query.message.reply_photo(photo=photo, caption=msg[:1024], parse_mode="Markdown")
             os.remove(chart_path)
         else:
             await update.message.reply_text(msg[:4000])
@@ -2097,5 +2097,5 @@ def main():
     logger.info("✅ Bot AZ.KO Enterprise v14.0 Ultimate Pro Berjalan!")
     app.run_polling()
 
-if __name__ == "main__":
+if __name__ == "__main__":
     main()
