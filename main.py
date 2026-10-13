@@ -292,7 +292,6 @@ def init_db():
             );
         """)
 
-        # --- 1D. TABEL BARU ULTIMATE PRO ---
         # 1. Multi-Currency Exchange Rates
         cur.execute("""
             CREATE TABLE IF NOT EXISTS currency_rates (
@@ -304,7 +303,7 @@ def init_db():
         cur.execute("INSERT INTO currency_rates (currency_code, rate_to_idr) VALUES ('USD', 16000.00) ON CONFLICT (currency_code) DO NOTHING;")
         cur.execute("INSERT INTO currency_rates (currency_code, rate_to_idr) VALUES ('SGD', 12000.00) ON CONFLICT (currency_code) DO NOTHING;")
 
-        # 2. Vendor Portal & Invoices Matching
+        # 2. Vendor Portal & Invoices Matching (Fixed VARCHAR(100) length for status)
         cur.execute("""
             CREATE TABLE IF NOT EXISTS vendor_invoices (
                 id SERIAL PRIMARY KEY,
@@ -312,11 +311,12 @@ def init_db():
                 invoice_number VARCHAR(100) NOT NULL,
                 billed_amount NUMERIC(12, 2) NOT NULL,
                 matched_po_amount NUMERIC(12, 2) NOT NULL,
-                status VARCHAR(30) DEFAULT 'MATCHED',
+                status VARCHAR(100) DEFAULT 'MATCHED',
                 branch_id INTEGER DEFAULT 1,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """)
+        cur.execute("ALTER TABLE vendor_invoices ALTER COLUMN status TYPE VARCHAR(100);")
 
         # 3. Customer Loyalty Memberships
         cur.execute("""
@@ -369,7 +369,6 @@ def log_audit_action(telegram_id: int, action: str, details: str, branch_id: int
         cur.execute("INSERT INTO audit_logs (telegram_id, action, details, branch_id) VALUES (%s, %s, %s, %s);",
                     (telegram_id, action, details, branch_id))
         
-        # Tambahan Immutable Forensics Risk Scoring
         risk = 10
         if "VOID" in action or "DISCREPANCY" in action or "DELETE" in action:
             risk = 85
@@ -510,9 +509,8 @@ def check_and_trigger_autonomous_restock(app_context):
             cur.close()
             release_db_connection(conn)
 
-# --- 9. NEW ULTIMATE PRO FEATURES ---
+# --- 9. ULTIMATE PRO FEATURES ---
 
-# A. Multi-Currency Converter
 def db_convert_currency(amount: float, from_curr: str) -> str:
     conn = get_db_connection()
     cur = conn.cursor()
@@ -530,7 +528,6 @@ def db_convert_currency(amount: float, from_curr: str) -> str:
         cur.close()
         release_db_connection(conn)
 
-# B. Vendor Portal & Invoice Matching
 def db_match_vendor_invoice(supplier: str, inv_no: str, billed_amt: float, branch_id: int):
     conn = get_db_connection()
     cur = conn.cursor()
@@ -554,7 +551,6 @@ def db_match_vendor_invoice(supplier: str, inv_no: str, billed_amt: float, branc
         cur.close()
         release_db_connection(conn)
 
-# C. Customer Loyalty & Membership Tier AI
 def db_manage_loyalty(action: str, phone: str, name: str, spend_amount: float = 0):
     conn = get_db_connection()
     cur = conn.cursor()
@@ -1475,7 +1471,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         
     await update.message.reply_text(
-        f"🤖 **AZ.KO Enterprise Suite (v13.5.0 Ultimate Pro)**\n"
+        f"🤖 **AZ.KO Enterprise Suite (v13.5.1 Ultimate Pro)**\n"
         f"• Peran Anda: `{role.upper()}` | Cabang: ID `{branch_id}`\n\n"
         f"{access_info}\n\n"
         f"💡 *Fitur Baru Ultimate: Multi-Currency, Vendor Invoice Matching, Customer Loyalty, & Immutable Forensics.*\n"
@@ -1650,7 +1646,6 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
     user_text = full_text.lower()
     role, branch_id = get_user_context(user_id)
 
-    # --- ULTIMATE PRO FEATURE 1: MULTI-CURRENCY CONVERTER ---
     if user_text.startswith("konversi"):
         try:
             match = re.search(r'konversi\s+(\d+(?:[.,]\d+)?)\s+([a-z]+)', user_text)
@@ -1665,11 +1660,9 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         await update.message.reply_text("⚠️ Format konversi salah. Contoh: `konversi 150 usd` atau `konversi 500 sgd`", parse_mode="Markdown")
         return
 
-    # --- ULTIMATE PRO FEATURE 2: VENDOR INVOICE MATCHING ---
     if user_text.startswith("match vendor"):
         try:
             parts = full_text.split()
-            # Contoh: match vendor SupplierA INV-001 5000000
             if len(parts) >= 5:
                 supplier = parts[2]
                 inv_no = parts[3]
@@ -1682,11 +1675,9 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         await update.message.reply_text("⚠️ Format match vendor salah. Contoh: `match vendor SupplierUtama INV-01 1500000`", parse_mode="Markdown")
         return
 
-    # --- ULTIMATE PRO FEATURE 3: CUSTOMER LOYALTY ---
     if user_text.startswith("member"):
         if "daftar" in user_text:
             try:
-                # Contoh: member daftar 08123456789 Budi Santoso
                 match = re.search(r'member daftar\s+([0-9+]+)\s+(.+)', full_text, flags=re.IGNORECASE)
                 if match:
                     phone = match.group(1)
@@ -1711,7 +1702,6 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
             await update.message.reply_text("⚠️ Format belanja member salah. Contoh: `member belanja 08123456789 250000`", parse_mode="Markdown")
             return
 
-    # --- PIN SHIFT SECURITY ---
     if user_text.startswith("set pin"):
         try:
             match = re.search(r'set pin\s+(\d+)', user_text)
@@ -1921,7 +1911,6 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
                 return
         except: pass
 
-    # --- AI INTENT NLU PARSING ---
     nlu_res = parse_intent_with_ai(full_text)
     intent = nlu_res.get("intent", "OTHER")
     branch_hint = nlu_res.get("branch_hint", None)
@@ -1979,7 +1968,7 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         msg, chart_path = db_get_sales_analytics(target_b_id)
         if chart_path and os.path.exists(chart_path):
             with open(chart_path, 'rb') as photo:
-                await update.message.reply_photo(photo=photo, caption=msg[:1024], parse_mode="Markdown")
+                await query.message.reply_photo(photo=photo, caption=msg[:1024], parse_mode="Markdown")
         else:
             await update.message.reply_text(msg[:4000])
         return
@@ -2053,7 +2042,7 @@ def main():
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise v13.5.0 Ultimate Pro Berjalan!")
+    logger.info("✅ Bot AZ.KO Enterprise v13.5.1 Ultimate Pro Berjalan!")
     app.run_polling()
 
 if __name__ == "__main__":
