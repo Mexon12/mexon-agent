@@ -205,6 +205,8 @@ def init_db():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """)
+        cur.execute("ALTER TABLE shifts ADD COLUMN IF NOT EXISTS expected_cash NUMERIC(12, 2) DEFAULT 0;")
+        cur.execute("ALTER TABLE shifts ADD COLUMN IF NOT EXISTS discrepancy NUMERIC(12, 2) DEFAULT 0;")
 
         cur.execute("""
             CREATE TABLE IF NOT EXISTS pending_approvals (
@@ -1153,7 +1155,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         
     await update.message.reply_text(
-        f"🤖 **AZ.KO Enterprise Suite (v12.9.5)**\n"
+        f"🤖 **AZ.KO Enterprise Suite (v12.9.6)**\n"
         f"• Peran Anda: `{role.upper()}` | Cabang: ID `{branch_id}`\n\n"
         f"{access_info}\n\n"
         f"💡 *Tips: Anda juga bisa mengirim Voice Note perintah operasional!*\n"
@@ -1469,7 +1471,6 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         physical_cash = float(nums[0]) if nums else 0.0
         
         response_msg = db_manage_shift_advanced(user_id, branch_id, "CLOSE", physical_cash)
-        # Dikirim tanpa parse_mode Markdown agar aman dari error format simbol
         await update.message.reply_text(response_msg[:4000])
         return
 
@@ -1686,7 +1687,7 @@ def main():
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise v12.9.5 Berjalan!")
+    logger.info("✅ Bot AZ.KO Enterprise v12.9.6 Berjalan!")
     app.run_polling()
 
 if __name__ == "__main__":
