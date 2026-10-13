@@ -1747,13 +1747,13 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
             await update.message.reply_text("⚠️ Format belanja member salah. Contoh: `member belanja 08123456789 250000`", parse_mode="Markdown")
             return
 
-    # PERBAIKAN ERROR BCRYPT 72 BYTES LIMIT
+    # PERBAIKAN TOTAL: MENGAMANKAN BCRYPT MAX 72 BYTES DAN MENDUKUNG PIN ANGKA/HURUF
     if user_text.startswith("set pin"):
         try:
-            match = re.search(r'set pin\s+(\d+)', user_text)
+            match = re.search(r'set pin\s+(.+)', user_text)
             if match:
-                new_pin = match.group(1)
-                safe_pin = new_pin[:72] # Batasi max 72 karakter
+                new_pin = match.group(1).strip()
+                safe_pin = new_pin[:72] # Potong aman maksimal 72 karakter
                 hashed_pin = pwd_context.hash(safe_pin) 
                 
                 conn = get_db_connection()
