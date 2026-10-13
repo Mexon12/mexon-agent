@@ -1046,7 +1046,7 @@ async def send_daily_digest(app_context):
                 if fraud_alerts:
                     digest_msg += "\n".join(fraud_alerts) + "\n"
                     
-            await app_context.bot.send_message(chat_id=admin_id, text=digest_msg, parse_mode="Markdown")
+            await app_context.bot.send_message(chat_id=admin_id, text=digest_msg[:4000], parse_mode="Markdown")
         except Exception as e:
             logger.error(f"Gagal mengirim daily digest ke {admin_id}: {e}")
 
@@ -1115,7 +1115,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         
     await update.message.reply_text(
-        f"🤖 **AZ.KO Enterprise Suite (v12.9.0)**\n"
+        f"🤖 **AZ.KO Enterprise Suite (v12.9.1)**\n"
         f"• Peran Anda: `{role.upper()}` | Cabang: ID `{branch_id}`\n\n"
         f"{access_info}\n\n"
         f"💡 *Tips: Anda juga bisa mengirim Voice Note perintah operasional!*\n"
@@ -1194,9 +1194,9 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
         msg, chart_path = db_get_sales_analytics(branch_id)
         if chart_path and os.path.exists(chart_path):
             with open(chart_path, 'rb') as photo:
-                await query.message.reply_photo(photo=photo, caption=msg, parse_mode="Markdown")
+                await query.message.reply_photo(photo=photo, caption=msg[:1024], parse_mode="Markdown")
         else:
-            await query.message.reply_text(msg)
+            await query.message.reply_text(msg[:4000])
     elif data == "menu_stock":
         conn = get_db_connection()
         try:
@@ -1207,21 +1207,21 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
             cur.close()
             release_db_connection(conn)
         res = f"📦 **STOK (Cabang {branch_id}):**\n\n" + "".join([f"• {r[0]}: {r[1]} unit (Rp {float(r[2]):,.0f})\n" for r in rows]) if rows else "Stok kosong."
-        await query.message.reply_text(res, parse_mode="Markdown")
+        await query.message.reply_text(res[:4000], parse_mode="Markdown")
     elif data == "menu_cashflow":
-        await query.message.reply_text(db_get_predictive_cashflow(branch_id), parse_mode="Markdown")
+        await query.message.reply_text(db_get_predictive_cashflow(branch_id)[:4000], parse_mode="Markdown")
     elif data == "menu_scorecard":
         if role == 'staff_gudang':
             await query.message.reply_text("⛔ Akses ditolak.")
             return
-        await query.message.reply_text(db_get_staff_scorecard(branch_id), parse_mode="Markdown")
+        await query.message.reply_text(db_get_staff_scorecard(branch_id)[:4000], parse_mode="Markdown")
     elif data == "menu_tax":
         if role == 'staff_gudang':
             await query.message.reply_text("⛔ Akses ditolak.")
             return
-        await query.message.reply_text(db_get_tax_compliance_report(branch_id), parse_mode="Markdown")
+        await query.message.reply_text(db_get_tax_compliance_report(branch_id)[:4000], parse_mode="Markdown")
     elif data == "menu_balancing":
-        await query.message.reply_text(db_get_stock_balancing_recommendation(), parse_mode="Markdown")
+        await query.message.reply_text(db_get_stock_balancing_recommendation()[:4000], parse_mode="Markdown")
     elif data == "menu_excel":
         if role == 'staff_gudang':
             await query.message.reply_text("⛔ Akses ditolak.")
@@ -1236,11 +1236,11 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
         audio, text = db_generate_gtts_audio(branch_id)
         if os.path.exists(audio):
             with open(audio, 'rb') as voice:
-                await query.message.reply_voice(voice=voice, caption=f"🎙️ {text}")
+                await query.message.reply_voice(voice=voice, caption=f"🎙️ {text[:1024]}")
             os.remove(audio)
     elif data == "menu_master":
         if role == 'owner':
-            await query.message.reply_text(db_get_master_consolidation(), parse_mode="Markdown")
+            await query.message.reply_text(db_get_master_consolidation()[:4000], parse_mode="Markdown")
         else:
             await query.message.reply_text("⛔ Hanya Owner yang dapat mengakses Master Konsolidasi.")
 
@@ -1252,7 +1252,7 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
     if parts[0] == "app":
         approval_id = int(parts[2])
         success, msg = execute_approved_expense(approval_id)
-        await query.edit_message_text(text=f"✅ **DISETUJUI**\n{msg}")
+        await query.edit_message_text(text=f"✅ **DISETUJUI**\n{msg[:4000]}")
     elif parts[0] == "rej":
         approval_id = int(parts[2])
         conn = get_db_connection()
@@ -1289,7 +1289,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         data = json.loads(match.group(1).strip() if match else response.text.strip())
 
         msg = db_process_ocr_expense(user_id, branch_id, str(data.get("invoice_no", "-")), data.get("description", "Nota"), float(data.get("amount", 0)))
-        await update.message.reply_text(msg, parse_mode="Markdown")
+        await update.message.reply_text(msg[:4000], parse_mode="Markdown")
     except Exception as e:
         logger.error(f"OCR ERROR: {e}")
         await update.message.reply_text(f"❌ Gagal memproses gambar nota: AI Lite Model Error.")
@@ -1310,7 +1310,7 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
                     new_role = match.group(2).lower()
                     b_id = int(match.group(3))
                     msg = db_set_user_role_branch(user_id, target_id, new_role, b_id)
-                    await update.message.reply_text(msg, parse_mode="Markdown")
+                    await update.message.reply_text(msg[:4000], parse_mode="Markdown")
                 else:
                     await update.message.reply_text("⚠️ Format salah. Contoh: `set role 11223344 staff_gudang 2`", parse_mode="Markdown")
             except Exception as e:
@@ -1348,17 +1348,17 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     if "batalkan" in user_text or "void" in user_text:
-        await update.message.reply_text(db_void_last_sale_direct(user_id, branch_id), parse_mode="Markdown")
+        await update.message.reply_text(db_void_last_sale_direct(user_id, branch_id)[:4000], parse_mode="Markdown")
         return
 
     if "buka shift" in user_text:
         nums = re.findall(r'\d+', user_text.replace('.', '').replace(',', ''))
-        await update.message.reply_text(db_manage_shift(user_id, branch_id, "OPEN", float(nums[0]) if nums else 0), parse_mode="Markdown")
+        await update.message.reply_text(db_manage_shift(user_id, branch_id, "OPEN", float(nums[0]) if nums else 0)[:4000], parse_mode="Markdown")
         return
 
     if "tutup shift" in user_text:
         nums = re.findall(r'\d+', user_text.replace('.', '').replace(',', ''))
-        await update.message.reply_text(db_manage_shift(user_id, branch_id, "CLOSE", float(nums[0]) if nums else 0), parse_mode="Markdown")
+        await update.message.reply_text(db_manage_shift(user_id, branch_id, "CLOSE", float(nums[0]) if nums else 0)[:4000], parse_mode="Markdown")
         return
 
     if "tambah produk" in user_text or "buat produk" in user_text:
@@ -1370,7 +1370,7 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
             price, hpp, stok = nums[-3], nums[-2], int(nums[-1])
             match = re.search(r'(?:tambah|buat)\s+produk\s+(.*?)(?=\s+dengan|\s+harga|$)', full_text, flags=re.IGNORECASE)
             name = match.group(1).strip().title() if match else "Produk"
-            await update.message.reply_text(db_add_product(user_id, branch_id, name, price, hpp, stok), parse_mode="Markdown")
+            await update.message.reply_text(db_add_product(user_id, branch_id, name, price, hpp, stok)[:4000], parse_mode="Markdown")
             return
         except: pass
 
@@ -1383,7 +1383,7 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
                     qty = int(nums[0]) if nums else 1
                     msgs.append(cart_add_item_smart(user_id, branch_id, line, qty))
             if msgs:
-                await update.message.reply_text("\n".join(msgs), parse_mode="Markdown")
+                await update.message.reply_text("\n".join(msgs)[:4000], parse_mode="Markdown")
                 return
         except Exception as e:
             await update.message.reply_text(f"❌ Error keranjang: {e}")
@@ -1391,7 +1391,7 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
 
     if "checkout" in user_text or "bayar keranjang" in user_text:
         use_tax = "pajak" in user_text or "ppn" in user_text
-        await update.message.reply_text(cart_checkout(user_id, branch_id, use_tax=use_tax), parse_mode="Markdown")
+        await update.message.reply_text(cart_checkout(user_id, branch_id, use_tax=use_tax)[:4000], parse_mode="Markdown")
         return
 
     if "pembelian" in user_text or "supplier" in user_text:
@@ -1400,7 +1400,7 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
             cost, qty = float(nums[-1]), (float(nums[-2]) if len(nums) >= 2 else 1)
             supp = re.search(r'supplier\s+([a-zA-Z0-9\s]+?)(?=\s+untuk|\s+produk|$)', user_text)
             prod = re.search(r'produk\s+([a-zA-Z0-9\s]+?)(?=\s+sebanyak|$)', user_text)
-            await update.message.reply_text(db_add_purchase(user_id, branch_id, supp.group(1).strip().title() if supp else "Umum", prod.group(1).strip().title() if prod else "Barang", int(qty), cost), parse_mode="Markdown")
+            await update.message.reply_text(db_add_purchase(user_id, branch_id, supp.group(1).strip().title() if supp else "Umum", prod.group(1).strip().title() if prod else "Barang", int(qty), cost)[:4000], parse_mode="Markdown")
             return
         except: pass
 
@@ -1444,12 +1444,12 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
 
     if intent == "CHECK_STOCK":
         stock_report_msg = db_get_branch_stock_report(target_b_id)
-        await update.message.reply_text(stock_report_msg, parse_mode="Markdown")
+        await update.message.reply_text(stock_report_msg[:4000], parse_mode="Markdown")
         return
 
     if intent == "FORECAST":
         forecast_msg = db_get_stock_forecasting(target_b_id)
-        await update.message.reply_text(forecast_msg, parse_mode="Markdown")
+        await update.message.reply_text(forecast_msg[:4000], parse_mode="Markdown")
         return
 
     if intent == "TAX_REPORT":
@@ -1457,12 +1457,12 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
             await update.message.reply_text("⛔ Akses ditolak.")
             return
         tax_msg = db_get_tax_compliance_report(target_b_id)
-        await update.message.reply_text(tax_msg, parse_mode="Markdown")
+        await update.message.reply_text(tax_msg[:4000], parse_mode="Markdown")
         return
 
     if intent == "STOCK_BALANCING":
         balancing_msg = db_get_stock_balancing_recommendation()
-        await update.message.reply_text(balancing_msg, parse_mode="Markdown")
+        await update.message.reply_text(balancing_msg[:4000], parse_mode="Markdown")
         return
 
     if intent == "DOWNLOAD_EXCEL":
@@ -1484,7 +1484,7 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         product = nlu_res.get("product", "Barang")
         qty = int(nlu_res.get("qty", 10))
         res_po = db_add_purchase(user_id, target_b_id, supplier, product, qty, qty * 15000)
-        await update.message.reply_text(res_po, parse_mode="Markdown")
+        await update.message.reply_text(res_po[:4000], parse_mode="Markdown")
         return
 
     if intent == "ANALYTICS":
@@ -1494,9 +1494,9 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         msg, chart_path = db_get_sales_analytics(target_b_id)
         if chart_path and os.path.exists(chart_path):
             with open(chart_path, 'rb') as photo:
-                await update.message.reply_photo(photo=photo, caption=msg, parse_mode="Markdown")
+                await update.message.reply_photo(photo=photo, caption=msg[:1024], parse_mode="Markdown")
         else:
-            await update.message.reply_text(msg)
+            await update.message.reply_text(msg[:4000])
         return
 
     if intent == "CONSULTANT" or any(w in user_text for w in ["saran", "strategi", "evaluasi", "bagaimana", "pendapat", "konsul"]):
@@ -1504,13 +1504,13 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
             await update.message.reply_text("⛔ Akses ditolak.")
             return
         consultant_reply = ask_ai_strategic_consultant(full_text, target_b_id)
-        await update.message.reply_text(consultant_reply)
+        await update.message.reply_text(consultant_reply[:4000])
         return
 
     try:
         model = genai.GenerativeModel("gemini-3.5-flash-lite")
         res = model.generate_content(f"Kamu adalah AZ.KO CFO Enterprise & Board Advisor. Jawab ringkas dan profesional. User: {full_text}")
-        await update.message.reply_text(res.text)
+        await update.message.reply_text(res.text[:4000])
     except Exception as e:
         await update.message.reply_text("Ketik /start untuk membuka menu utama.")
 
@@ -1535,7 +1535,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ])
         
         transcribed_text = response.text.strip()
-        await update.message.reply_text(f"📝 *Transkrip Suara*: \"{transcribed_text}\"", parse_mode="Markdown")
+        await update.message.reply_text(f"📝 *Transkrip Suara*: \"{transcribed_text[:1024]}\"", parse_mode="Markdown")
 
         await process_text_command(update, context, transcribed_text)
 
@@ -1573,7 +1573,7 @@ def main():
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise v12.9.0 Berjalan!")
+    logger.info("✅ Bot AZ.KO Enterprise v12.9.1 Berjalan!")
     app.run_polling()
 
 if __name__ == "__main__":
