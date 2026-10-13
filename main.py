@@ -199,6 +199,8 @@ def init_db():
                 status VARCHAR(20) NOT NULL,
                 start_cash NUMERIC(12, 2) DEFAULT 0,
                 end_cash NUMERIC(12, 2) DEFAULT 0,
+                expected_cash NUMERIC(12, 2) DEFAULT 0,
+                discrepancy NUMERIC(12, 2) DEFAULT 0,
                 branch_id INTEGER DEFAULT 1,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
@@ -735,28 +737,65 @@ def db_add_purchase(telegram_id: int, branch_id: int, supplier_name: str, produc
         cur.close()
         release_db_connection(conn)
 
-def db_manage_shift(telegram_id: int, branch_id: int, action: str, cash_amount: float):
+# --- ADVANCED SHIFT & CASH DRAWER RECONCILIATION ---
+def db_manage_shift_advanced(telegram_id: int, branch_id: int, action: str, physical_cash: float = 0):
     conn = get_db_connection()
     cur = conn.cursor()
     try:
         if action.upper() == "OPEN":
             cur.execute("SELECT id FROM shifts WHERE branch_id = %s AND status = 'OPEN';", (branch_id,))
             if cur.fetchone():
-                return "⚠️ Masih ada shift aktif."
-            cur.execute("INSERT INTO shifts (telegram_id, status, start_cash, branch_id) VALUES (%s, 'OPEN', %s, %s);", (telegram_id, cash_amount, branch_id))
+                return "⚠️ Masih ada shift aktif di cabang ini."
+            cur.execute("INSERT INTO shifts (telegram_id, status, start_cash, branch_id) VALUES (%s, 'OPEN', %s, %s);", (telegram_id, physical_cash, branch_id))
             conn.commit()
-            return f"🟢 **SHIFT DIBUKA** (Kas awal: Rp {cash_amount:,.0f})"
+            return f"🟢 **SHIFT DIBUKA**\n• Kas Awal di Laci: `Rp {physical_cash:,.0f}`"
+            
         elif action.upper() == "CLOSE":
-            cur.execute("SELECT id FROM shifts WHERE branch_id = %s AND status = 'OPEN' ORDER BY created_at DESC LIMIT 1;", (branch_id,))
+            cur.execute("SELECT id, start_cash, created_at FROM shifts WHERE branch_id = %s AND status = 'OPEN' ORDER BY created_at DESC LIMIT 1;", (branch_id,))
             row = cur.fetchone()
             if not row:
-                return "⚠️ Tidak ada shift yang OPEN."
-            cur.execute("UPDATE shifts SET status = 'CLOSED', end_cash = %s WHERE id = %s;", (cash_amount, row[0]))
+                return "⚠️ Tidak ada shift yang sedang OPEN."
+            
+            shift_id, start_cash, shift_start_time = row
+            
+            # Hitung total penjualan tunai / aktif selama shift ini
+            cur.execute("SELECT COALESCE(SUM(total_revenue), 0) FROM sales_transactions WHERE branch_id = %s AND status = 'ACTIVE' AND created_at >= %s;", (branch_id, shift_start_time))
+            sales_total = float(cur.fetchone()[0])
+            
+            # Hitung total pengeluaran operasional kas selama shift ini
+            cur.execute("SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE branch_id = %s AND created_at >= %s;", (branch_id, shift_start_time))
+            expenses_total = float(cur.fetchone()[0])
+            
+            expected_cash = float(start_cash) + sales_total - expenses_total
+            discrepancy = physical_cash - expected_cash
+            
+            cur.execute("UPDATE shifts SET status = 'CLOSED', end_cash = %s, expected_cash = %s, discrepancy = %s WHERE id = %s;", 
+                        (physical_cash, expected_cash, discrepancy, shift_id))
             conn.commit()
-            return f"🔴 **SHIFT DITUTUP** (Kas akhir: Rp {cash_amount:,.0f})"
+            
+            status_selisih = "🟢 Sempurna (Balanced)"
+            if discrepancy < 0:
+                status_selisih = f"🔴 **DEFISIT (Kurang Uang)**: Rp {abs(discrepancy):,.0f}"
+            elif discrepancy > 0:
+                status_selisih = f"🟡 **SURPLUS (Lebih Uang)**: Rp {discrepancy:,.0f}"
+                
+            report = (
+                f"🔴 **REKONSILIASI LACI KASIR (CLOSE SHIFT)**\n\n"
+                f"• Kas Awal: `Rp {float(start_cash):,.0f}`\n"
+                f"• Total Penjualan: `Rp {sales_total:,.0f}`\n"
+                f"• Pengeluaran Tunai: `Rp {expenses_total:,.0f}`\n"
+                f"• Kas Seharusnya (Expected): `Rp {expected_cash:,.0f}`\n"
+                f"• Kas Fisik Dilaporkan: `Rp {physical_cash:,.0f}`\n"
+                f"• **Status Selisih**: {status_selisih}"
+            )
+            
+            if discrepancy != 0:
+                log_audit_action(telegram_id, "CASH_DISCREPANCY", f"Selisih kas shift: Rp {discrepancy:,.0f}", branch_id)
+            return report
+            
         return "⚠️ Perintah shift tidak valid."
     except Exception as e:
-        return f"❌ Gagal: {e}"
+        return f"❌ Gagal proses shift: {e}"
     finally:
         cur.close()
         release_db_connection(conn)
@@ -958,7 +997,7 @@ def db_export_excel(branch_id: int):
                 cell = ws.cell(row=row_idx, column=col_num)
                 cell.border = border_thin
                 col_name = str(headers[col_num - 1]).lower()
-                if any(k in col_name for k in ['price', 'hpp', 'revenue', 'amount', 'omset', 'cost', 'cash', 'tax', 'discount']):
+                if any(k in col_name for k in ['price', 'hpp', 'revenue', 'amount', 'omset', 'cost', 'cash', 'tax', 'discount', 'expected', 'discrepancy']):
                     if isinstance(cell.value, (int, float)):
                         cell.number_format = '"Rp"#,##0'
                         
@@ -1087,7 +1126,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "• Prediksi cash flow & demand forecasting\n"
             "• Export Excel Pro & Rapor kinerja kasir\n"
             "• Cek pajak PPN & rekomendasi balancing stok\n"
-            "• Buka / tutup shift kasir."
+            "• Buka / tutup shift kasir dengan rekonsiliasi kas."
         )
     elif role == 'staff_gudang':
         keyboard = [
@@ -1110,12 +1149,13 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "• Menambah produk ke keranjang belanja\n"
             "• Checkout transaksi dengan/tanpa PPN 11%\n"
             "• Pembatalan transaksi terakhir (*void* / *batalkan*)\n"
-            "• Buka & tutup shift kasir\n"
+            "• Buka shift (`buka shift [kas_awal]`)\n"
+            "• Tutup shift & rekonsiliasi kas (`tutup shift [kas_fisik]`)\n"
             "• Scan nota pengeluaran via kamera (OCR Vision)."
         )
         
     await update.message.reply_text(
-        f"🤖 **AZ.KO Enterprise Suite (v12.9.2)**\n"
+        f"🤖 **AZ.KO Enterprise Suite (v12.9.3)**\n"
         f"• Peran Anda: `{role.upper()}` | Cabang: ID `{branch_id}`\n\n"
         f"{access_info}\n\n"
         f"💡 *Tips: Anda juga bisa mengirim Voice Note perintah operasional!*\n"
@@ -1181,7 +1221,6 @@ async def test_fraud_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await update.message.reply_text("⚠️ Data void masuk, tetapi alert belum terpicu.")
 
 async def test_restock_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Perintah manual untuk menguji Autonomous Restocking & Auto-PO seketika."""
     user_id = update.effective_user.id
     role, branch_id = get_user_context(user_id)
     
@@ -1422,12 +1461,14 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
 
     if "buka shift" in user_text:
         nums = re.findall(r'\d+', user_text.replace('.', '').replace(',', ''))
-        await update.message.reply_text(db_manage_shift(user_id, branch_id, "OPEN", float(nums[0]) if nums else 0)[:4000], parse_mode="Markdown")
+        start_cash = float(nums[0]) if nums else 0
+        await update.message.reply_text(db_manage_shift_advanced(user_id, branch_id, "OPEN", start_cash)[:4000], parse_mode="Markdown")
         return
 
     if "tutup shift" in user_text:
         nums = re.findall(r'\d+', user_text.replace('.', '').replace(',', ''))
-        await update.message.reply_text(db_manage_shift(user_id, branch_id, "CLOSE", float(nums[0]) if nums else 0)[:4000], parse_mode="Markdown")
+        physical_cash = float(nums[0]) if nums else 0
+        await update.message.reply_text(db_manage_shift_advanced(user_id, branch_id, "CLOSE", physical_cash)[:4000], parse_mode="Markdown")
         return
 
     if "tambah produk" in user_text or "buat produk" in user_text:
@@ -1643,7 +1684,7 @@ def main():
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise v12.9.2 Berjalan!")
+    logger.info("✅ Bot AZ.KO Enterprise v12.9.3 Berjalan!")
     app.run_polling()
 
 if __name__ == "__main__":
