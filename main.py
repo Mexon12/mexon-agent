@@ -12,6 +12,7 @@ from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 import json
 import re
+import asyncio
 from datetime import datetime, timedelta
 from gtts import gTTS
 import time
@@ -20,6 +21,10 @@ from apscheduler.schedulers.background import BackgroundScheduler
 import threading
 import uvicorn
 from fastapi import FastAPI, HTTPException, Header, Request
+
+# --- ENTERPRISE LIBRARIES ---
+from passlib.context import CryptContext
+from tenacity import retry, stop_after_attempt, wait_exponential
 
 from telegram import Update, InputFile, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -51,11 +56,23 @@ ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
 genai.configure(api_key=GEMINI_API_KEY)
 
-USER_CARTS = {}
+# Security & Hashing Context
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
 USER_LAST_ACTION = {}
 SPAM_COOLDOWN_SECONDS = 1.0
 
-# --- 2. CONNECTION POOLING POSTGRESQL ---
+# --- 2. RESILIENT AI CALLS (TENACITY) ---
+@retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10))
+def call_gemini_ai(prompt, model_name="gemini-3.5-flash-lite", image_data=None, audio_data=None):
+    model = genai.GenerativeModel(model_name)
+    if image_data:
+        return model.generate_content([prompt, {"mime_type": "image/jpeg", "data": image_data}])
+    if audio_data:
+        return model.generate_content([prompt, {"mime_type": "audio/ogg", "data": audio_data}])
+    return model.generate_content(prompt)
+
+# --- 3. CONNECTION POOLING POSTGRESQL ---
 db_pool = None
 
 def init_connection_pool():
@@ -91,7 +108,7 @@ def check_rate_limit(user_id: int) -> bool:
     USER_LAST_ACTION[user_id] = now
     return True
 
-# --- 3. LOCAL SQLITE FALLBACK & OFFLINE QUEUE ---
+# --- 4. LOCAL SQLITE FALLBACK & OFFLINE QUEUE ---
 LOCAL_DB_FILE = "azko_local_offline.db"
 
 def init_local_sqlite():
@@ -160,7 +177,7 @@ def sync_offline_queue_to_cloud():
     except Exception as e:
         logger.error(f"Offline sync background error: {e}")
 
-# --- 4. INISIALISASI DATABASE & CACHE STATIS ---
+# --- 5. INISIALISASI DATABASE & CACHE STATIS ---
 BRANCH_CACHE = {}
 
 def load_branch_cache():
@@ -191,13 +208,29 @@ def init_db():
                 telegram_id BIGINT PRIMARY KEY, 
                 role VARCHAR(50) NOT NULL DEFAULT 'cashier', 
                 branch_id INTEGER DEFAULT 1,
-                shift_pin VARCHAR(10) DEFAULT '1234'
+                shift_pin VARCHAR(100) DEFAULT '1234',
+                status VARCHAR(20) DEFAULT 'ACTIVE'
             );
         """)
-        cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS shift_pin VARCHAR(10) DEFAULT '1234';")
+        cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS shift_pin VARCHAR(100) DEFAULT '1234';")
+        cur.execute("ALTER TABLE users ALTER COLUMN shift_pin TYPE VARCHAR(100);")
+        cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS status VARCHAR(20) DEFAULT 'ACTIVE';")
 
         for admin_id in ADMIN_IDS:
-            cur.execute("INSERT INTO users (telegram_id, role, branch_id, shift_pin) VALUES (%s, 'owner', 1, '1234') ON CONFLICT (telegram_id) DO NOTHING;", (admin_id,))
+            cur.execute("INSERT INTO users (telegram_id, role, branch_id, shift_pin, status) VALUES (%s, 'owner', 1, '1234', 'ACTIVE') ON CONFLICT (telegram_id) DO NOTHING;", (admin_id,))
+
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS shopping_carts (
+                id SERIAL PRIMARY KEY, 
+                telegram_id BIGINT NOT NULL, 
+                product_name VARCHAR(255) NOT NULL, 
+                qty INTEGER NOT NULL, 
+                price NUMERIC(12, 2) NOT NULL, 
+                hpp NUMERIC(12, 2) NOT NULL, 
+                branch_id INTEGER DEFAULT 1, 
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
 
         cur.execute("""
             CREATE TABLE IF NOT EXISTS products_enterprise (
@@ -303,7 +336,7 @@ def init_db():
         cur.execute("INSERT INTO currency_rates (currency_code, rate_to_idr) VALUES ('USD', 16000.00) ON CONFLICT (currency_code) DO NOTHING;")
         cur.execute("INSERT INTO currency_rates (currency_code, rate_to_idr) VALUES ('SGD', 12000.00) ON CONFLICT (currency_code) DO NOTHING;")
 
-        # 2. Vendor Portal & Invoices Matching (Fixed VARCHAR(100) length for status)
+        # 2. Vendor Portal & Invoices Matching
         cur.execute("""
             CREATE TABLE IF NOT EXISTS vendor_invoices (
                 id SERIAL PRIMARY KEY,
@@ -361,7 +394,7 @@ def init_db():
         release_db_connection(conn)
     load_branch_cache()
 
-# --- 5. AUDIT TRAIL & IMMUTABLE FORENSICS ---
+# --- 6. AUDIT TRAIL & IMMUTABLE FORENSICS ---
 def log_audit_action(telegram_id: int, action: str, details: str, branch_id: int):
     conn = get_db_connection()
     cur = conn.cursor()
@@ -370,7 +403,7 @@ def log_audit_action(telegram_id: int, action: str, details: str, branch_id: int
                     (telegram_id, action, details, branch_id))
         
         risk = 10
-        if "VOID" in action or "DISCREPANCY" in action or "DELETE" in action:
+        if "VOID" in action or "DISCREPANCY" in action or "DELETE" in action or "REMOVE" in action:
             risk = 85
         elif "PRICE" in action:
             risk = 50
@@ -383,7 +416,7 @@ def log_audit_action(telegram_id: int, action: str, details: str, branch_id: int
         cur.close()
         release_db_connection(conn)
 
-# --- 6. AUTONOMOUS ANOMALY & FRAUD DETECTION AI ---
+# --- 7. AUTONOMOUS ANOMALY & FRAUD DETECTION AI ---
 def check_and_alert_fraud(branch_id: int, telegram_application):
     conn = get_db_connection()
     try:
@@ -410,7 +443,7 @@ def check_and_alert_fraud(branch_id: int, telegram_application):
             
     return alerts
 
-# --- 7. PREDICTIVE STOCK DEMAND FORECASTING ---
+# --- 8. PREDICTIVE STOCK DEMAND FORECASTING ---
 def db_get_stock_forecasting(branch_id: int):
     conn = get_db_connection()
     try:
@@ -445,7 +478,7 @@ def db_get_stock_forecasting(branch_id: int):
         
     return res
 
-# --- 8. AUTONOMOUS RESTOCKING & AUTO-PURCHASE ORDER ---
+# --- 9. AUTONOMOUS RESTOCKING & AUTO-PURCHASE ORDER ---
 def check_and_trigger_autonomous_restock(app_context):
     conn = get_db_connection()
     cur = conn.cursor()
@@ -509,7 +542,7 @@ def check_and_trigger_autonomous_restock(app_context):
             cur.close()
             release_db_connection(conn)
 
-# --- 9. ULTIMATE PRO FEATURES ---
+# --- 10. ULTIMATE PRO FEATURES ---
 
 def db_convert_currency(amount: float, from_curr: str) -> str:
     conn = get_db_connection()
@@ -658,7 +691,6 @@ def ask_ai_strategic_consultant(user_query: str, branch_id: int):
     )
     
     try:
-        model = genai.GenerativeModel("gemini-3.5-flash-lite")
         prompt = f"""
         Anda adalah Senior Management Consultant & CFO Korporat berpengalaman puluhan tahun.
         Gunakan data riwayat perusahaan berikut untuk menjawab pertanyaan atau mengevaluasi bisnis owner secara profesional, mendalam, taktis, dan solutif:
@@ -669,17 +701,17 @@ def ask_ai_strategic_consultant(user_query: str, branch_id: int):
         
         Berikan jawaban eksekutif yang terstruktur dengan format teks profesional tanpa karakter Markdown yang berisiko merusak format pengiriman.
         """
-        response = model.generate_content(prompt)
+        response = call_gemini_ai(prompt)
         return response.text
     except Exception as e:
         return f"❌ Gagal memproses konsultasi AI: {e}"
 
-# --- 10. KONTROL AKSES & RBAC ---
+# --- 11. KONTROL AKSES & RBAC (DENGAN SOFT DELETE & HASHING) ---
 def get_user_context(telegram_id):
     conn = get_db_connection()
     cur = conn.cursor()
     try:
-        cur.execute("SELECT role, branch_id FROM users WHERE telegram_id = %s;", (telegram_id,))
+        cur.execute("SELECT role, branch_id FROM users WHERE telegram_id = %s AND status = 'ACTIVE';", (telegram_id,))
         row = cur.fetchone()
     finally:
         cur.close()
@@ -693,11 +725,19 @@ def verify_user_shift_pin(telegram_id: int, pin: str) -> bool:
     conn = get_db_connection()
     cur = conn.cursor()
     try:
-        cur.execute("SELECT shift_pin FROM users WHERE telegram_id = %s;", (telegram_id,))
+        cur.execute("SELECT shift_pin FROM users WHERE telegram_id = %s AND status = 'ACTIVE';", (telegram_id,))
         row = cur.fetchone()
         if not row:
             return pin == '1234'
-        return str(row[0]) == str(pin)
+        db_pin = str(row[0])
+        
+        if db_pin == '1234' and pin == '1234':
+            return True
+            
+        try:
+            return pwd_context.verify(pin, db_pin)
+        except:
+            return db_pin == pin # Fallback if legacy pin is not yet hashed
     except Exception:
         return False
     finally:
@@ -708,7 +748,7 @@ def db_set_user_role_branch(admin_id: int, target_id: int, new_role: str, branch
     conn = get_db_connection()
     cur = conn.cursor()
     try:
-        cur.execute("INSERT INTO users (telegram_id, role, branch_id) VALUES (%s, %s, %s) ON CONFLICT (telegram_id) DO UPDATE SET role = %s, branch_id = %s;", 
+        cur.execute("INSERT INTO users (telegram_id, role, branch_id, status) VALUES (%s, %s, %s, 'ACTIVE') ON CONFLICT (telegram_id) DO UPDATE SET role = %s, branch_id = %s, status = 'ACTIVE';", 
                     (target_id, new_role.lower(), branch_id, new_role.lower(), branch_id))
         conn.commit()
         log_audit_action(admin_id, "SET_ROLE", f"Update user {target_id} ke {new_role} di cabang {branch_id}", branch_id)
@@ -719,7 +759,7 @@ def db_set_user_role_branch(admin_id: int, target_id: int, new_role: str, branch
         cur.close()
         release_db_connection(conn)
 
-# --- 11. AI NLU & ADVANCED INTENT PARSING ---
+# --- 12. AI NLU & ADVANCED INTENT PARSING ---
 def parse_intent_with_ai(user_text: str):
     text_lower = user_text.lower()
     if any(w in text_lower for w in ["balancing", "transfer", "rekomendasi"]):
@@ -728,7 +768,6 @@ def parse_intent_with_ai(user_text: str):
         return {"intent": "CONSULTANT", "branch_hint": None}
         
     try:
-        model = genai.GenerativeModel("gemini-3.5-flash-lite")
         prompt = f"""
         Analisis teks perintah operasional berikut: "{user_text}"
         Tentukan maksud (intent) ke dalam kategori:
@@ -746,7 +785,7 @@ def parse_intent_with_ai(user_text: str):
         Balas HANYA format JSON valid tanpa markdown tambahan:
         {{"intent": "KATEGORI", "branch_hint": "cabang", "supplier": "nama_supplier", "product": "nama_produk", "qty": angka}}
         """
-        res = model.generate_content(prompt)
+        res = call_gemini_ai(prompt)
         clean_json = re.sub(r'```(?:json)?|```', '', res.text).strip()
         return json.loads(clean_json)
     except Exception:
@@ -863,73 +902,70 @@ def db_get_branch_stock_report(target_branch_id: int):
     res += "💡 *Data diambil secara real-time dari database.*"
     return res
 
+# --- 13. STATE MANAGEMENT PERSISTENT CART ---
 def cart_add_item_smart(user_id: int, branch_id: int, line: str, qty: int):
     conn = get_db_connection()
     cur = conn.cursor()
     try:
         cur.execute("SELECT product_name, price, hpp, stok FROM products_enterprise WHERE branch_id = %s;", (branch_id,))
         all_products = cur.fetchall()
+
+        if not all_products:
+            return "❌ Belum ada produk terdaftar di cabang ini."
+
+        matched_prod = None
+        fallback_name = re.sub(r'tambah|masuk|keranjang', '', line, flags=re.IGNORECASE)
+        fallback_name = re.sub(r'^\s*\d+\s*', '', fallback_name.strip()).strip()
+
+        all_products_sorted = sorted(all_products, key=lambda x: len(x[0]), reverse=True)
+        for prod in all_products_sorted:
+            if prod[0].strip().lower() in fallback_name.lower() or fallback_name.lower() in prod[0].strip().lower():
+                matched_prod = prod
+                break
+                
+        if not matched_prod and fallback_name:
+            db_names = {p[0].strip().lower(): p for p in all_products}
+            matches = difflib.get_close_matches(fallback_name.lower(), db_names.keys(), n=1, cutoff=0.4)
+            if matches:
+                matched_prod = db_names[matches[0]]
+
+        if not matched_prod:
+            avail = [p[0] for p in all_products]
+            avail_str = ", ".join(avail) if avail else "Kosong/Belum ada produk"
+            return f"❌ Produk '{fallback_name}' tidak ditemukan.\n📋 **Produk Tersedia di Cabang Ini:**\n{avail_str}"
+
+        db_prod_name, price, hpp, stok = matched_prod
+        if stok < qty:
+            return f"⚠️ Stok '{db_prod_name}' kurang! Sisa: {stok} unit."
+
+        cur.execute("INSERT INTO shopping_carts (telegram_id, product_name, qty, price, hpp, branch_id) VALUES (%s, %s, %s, %s, %s, %s);",
+                    (user_id, db_prod_name, qty, price, hpp, branch_id))
+        conn.commit()
+        return f"🛒 **Ditambahkan**: {qty}x {db_prod_name} (Rp {float(price)*qty:,.0f})"
     finally:
         cur.close()
         release_db_connection(conn)
 
-    if not all_products:
-        return "❌ Belum ada produk terdaftar di cabang ini."
-
-    matched_prod = None
-    fallback_name = re.sub(r'tambah|masuk|keranjang', '', line, flags=re.IGNORECASE)
-    fallback_name = re.sub(r'^\s*\d+\s*', '', fallback_name.strip()).strip()
-
-    all_products_sorted = sorted(all_products, key=lambda x: len(x[0]), reverse=True)
-    for prod in all_products_sorted:
-        if prod[0].strip().lower() in fallback_name.lower() or fallback_name.lower() in prod[0].strip().lower():
-            matched_prod = prod
-            break
-            
-    if not matched_prod and fallback_name:
-        db_names = {p[0].strip().lower(): p for p in all_products}
-        matches = difflib.get_close_matches(fallback_name.lower(), db_names.keys(), n=1, cutoff=0.4)
-        if matches:
-            matched_prod = db_names[matches[0]]
-
-    if not matched_prod:
-        avail = [p[0] for p in all_products]
-        avail_str = ", ".join(avail) if avail else "Kosong/Belum ada produk"
-        return f"❌ Produk '{fallback_name}' tidak ditemukan.\n📋 **Produk Tersedia di Cabang Ini:**\n{avail_str}"
-
-    db_prod_name, price, hpp, stok = matched_prod
-    if stok < qty:
-        return f"⚠️ Stok '{db_prod_name}' kurang! Sisa: {stok} unit."
-
-    if user_id not in USER_CARTS:
-        USER_CARTS[user_id] = []
-    
-    USER_CARTS[user_id].append({
-        "product_name": db_prod_name,
-        "qty": qty,
-        "price": float(price),
-        "hpp": float(hpp)
-    })
-    return f"🛒 **Ditambahkan**: {qty}x {db_prod_name} (Rp {float(price)*qty:,.0f})"
-
 def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False):
-    if telegram_id not in USER_CARTS or not USER_CARTS[telegram_id]:
-        return "🛒 Keranjang kosong."
-    
-    cart_items = USER_CARTS[telegram_id]
+    conn = get_db_connection()
+    cur = conn.cursor()
     summary_msg = "🧾 **STRUK TRANSAKSI**\n\n"
     grand_total_rev = 0
     low_stock_alerts = []
 
     try:
-        conn = get_db_connection()
-        cur = conn.cursor()
+        cur.execute("SELECT product_name, qty, price, hpp FROM shopping_carts WHERE telegram_id = %s AND branch_id = %s;", (telegram_id, branch_id))
+        cart_items = cur.fetchall()
+        
+        if not cart_items:
+            return "🛒 Keranjang kosong."
+
         for item in cart_items:
-            p_name, qty, price, hpp = item["product_name"], item["qty"], item["price"], item["hpp"]
-            base_rev = price * qty
+            p_name, qty, price, hpp = item[0], item[1], item[2], item[3]
+            base_rev = float(price) * qty
             tax_amount = base_rev * 0.11 if use_tax else 0.0
             total_rev = base_rev + tax_amount
-            total_hpp = hpp * qty
+            total_hpp = float(hpp) * qty
 
             cur.execute("UPDATE products_enterprise SET stok = stok - %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s RETURNING stok;", (qty, p_name, branch_id))
             stok_row = cur.fetchone()
@@ -943,31 +979,36 @@ def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False):
             grand_total_rev += total_rev
             summary_msg += f"• {qty}x {p_name} = Rp {total_rev:,.0f}\n"
 
+        cur.execute("DELETE FROM shopping_carts WHERE telegram_id = %s AND branch_id = %s;", (telegram_id, branch_id))
         conn.commit()
-        cur.close()
-        release_db_connection(conn)
-        USER_CARTS[telegram_id] = []
+        
         summary_msg += f"\n💰 **Total: Rp {grand_total_rev:,.0f}**"
         if low_stock_alerts:
             summary_msg += "\n\n" + "\n".join(low_stock_alerts)
         return summary_msg
     except Exception as e:
         logger.warning(f"Koneksi cloud gagal ({e}), menyimpan transaksi ke offline queue lokal...")
-        for item in cart_items:
-            p_name, qty, price, hpp = item["product_name"], item["qty"], item["price"], item["hpp"]
-            base_rev = price * qty
-            total_rev = base_rev + (base_rev * 0.11 if use_tax else 0.0)
-            log_offline_action("CHECKOUT", {
-                "telegram_id": telegram_id,
-                "product_name": p_name,
-                "qty": qty,
-                "total_revenue": total_rev,
-                "total_hpp": hpp * qty,
-                "tax": base_rev * 0.11 if use_tax else 0.0,
-                "branch_id": branch_id
-            })
-        USER_CARTS[telegram_id] = []
+        try:
+            for item in cart_items:
+                p_name, qty, price, hpp = item[0], item[1], item[2], item[3]
+                base_rev = float(price) * qty
+                total_rev = base_rev + (base_rev * 0.11 if use_tax else 0.0)
+                log_offline_action("CHECKOUT", {
+                    "telegram_id": telegram_id,
+                    "product_name": p_name,
+                    "qty": qty,
+                    "total_revenue": total_rev,
+                    "total_hpp": float(hpp) * qty,
+                    "tax": base_rev * 0.11 if use_tax else 0.0,
+                    "branch_id": branch_id
+                })
+            cur.execute("DELETE FROM shopping_carts WHERE telegram_id = %s AND branch_id = %s;", (telegram_id, branch_id))
+            conn.commit()
+        except: pass
         return "⚠️ **MODE OFFLINE AKTIF**: Koneksi database terputus. Transaksi disimpan ke antrean lokal dan akan disinkronkan otomatis begitu online."
+    finally:
+        cur.close()
+        release_db_connection(conn)
 
 def db_add_purchase(telegram_id: int, branch_id: int, supplier_name: str, product_name: str, qty: int, total_cost: float):
     conn = get_db_connection()
@@ -1233,7 +1274,7 @@ def db_get_sales_analytics(branch_id: int):
     ax2.bar(categories, values, color=['green', 'orange', 'purple', 'red', 'blue'], edgecolor='black')
     ax2.set_title('Komparasi Keuangan')
     plt.tight_layout()
-    chart_path = 'sales_analytics_chart.png'
+    chart_path = f'sales_analytics_chart_{int(time.time())}.png'
     plt.savefig(chart_path)
     plt.close()
 
@@ -1258,7 +1299,7 @@ def db_generate_gtts_audio(branch_id: int):
     qty = int(df_sales['qty'].iloc[0]) if not df_sales.empty and pd.notna(df_sales['qty'].iloc[0]) else 0
     exp = float(df_exp['exp'].iloc[0]) if not df_exp.empty and pd.notna(df_exp['exp'].iloc[0]) else 0
     script_text = f"Halo Bos. Laporan Cabang {branch_id}. Terjual {qty} unit, omset {int(omset):,} rupiah, pengeluaran {int(exp):,} rupiah."
-    audio_filename = f"gtts_briefing_c{branch_id}.mp3"
+    audio_filename = f"gtts_briefing_c{branch_id}_{int(time.time())}.mp3"
     tts = gTTS(text=script_text, lang='id', slow=False)
     tts.save(audio_filename)
     return audio_filename, script_text
@@ -1277,7 +1318,7 @@ def db_export_excel(branch_id: int):
     finally:
         release_db_connection(conn)
 
-    excel_path = 'Laporan_Enterprise_Pro.xlsx'
+    excel_path = f'Laporan_Enterprise_Pro_{int(time.time())}.xlsx'
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
 
@@ -1471,10 +1512,10 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         
     await update.message.reply_text(
-        f"🤖 **AZ.KO Enterprise Suite (v13.5.1 Ultimate Pro)**\n"
+        f"🤖 **AZ.KO Enterprise Suite (v14.0 Ultimate Pro)**\n"
         f"• Peran Anda: `{role.upper()}` | Cabang: ID `{branch_id}`\n\n"
         f"{access_info}\n\n"
-        f"💡 *Fitur Baru Ultimate: Multi-Currency, Vendor Invoice Matching, Customer Loyalty, & Immutable Forensics.*\n"
+        f"💡 *Fitur Enterprise v14.0: Encrypted PIN, Persistent DB Cart, Soft-Delete, Async Non-Blocking!*\n"
         f"Silakan pilih menu di bawah atau ketik perintah teks bebas:", 
         reply_markup=InlineKeyboardMarkup(keyboard), 
         parse_mode="Markdown"
@@ -1541,10 +1582,11 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
         if role == 'staff_gudang':
             await query.message.reply_text("⛔ Akses ditolak.")
             return
-        msg, chart_path = db_get_sales_analytics(branch_id)
+        msg, chart_path = await asyncio.to_thread(db_get_sales_analytics, branch_id)
         if chart_path and os.path.exists(chart_path):
             with open(chart_path, 'rb') as photo:
                 await query.message.reply_photo(photo=photo, caption=msg[:1024], parse_mode="Markdown")
+            os.remove(chart_path)
         else:
             await query.message.reply_text(msg[:4000])
     elif data == "menu_stock":
@@ -1578,14 +1620,15 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
         if role == 'staff_gudang':
             await query.message.reply_text("⛔ Akses ditolak.")
             return
-        path = db_export_excel(branch_id)
+        path = await asyncio.to_thread(db_export_excel, branch_id)
         with open(path, 'rb') as doc:
             await query.message.reply_document(document=InputFile(doc, filename="Laporan_Enterprise_Pro.xlsx"), caption="📁 Excel Pro siap!")
+        os.remove(path)
     elif data == "menu_voice":
         if role == 'staff_gudang':
             await query.message.reply_text("⛔ Akses ditolak.")
             return
-        audio, text = db_generate_gtts_audio(branch_id)
+        audio, text = await asyncio.to_thread(db_generate_gtts_audio, branch_id)
         if os.path.exists(audio):
             with open(audio, 'rb') as voice:
                 await query.message.reply_voice(voice=voice, caption=f"🎙️ {text[:1024]}")
@@ -1629,11 +1672,13 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         photo_file = await update.message.photo[-1].get_file()
         photo_bytes = await photo_file.download_as_bytearray()
-        vision_model = genai.GenerativeModel("gemini-3.5-flash-lite")
         prompt = "Analisis gambar nota ini. Balas HANYA JSON: {\"invoice_no\": \"nomor\", \"description\": \"keterangan toko\", \"amount\": angka_total_tanpa_titik}"
-        response = vision_model.generate_content([prompt, {"mime_type": "image/jpeg", "data": bytes(photo_bytes)}])
-        match = re.search(r'```(?:json)?(.*?)```', response.text, re.DOTALL)
-        data = json.loads(match.group(1).strip() if match else response.text.strip())
+        
+        # ASYNC AI CALL
+        res = await asyncio.to_thread(call_gemini_ai, prompt, "gemini-3.5-flash-lite", bytes(photo_bytes))
+        
+        match = re.search(r'```(?:json)?(.*?)```', res.text, re.DOTALL)
+        data = json.loads(match.group(1).strip() if match else res.text.strip())
         msg = db_process_ocr_expense(user_id, branch_id, str(data.get("invoice_no", "-")), data.get("description", "Nota"), float(data.get("amount", 0)))
         await update.message.reply_text(msg[:4000], parse_mode="Markdown")
     except Exception as e:
@@ -1707,14 +1752,15 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
             match = re.search(r'set pin\s+(\d+)', user_text)
             if match:
                 new_pin = match.group(1)
+                hashed_pin = pwd_context.hash(new_pin) # BCRYPT HASH
                 conn = get_db_connection()
                 cur = conn.cursor()
-                cur.execute("UPDATE users SET shift_pin = %s WHERE telegram_id = %s;", (new_pin, user_id))
+                cur.execute("UPDATE users SET shift_pin = %s WHERE telegram_id = %s;", (hashed_pin, user_id))
                 conn.commit()
                 cur.close()
                 release_db_connection(conn)
                 log_audit_action(user_id, "SET_PIN", f"Update security PIN shift", branch_id)
-                await update.message.reply_text(f"✅ PIN Shift Anda berhasil diperbarui menjadi: `{new_pin}`", parse_mode="Markdown")
+                await update.message.reply_text(f"✅ PIN Shift Anda berhasil diperbarui dan telah dienkripsi.", parse_mode="Markdown")
             else:
                 await update.message.reply_text("⚠️ Format salah. Contoh: `set pin 5678`", parse_mode="Markdown")
         except Exception as e:
@@ -1747,12 +1793,12 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
                     target_id = int(match.group(1))
                     conn = get_db_connection()
                     cur = conn.cursor()
-                    cur.execute("DELETE FROM users WHERE telegram_id = %s;", (target_id,))
+                    cur.execute("UPDATE users SET status = 'INACTIVE' WHERE telegram_id = %s;", (target_id,))
                     conn.commit()
                     cur.close()
                     release_db_connection(conn)
                     log_audit_action(user_id, "REMOVE_USER", f"Hapus user {target_id}", branch_id)
-                    await update.message.reply_text(f"✅ User ID `{target_id}` dihapus.", parse_mode="Markdown")
+                    await update.message.reply_text(f"✅ User ID `{target_id}` dinonaktifkan secara aman (Soft Delete).", parse_mode="Markdown")
             except Exception as e:
                 await update.message.reply_text(f"❌ Error: {e}")
         else:
@@ -1911,7 +1957,8 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
                 return
         except: pass
 
-    nlu_res = parse_intent_with_ai(full_text)
+    # ASYNC NLU INTENT
+    nlu_res = await asyncio.to_thread(parse_intent_with_ai, full_text)
     intent = nlu_res.get("intent", "OTHER")
     branch_hint = nlu_res.get("branch_hint", None)
     target_b_id = extract_branch_id_from_hint(branch_hint, branch_id)
@@ -1943,7 +1990,7 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         if role == 'staff_gudang':
             await update.message.reply_text("⛔ Akses ditolak.")
             return
-        excel_path = db_export_excel(target_b_id)
+        excel_path = await asyncio.to_thread(db_export_excel, target_b_id)
         branch_label = BRANCH_CACHE.get(target_b_id, f"Cabang ID {target_b_id}")
         with open(excel_path, 'rb') as doc:
             await update.message.reply_document(
@@ -1951,6 +1998,7 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
                 caption=f"📁 **Laporan Excel Pro ({branch_label}) siap!**",
                 parse_mode="Markdown"
             )
+        os.remove(excel_path)
         return
 
     if intent == "PURCHASE_ORDER":
@@ -1965,10 +2013,11 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         if role == 'staff_gudang':
             await update.message.reply_text("⛔ Akses ditolak.")
             return
-        msg, chart_path = db_get_sales_analytics(target_b_id)
+        msg, chart_path = await asyncio.to_thread(db_get_sales_analytics, target_b_id)
         if chart_path and os.path.exists(chart_path):
             with open(chart_path, 'rb') as photo:
-                await query.message.reply_photo(photo=photo, caption=msg[:1024], parse_mode="Markdown")
+                await update.message.reply_photo(photo=photo, caption=msg[:1024], parse_mode="Markdown")
+            os.remove(chart_path)
         else:
             await update.message.reply_text(msg[:4000])
         return
@@ -1977,13 +2026,12 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         if role == 'staff_gudang':
             await update.message.reply_text("⛔ Akses ditolak.")
             return
-        consultant_reply = ask_ai_strategic_consultant(full_text, target_b_id)
+        consultant_reply = await asyncio.to_thread(ask_ai_strategic_consultant, full_text, target_b_id)
         await update.message.reply_text(consultant_reply[:4000])
         return
 
     try:
-        model = genai.GenerativeModel("gemini-3.5-flash-lite")
-        res = model.generate_content(f"Kamu adalah AZ.KO CFO Enterprise & Board Advisor. Jawab ringkas dan profesional. User: {full_text}")
+        res = await asyncio.to_thread(call_gemini_ai, f"Kamu adalah AZ.KO CFO Enterprise & Board Advisor. Jawab ringkas dan profesional. User: {full_text}")
         await update.message.reply_text(res.text[:4000])
     except Exception as e:
         await update.message.reply_text("Ketik /start untuk membuka menu utama.")
@@ -1998,12 +2046,11 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         voice_file = await update.message.voice.get_file()
         voice_bytes = await voice_file.download_as_bytearray()
-        audio_model = genai.GenerativeModel("gemini-3.5-flash-lite")
         prompt = "Dengarkan audio perintah operasional bisnis ini. Ubah audio ini menjadi transkrip teks perintah operasional secara akurat dalam Bahasa Indonesia."
-        response = audio_model.generate_content([
-            prompt,
-            {"mime_type": "audio/ogg", "data": bytes(voice_bytes)}
-        ])
+        
+        # ASYNC AI CALL
+        response = await asyncio.to_thread(call_gemini_ai, prompt, "gemini-3.5-flash-lite", None, bytes(voice_bytes))
+        
         transcribed_text = response.text.strip()
         await update.message.reply_text(f"📝 *Transkrip Suara*: \"{transcribed_text[:1024]}\"", parse_mode="Markdown")
         await process_text_command(update, context, transcribed_text)
@@ -2042,7 +2089,7 @@ def main():
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise v13.5.1 Ultimate Pro Berjalan!")
+    logger.info("✅ Bot AZ.KO Enterprise v14.0 Ultimate Pro Berjalan!")
     app.run_polling()
 
 if __name__ == "__main__":

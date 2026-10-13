@@ -12,3 +12,6 @@ google-generativeai
 gtts
 fastapi
 uvicorn
+passlib
+bcrypt
+tenacity
