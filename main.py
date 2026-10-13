@@ -48,6 +48,7 @@ TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 DATABASE_URL = os.getenv("DATABASE_URL")
 ERP_API_KEY = os.getenv("ERP_API_KEY")
+WEBHOOK_URL = os.getenv("WEBHOOK_URL")  # URL publik Railway Anda untuk Webhook Telegram
 
 if not ERP_API_KEY:
     logger.error("❌ CRITICAL: ERP_API_KEY belum disetel di environment variables!")
@@ -56,11 +57,14 @@ ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
 genai.configure(api_key=GEMINI_API_KEY)
 
-# Security & Hashing Context (Menggunakan pbkdf2_sha256 agar 100% kompatibel stabil di Python 3.13)
+# Security & Hashing Context (PBKDF2-SHA256)
 pwd_context = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
 
 USER_LAST_ACTION = {}
 SPAM_COOLDOWN_SECONDS = 1.0
+
+# Global Application instance untuk Webhook Bridge
+telegram_app = None
 
 # --- 2. RESILIENT AI CALLS (TENACITY) ---
 @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10))
@@ -325,6 +329,19 @@ def init_db():
             );
         """)
 
+        # Tabel baru untuk Inter-Branch Transfer Validation
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS inter_branch_transfers (
+                id SERIAL PRIMARY KEY,
+                product_name VARCHAR(255) NOT NULL,
+                qty INTEGER NOT NULL,
+                from_branch INTEGER NOT NULL,
+                to_branch INTEGER NOT NULL,
+                status VARCHAR(50) DEFAULT 'PENDING_RECEIVE',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+
         # 1. Multi-Currency Exchange Rates
         cur.execute("""
             CREATE TABLE IF NOT EXISTS currency_rates (
@@ -349,7 +366,6 @@ def init_db():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """)
-        cur.execute("ALTER TABLE vendor_invoices ALTER COLUMN status TYPE VARCHAR(100);")
 
         # 3. Customer Loyalty Memberships
         cur.execute("""
@@ -416,7 +432,7 @@ def log_audit_action(telegram_id: int, action: str, details: str, branch_id: int
         cur.close()
         release_db_connection(conn)
 
-# --- 7. AUTONOMOUS ANOMALY & FRAUD DETECTION AI ---
+# --- 7. AUTONOMOUS ANOMALY & FRAUD DETECTION AI (DENGAN INTERACTIVE BUTTON) ---
 def check_and_alert_fraud(branch_id: int, telegram_application):
     conn = get_db_connection()
     try:
@@ -542,7 +558,60 @@ def check_and_trigger_autonomous_restock(app_context):
             cur.close()
             release_db_connection(conn)
 
-# --- 10. ULTIMATE PRO FEATURES ---
+# --- 10. ULTIMATE PRO FEATURES (TERMASUK TRANSFER VALIDATION) ---
+
+def db_initiate_inter_branch_transfer(product_name: str, qty: int, from_branch: int, to_branch: int):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT stok FROM products_enterprise WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (product_name, from_branch))
+        row = cur.fetchone()
+        if not row or row[0] < qty:
+            return f"⚠️ Stok produk '{product_name}' di cabang pengirim tidak mencukupi."
+        
+        # Kurangi stok pengirim sementara & buat record transfer
+        cur.execute("UPDATE products_enterprise SET stok = stok - %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (qty, product_name, from_branch))
+        cur.execute("INSERT INTO inter_branch_transfers (product_name, qty, from_branch, to_branch, status) VALUES (%s, %s, %s, %s, 'PENDING_RECEIVE') RETURNING id;", 
+                    (product_name.strip().title(), qty, from_branch, to_branch))
+        transfer_id = cur.fetchone()[0]
+        conn.commit()
+        
+        b_from = BRANCH_CACHE.get(from_branch, f"Cabang {from_branch}")
+        b_to = BRANCH_CACHE.get(to_branch, f"Cabang {to_branch}")
+        return f"🚚 **TRANSFER STOK DIAJUKAN**\n• Produk: {qty}x {product_name}\n• Dari: {b_from} ➡️ Ke: {b_to}\n• Status: Menunggu validasi penerimaan staf gudang tujuan (ID Transfer: {transfer_id})"
+    except Exception as e:
+        return f"❌ Gagal transfer stok: {e}"
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+def db_confirm_inter_branch_transfer(transfer_id: int, to_branch: int):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT product_name, qty, from_branch, status FROM inter_branch_transfers WHERE id = %s AND to_branch = %s;", (transfer_id, to_branch))
+        row = cur.fetchone()
+        if not row:
+            return False, "Data transfer tidak ditemukan atau salah cabang tujuan."
+        prod_name, qty, from_branch, status = row
+        if status == 'COMPLETED':
+            return False, "Transfer ini sudah dikonfirmasi sebelumnya."
+        
+        # Tambahkan stok ke produk di cabang tujuan (jika belum ada, buat baru)
+        cur.execute("SELECT id FROM products_enterprise WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (prod_name, to_branch))
+        if not cur.fetchone():
+            cur.execute("INSERT INTO products_enterprise (product_name, price, hpp, stok, branch_id) VALUES (%s, 50000, 30000, %s, %s);", (prod_name, qty, to_branch))
+        else:
+            cur.execute("UPDATE products_enterprise SET stok = stok + %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (qty, prod_name, to_branch))
+        
+        cur.execute("UPDATE inter_branch_transfers SET status = 'COMPLETED' WHERE id = %s;", (transfer_id,))
+        conn.commit()
+        return True, f"Transfer stok '{prod_name}' sebanyak {qty} unit berhasil diterima dan dicatat di inventaris."
+    except Exception as e:
+        return False, f"Gagal konfirmasi: {e}"
+    finally:
+        cur.close()
+        release_db_connection(conn)
 
 def db_convert_currency(amount: float, from_curr: str) -> str:
     conn = get_db_connection()
@@ -668,7 +737,7 @@ def db_get_stock_balancing_recommendation():
             recommendations_found = True
             b_from = BRANCH_CACHE.get(int(max_branch), f"Cabang {max_branch}")
             b_to = BRANCH_CACHE.get(int(min_branch), f"Cabang {min_branch}")
-            res += f"• **{prod}**:\n  - *Overstock* di **{b_from}** ({int(max_val)} unit)\n  - *Defisit* di **{b_to}** ({int(min_val)} unit)\n  👉 **Rekomendasi**: Transfer 5-10 unit dari {b_from} ke {b_to}.\n\n"
+            res += f"• **{prod}**:\n  - *Overstock* di **{b_from}** ({int(max_val)} unit)\n  - *Defisit* di **{b_to}** ({int(min_val)} unit)\n  👉 **Rekomendasi**: Ketik `transfer stok {prod} 10 dari {b_from} ke {b_to}`.\n\n"
             
     if not recommendations_found:
         res += "✅ Seluruh stok antar cabang saat ini dalam kondisi seimbang."
@@ -706,7 +775,7 @@ def ask_ai_strategic_consultant(user_query: str, branch_id: int):
     except Exception as e:
         return f"❌ Gagal memproses konsultasi AI: {e}"
 
-# --- 11. KONTROL AKSES & RBAC (DENGAN SOFT DELETE & HASHING) ---
+# --- 11. KONTROL AKSES & RBAC ---
 def get_user_context(telegram_id):
     conn = get_db_connection()
     cur = conn.cursor()
@@ -737,7 +806,7 @@ def verify_user_shift_pin(telegram_id: int, pin: str) -> bool:
         try:
             return pwd_context.verify(pin, db_pin)
         except:
-            return db_pin == pin # Fallback if legacy pin is not yet hashed
+            return db_pin == pin
     except Exception:
         return False
     finally:
@@ -1384,8 +1453,23 @@ def db_process_ocr_expense(telegram_id: int, branch_id: int, invoice_no: str, de
         cur.close()
         release_db_connection(conn)
 
-# --- 12. FASTAPI ERP & POS WEBHOOK BRIDGE ---
-app_api = FastAPI(title="AZ.KO Enterprise API Bridge", version="3.5")
+# --- 14. FASTAPI ERP, POS WEBHOOK & TELEGRAM WEBHOOK BRIDGE ---
+app_api = FastAPI(title="AZ.KO Enterprise API Bridge", version="14.1")
+
+@app_api.post("/telegram-webhook")
+async def telegram_webhook_endpoint(request: Request):
+    """Endpoint Webhook Telegram untuk menggantikan long-polling agar respons instan & stabil"""
+    global telegram_app
+    if not telegram_app:
+        raise HTTPException(status_code=503, detail="Telegram application not initialized")
+    try:
+        data = await request.json()
+        update = Update.de_json(data, telegram_app.bot)
+        await telegram_app.process_update(update)
+        return {"status": "ok"}
+    except Exception as e:
+        logger.error(f"Webhook processing error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 @app_api.post("/api/v1/sync-transaction")
 def sync_external_pos_transaction(data: dict, x_api_key: str = Header(None)):
@@ -1420,9 +1504,25 @@ def sync_external_pos_transaction(data: dict, x_api_key: str = Header(None)):
 def run_fastapi_server():
     uvicorn.run(app_api, host="0.0.0.0", port=int(os.getenv("PORT", 8000)), log_level="warning")
 
-# --- 13. AUTOMATED CRON SCHEDULER & SYNC WORKER ---
+# --- 15. AUTOMATED CRON SCHEDULER & BACKUP WORKER ---
 async def scheduled_background_tasks(app_context):
     sync_offline_queue_to_cloud()
+    
+    # Automated Weekly Cloud Backup (Kirim Excel Pro ke Owner setiap Minggu Malam)
+    if datetime.now().weekday() == 6: # Hari Minggu
+        for admin_id in ADMIN_IDS:
+            try:
+                path = await asyncio.to_thread(db_export_excel, 1)
+                with open(path, 'rb') as doc:
+                    await app_context.bot.send_document(
+                        chat_id=admin_id,
+                        document=InputFile(doc, filename=f"Automated_Weekly_Backup_{datetime.now().strftime('%Y-%m-%d')}.xlsx"),
+                        caption="📦 **AUTOMATED CLOUD BACKUP**: Laporan berkala mingguan korporat siap!"
+                    )
+                os.remove(path)
+            except Exception as e:
+                logger.error(f"Gagal kirim backup otomatis ke {admin_id}: {e}")
+
     for admin_id in ADMIN_IDS:
         try:
             conn = get_db_connection()
@@ -1451,7 +1551,7 @@ async def scheduled_background_tasks(app_context):
         except Exception as e:
             logger.error(f"Gagal mengirim daily digest ke {admin_id}: {e}")
 
-# --- 14. HANDLERS TELEGRAM ---
+# --- 16. HANDLERS TELEGRAM ---
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     role, branch_id = get_user_context(user_id)
@@ -1469,10 +1569,10 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         access_info = (
             "👑 **AKSES & PERINTAH OWNER:**\n"
             "• Master Konsolidasi Cabang\n"
+            "• Transfer Stok Antar Cabang (`transfer stok [nama] [qty] dari [asal] ke [tujuan]`)\n"
             "• Konversi Mata Uang (`konversi 150 usd`)\n"
             "• Vendor Invoice Matching (`match vendor [nama] [no_nota] [jumlah]`)\n"
-            "• Loyalty Member (`member daftar [no_hp] [nama]`)\n"
-            "• Keamanan PIN Shift & Immutable Forensics."
+            "• Loyalty Member & Immutable Forensics."
         )
     elif role == 'manager':
         keyboard = [
@@ -1496,8 +1596,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         access_info = (
             "📦 **AKSES & PERINTAH STAFF GUDANG:**\n"
             "• Cek inventaris stok produk real-time\n"
-            "• Prediksi stok habis (Demand Forecasting)\n"
-            "• Pencatatan pembelian stok dari supplier (Purchase Order)."
+            "• Konfirmasi penerimaan transfer stok (`terima transfer [id]`)\n"
+            "• Prediksi stok habis & Purchase Order."
         )
     else:
         keyboard = [
@@ -1512,10 +1612,10 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         
     await update.message.reply_text(
-        f"🤖 **AZ.KO Enterprise Suite (v14.0 Ultimate Pro)**\n"
+        f"🤖 **AZ.KO Enterprise Suite (v14.1 Webhook & Pro)**\n"
         f"• Peran Anda: `{role.upper()}` | Cabang: ID `{branch_id}`\n\n"
         f"{access_info}\n\n"
-        f"💡 *Fitur Enterprise v14.0: Encrypted PIN, Persistent DB Cart, Soft-Delete, Async Non-Blocking!*\n"
+        f"💡 *Fitur v14.1: Telegram Webhook, Automated Cloud Backup, Inter-Branch Transfer Validation.*\n"
         f"Silakan pilih menu di bawah atau ketik perintah teks bebas:", 
         reply_markup=InlineKeyboardMarkup(keyboard), 
         parse_mode="Markdown"
@@ -1674,7 +1774,6 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         photo_bytes = await photo_file.download_as_bytearray()
         prompt = "Analisis gambar nota ini. Balas HANYA JSON: {\"invoice_no\": \"nomor\", \"description\": \"keterangan toko\", \"amount\": angka_total_tanpa_titik}"
         
-        # ASYNC AI CALL
         res = await asyncio.to_thread(call_gemini_ai, prompt, "gemini-3.5-flash-lite", bytes(photo_bytes))
         
         match = re.search(r'```(?:json)?(.*?)```', res.text, re.DOTALL)
@@ -1690,6 +1789,35 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
     if not check_rate_limit(user_id): return
     user_text = full_text.lower()
     role, branch_id = get_user_context(user_id)
+
+    if user_text.startswith("transfer stok"):
+        try:
+            match = re.search(r'transfer stok\s+(.*?)\s+(\d+)\s+dari\s+(.*?)\s+ke\s+(.*)', user_text)
+            if match:
+                prod = match.group(1).strip()
+                qty = int(match.group(2))
+                b_from = extract_branch_id_from_hint(match.group(3), 1)
+                b_to = extract_branch_id_from_hint(match.group(4), 2)
+                msg = db_initiate_inter_branch_transfer(prod, qty, b_from, b_to)
+                await update.message.reply_text(msg[:4000], parse_mode="Markdown")
+                return
+        except Exception:
+            pass
+        await update.message.reply_text("⚠️ Format transfer salah. Contoh: `transfer stok Kopi Susu 10 dari Pusat ke Lahat`", parse_mode="Markdown")
+        return
+
+    if user_text.startswith("terima transfer"):
+        try:
+            nums = re.findall(r'\d+', user_text)
+            if nums:
+                t_id = int(nums[0])
+                success, msg = db_confirm_inter_branch_transfer(t_id, branch_id)
+                await update.message.reply_text(msg[:4000], parse_mode="Markdown")
+                return
+        except Exception:
+            pass
+        await update.message.reply_text("⚠️ Format terima transfer salah. Contoh: `terima transfer 1`", parse_mode="Markdown")
+        return
 
     if user_text.startswith("konversi"):
         try:
@@ -1747,7 +1875,6 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
             await update.message.reply_text("⚠️ Format belanja member salah. Contoh: `member belanja 08123456789 250000`", parse_mode="Markdown")
             return
 
-    # PERBAIKAN STABIL PBKDF2: AMAN TANPA DEPENDENSI BCRYPT VERSION TRAP
     if user_text.startswith("set pin"):
         try:
             match = re.search(r'set pin\s+(.+)', user_text)
@@ -2022,7 +2149,7 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
                 await query.message.reply_photo(photo=photo, caption=msg[:1024], parse_mode="Markdown")
             os.remove(chart_path)
         else:
-            await update.message.reply_text(msg[:4000])
+            await query.message.reply_text(msg[:4000])
         return
 
     if intent == "CONSULTANT" or any(w in user_text for w in ["saran", "strategi", "evaluasi", "bagaimana", "pendapat", "konsul"]):
@@ -2051,7 +2178,6 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         voice_bytes = await voice_file.download_as_bytearray()
         prompt = "Dengarkan audio perintah operasional bisnis ini. Ubah audio ini menjadi transkrip teks perintah operasional secara akurat dalam Bahasa Indonesia."
         
-        # ASYNC AI CALL
         response = await asyncio.to_thread(call_gemini_ai, prompt, "gemini-3.5-flash-lite", None, bytes(voice_bytes))
         
         transcribed_text = response.text.strip()
@@ -2061,8 +2187,9 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.error(f"VOICE ERROR: {e}")
         await update.message.reply_text(f"❌ Gagal proses suara.")
 
-# --- 15. MAIN RUNNER ---
+# --- 17. MAIN RUNNER (WEBHOOK & POLLING DUAL COMPATIBLE) ---
 def main():
+    global telegram_app
     if not TELEGRAM_TOKEN or not GEMINI_API_KEY or not DATABASE_URL or not ERP_API_KEY:
         logger.error("❌ Environment belum lengkap!")
         return
@@ -2071,29 +2198,39 @@ def main():
     init_local_sqlite()
     init_connection_pool()
     
-    api_thread = threading.Thread(target=run_fastapi_server, daemon=True)
-    api_thread.start()
-    logger.info("🚀 Enterprise ERP & POS API Bridge (FastAPI) Berjalan di Background!")
-    
-    app = Application.builder().token(TELEGRAM_TOKEN).build()
+    telegram_app = Application.builder().token(TELEGRAM_TOKEN).build()
     
     scheduler = BackgroundScheduler()
-    scheduler.add_job(lambda: app.job_queue.run_once(scheduled_background_tasks, 0), 'cron', hour=21, minute=0)
-    scheduler.add_job(lambda: app.job_queue.run_once(check_and_trigger_autonomous_restock, 0), 'cron', hour=9, minute=0)
+    scheduler.add_job(lambda: telegram_app.job_queue.run_once(scheduled_background_tasks, 0), 'cron', hour=21, minute=0)
+    scheduler.add_job(lambda: telegram_app.job_queue.run_once(check_and_trigger_autonomous_restock, 0), 'cron', hour=9, minute=0)
     scheduler.start()
     
-    app.add_handler(CommandHandler("start", start_command))
-    app.add_handler(CommandHandler("test_role", test_role_command))
-    app.add_handler(CommandHandler("test_fraud", test_fraud_command))
-    app.add_handler(CommandHandler("test_restock", test_restock_command))
-    app.add_handler(CallbackQueryHandler(menu_callback_handler, pattern="^menu_"))
-    app.add_handler(CallbackQueryHandler(button_callback_handler, pattern="^(app|rej)_"))
-    app.add_handler(MessageHandler(filters.PHOTO | filters.Sticker.ALL, handle_photo))
-    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    telegram_app.add_handler(CommandHandler("start", start_command))
+    telegram_app.add_handler(CommandHandler("test_role", test_role_command))
+    telegram_app.add_handler(CommandHandler("test_fraud", test_fraud_command))
+    telegram_app.add_handler(CommandHandler("test_restock", test_restock_command))
+    telegram_app.add_handler(CallbackQueryHandler(menu_callback_handler, pattern="^menu_"))
+    telegram_app.add_handler(CallbackQueryHandler(button_callback_handler, pattern="^(app|rej)_"))
+    telegram_app.add_handler(MessageHandler(filters.PHOTO | filters.Sticker.ALL, handle_photo))
+    telegram_app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
+    telegram_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise v14.0 Ultimate Pro Berjalan!")
-    app.run_polling()
+    api_thread = threading.Thread(target=run_fastapi_server, daemon=True)
+    api_thread.start()
+    logger.info("🚀 Enterprise ERP, POS & Webhook API Bridge (FastAPI) Berjalan di Background!")
+    
+    if WEBHOOK_URL:
+        # Menggunakan Webhook Telegram
+        import requests
+        webhook_endpoint = f"{WEBHOOK_URL.rstrip('/')}/telegram-webhook"
+        requests.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/setWebhook?url={webhook_endpoint}")
+        logger.info(f"✅ Telegram Webhook Berhasil Didaftarkan ke: {webhook_endpoint}")
+        # Jalankan app tanpa blocking polling karena ditangani FastAPI webhook endpoint
+        telegram_app.run_webhook(listen="0.0.0.0", port=int(os.getenv("PORT", 8000)), url_path="telegram-webhook")
+    else:
+        # Fallback ke Polling jika WEBHOOK_URL belum disetel di environment variables
+        logger.info("✅ Bot AZ.KO Enterprise v14.1 Berjalan Menggunakan Polling!")
+        telegram_app.run_polling()
 
 if __name__ == "__main__":
     main()
