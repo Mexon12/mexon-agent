@@ -42,7 +42,11 @@ logger = logging.getLogger(__name__)
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 DATABASE_URL = os.getenv("DATABASE_URL")
-ERP_API_KEY = os.getenv("ERP_API_KEY", "azko_enterprise_secret_2026")
+ERP_API_KEY = os.getenv("ERP_API_KEY") # Diperketat: tanpa string default rawan
+
+if not ERP_API_KEY:
+    logger.error("❌ CRITICAL: ERP_API_KEY belum disetel di environment variables!")
+
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
 genai.configure(api_key=GEMINI_API_KEY)
@@ -122,99 +126,100 @@ def init_db():
     conn = get_db_connection()
     conn.autocommit = True
     cur = conn.cursor()
-    
-    cur.execute("CREATE TABLE IF NOT EXISTS branches (id SERIAL PRIMARY KEY, name VARCHAR(255) NOT NULL);")
-    cur.execute("INSERT INTO branches (id, name) VALUES (1, 'Cabang Pusat') ON CONFLICT (id) DO NOTHING;")
-    cur.execute("INSERT INTO branches (id, name) VALUES (2, 'Cabang Lahat') ON CONFLICT (id) DO NOTHING;")
-    
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS users (
-            telegram_id BIGINT PRIMARY KEY, 
-            role VARCHAR(50) NOT NULL DEFAULT 'cashier', 
-            branch_id INTEGER DEFAULT 1
-        );
-    """)
-    for admin_id in ADMIN_IDS:
-        cur.execute("INSERT INTO users (telegram_id, role, branch_id) VALUES (%s, 'owner', 1) ON CONFLICT (telegram_id) DO NOTHING;", (admin_id,))
+    try:
+        cur.execute("CREATE TABLE IF NOT EXISTS branches (id SERIAL PRIMARY KEY, name VARCHAR(255) NOT NULL);")
+        cur.execute("INSERT INTO branches (id, name) VALUES (1, 'Cabang Pusat') ON CONFLICT (id) DO NOTHING;")
+        cur.execute("INSERT INTO branches (id, name) VALUES (2, 'Cabang Lahat') ON CONFLICT (id) DO NOTHING;")
+        
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                telegram_id BIGINT PRIMARY KEY, 
+                role VARCHAR(50) NOT NULL DEFAULT 'cashier', 
+                branch_id INTEGER DEFAULT 1
+            );
+        """)
+        for admin_id in ADMIN_IDS:
+            cur.execute("INSERT INTO users (telegram_id, role, branch_id) VALUES (%s, 'owner', 1) ON CONFLICT (telegram_id) DO NOTHING;", (admin_id,))
 
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS products_enterprise (
-            id SERIAL PRIMARY KEY, 
-            product_name VARCHAR(255) NOT NULL, 
-            price NUMERIC(12, 2) NOT NULL DEFAULT 0, 
-            hpp NUMERIC(12, 2) NOT NULL DEFAULT 0, 
-            stok INTEGER NOT NULL DEFAULT 0, 
-            branch_id INTEGER DEFAULT 1
-        );
-    """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS products_enterprise (
+                id SERIAL PRIMARY KEY, 
+                product_name VARCHAR(255) NOT NULL, 
+                price NUMERIC(12, 2) NOT NULL DEFAULT 0, 
+                hpp NUMERIC(12, 2) NOT NULL DEFAULT 0, 
+                stok INTEGER NOT NULL DEFAULT 0, 
+                branch_id INTEGER DEFAULT 1
+            );
+        """)
 
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS sales_transactions (
-            id SERIAL PRIMARY KEY, 
-            telegram_id BIGINT,
-            product_name VARCHAR(255) NOT NULL, 
-            qty INTEGER NOT NULL, 
-            total_revenue NUMERIC(12, 2) NOT NULL, 
-            total_hpp NUMERIC(12, 2) NOT NULL, 
-            tax NUMERIC(12, 2) NOT NULL DEFAULT 0,
-            discount NUMERIC(12, 2) NOT NULL DEFAULT 0,
-            branch_id INTEGER DEFAULT 1, 
-            status VARCHAR(20) DEFAULT 'ACTIVE',
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
-    """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS sales_transactions (
+                id SERIAL PRIMARY KEY, 
+                telegram_id BIGINT,
+                product_name VARCHAR(255) NOT NULL, 
+                qty INTEGER NOT NULL, 
+                total_revenue NUMERIC(12, 2) NOT NULL, 
+                total_hpp NUMERIC(12, 2) NOT NULL, 
+                tax NUMERIC(12, 2) NOT NULL DEFAULT 0,
+                discount NUMERIC(12, 2) NOT NULL DEFAULT 0,
+                branch_id INTEGER DEFAULT 1, 
+                status VARCHAR(20) DEFAULT 'ACTIVE',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
 
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS expenses (
-            id SERIAL PRIMARY KEY, 
-            telegram_id BIGINT,
-            invoice_no VARCHAR(100) DEFAULT '-',
-            description TEXT NOT NULL, 
-            amount NUMERIC(12, 2) NOT NULL, 
-            branch_id INTEGER DEFAULT 1, 
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
-    """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS expenses (
+                id SERIAL PRIMARY KEY, 
+                telegram_id BIGINT,
+                invoice_no VARCHAR(100) DEFAULT '-',
+                description TEXT NOT NULL, 
+                amount NUMERIC(12, 2) NOT NULL, 
+                branch_id INTEGER DEFAULT 1, 
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
 
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS purchases (
-            id SERIAL PRIMARY KEY, 
-            supplier_name VARCHAR(255) NOT NULL, 
-            product_name VARCHAR(255) NOT NULL, 
-            qty INTEGER NOT NULL, 
-            total_cost NUMERIC(12, 2) NOT NULL, 
-            branch_id INTEGER DEFAULT 1, 
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
-    """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS purchases (
+                id SERIAL PRIMARY KEY, 
+                supplier_name VARCHAR(255) NOT NULL, 
+                product_name VARCHAR(255) NOT NULL, 
+                qty INTEGER NOT NULL, 
+                total_cost NUMERIC(12, 2) NOT NULL, 
+                branch_id INTEGER DEFAULT 1, 
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
 
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS shifts (
-            id SERIAL PRIMARY KEY,
-            telegram_id BIGINT NOT NULL,
-            status VARCHAR(20) NOT NULL,
-            start_cash NUMERIC(12, 2) DEFAULT 0,
-            end_cash NUMERIC(12, 2) DEFAULT 0,
-            branch_id INTEGER DEFAULT 1,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
-    """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS shifts (
+                id SERIAL PRIMARY KEY,
+                telegram_id BIGINT NOT NULL,
+                status VARCHAR(20) NOT NULL,
+                start_cash NUMERIC(12, 2) DEFAULT 0,
+                end_cash NUMERIC(12, 2) DEFAULT 0,
+                branch_id INTEGER DEFAULT 1,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
 
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS pending_approvals (
-            id SERIAL PRIMARY KEY,
-            requester_id BIGINT NOT NULL,
-            branch_id INTEGER NOT NULL,
-            action_type VARCHAR(50) NOT NULL,
-            action_data TEXT NOT NULL,
-            status VARCHAR(20) DEFAULT 'PENDING',
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
-    """)
-    
-    cur.execute("CREATE TABLE IF NOT EXISTS audit_logs (id SERIAL PRIMARY KEY, telegram_id BIGINT NOT NULL, action VARCHAR(100) NOT NULL, details TEXT NOT NULL, branch_id INTEGER, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);")
-    cur.close()
-    release_db_connection(conn)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS pending_approvals (
+                id SERIAL PRIMARY KEY,
+                requester_id BIGINT NOT NULL,
+                branch_id INTEGER NOT NULL,
+                action_type VARCHAR(50) NOT NULL,
+                action_data TEXT NOT NULL,
+                status VARCHAR(20) DEFAULT 'PENDING',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+        
+        cur.execute("CREATE TABLE IF NOT EXISTS audit_logs (id SERIAL PRIMARY KEY, telegram_id BIGINT NOT NULL, action VARCHAR(100) NOT NULL, details TEXT NOT NULL, branch_id INTEGER, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);")
+    finally:
+        cur.close()
+        release_db_connection(conn)
     load_branch_cache()
 
 # --- 5. AUDIT TRAIL LOGGING ---
@@ -942,9 +947,11 @@ async def send_daily_digest(app_context):
     for admin_id in ADMIN_IDS:
         try:
             conn = get_db_connection()
-            df_sales = pd.read_sql_query("SELECT SUM(total_revenue) as omset FROM sales_transactions WHERE status = 'ACTIVE';", conn)
-            df_exp = pd.read_sql_query("SELECT SUM(amount) as exp FROM expenses;", conn)
-            release_db_connection(conn)
+            try:
+                df_sales = pd.read_sql_query("SELECT SUM(total_revenue) as omset FROM sales_transactions WHERE status = 'ACTIVE';", conn)
+                df_exp = pd.read_sql_query("SELECT SUM(amount) as exp FROM expenses;", conn)
+            finally:
+                release_db_connection(conn)
             
             total_omset = float(df_sales['omset'].iloc[0]) if not df_sales.empty and pd.notna(df_sales['omset'].iloc[0]) else 0
             total_exp = float(df_exp['exp'].iloc[0]) if not df_exp.empty and pd.notna(df_exp['exp'].iloc[0]) else 0
@@ -1324,7 +1331,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 
                 if amount > 100000 and role == 'cashier':
                     approval_id = request_approval_for_expense(user_id, branch_id, desc, amount)
-                    keyboard = [[InlineKeyboardButton("✅ Setujui", callback_data=f"app_exp_{approval_id}"), InlineKeyboardButton("❌ Tolak", callback_data=f"rej_exp_{approval_id} কন্যা")]]
+                    # DIPERBAIKI: Karakter asing dibersihkan pada callback_data tolak
+                    keyboard = [[InlineKeyboardButton("✅ Setujui", callback_data=f"app_exp_{approval_id}"), InlineKeyboardButton("❌ Tolak", callback_data=f"rej_exp_{approval_id}")]]
                     for admin_id in ADMIN_IDS:
                         await context.bot.send_message(chat_id=admin_id, text=f"⚠️ **Persetujuan Pengeluaran**\nCabang {branch_id}: {desc} (Rp {amount:,.0f})", reply_markup=InlineKeyboardMarkup(keyboard))
                     await update.message.reply_text("⏳ Pengeluaran > Rp 100rb memerlukan persetujuan Owner.")
@@ -1424,8 +1432,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # --- 14. MAIN RUNNER ---
 def main():
-    if not TELEGRAM_TOKEN or not GEMINI_API_KEY or not DATABASE_URL:
-        logger.error("❌ Environment belum lengkap!")
+    if not TELEGRAM_TOKEN or not GEMINI_API_KEY or not DATABASE_URL or not ERP_API_KEY:
+        logger.error("❌ Environment belum lengkap! Pastikan TELEGRAM_TOKEN, GEMINI_API_KEY, DATABASE_URL, dan ERP_API_KEY sudah terisi.")
         return
         
     init_db()
