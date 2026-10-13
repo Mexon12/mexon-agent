@@ -56,8 +56,8 @@ ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
 genai.configure(api_key=GEMINI_API_KEY)
 
-# Security & Hashing Context
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+# Security & Hashing Context (Menggunakan pbkdf2_sha256 agar 100% kompatibel stabil di Python 3.13)
+pwd_context = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
 
 USER_LAST_ACTION = {}
 SPAM_COOLDOWN_SECONDS = 1.0
@@ -1747,15 +1747,13 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
             await update.message.reply_text("⚠️ Format belanja member salah. Contoh: `member belanja 08123456789 250000`", parse_mode="Markdown")
             return
 
-    # PERBAIKAN MUTLAK: MENGAMANKAN BCRYPT MAX 72 BYTES DENGAN ENKODE UTF-8 EXPLICIT
+    # PERBAIKAN STABIL PBKDF2: AMAN TANPA DEPENDENSI BCRYPT VERSION TRAP
     if user_text.startswith("set pin"):
         try:
             match = re.search(r'set pin\s+(.+)', user_text)
             if match:
                 new_pin = match.group(1).strip()
-                # Potong secara ketat berdasarkan byte utf-8 maksimal 72 byte
-                safe_pin = new_pin.encode('utf-8')[:72].decode('utf-8', errors='ignore')
-                hashed_pin = pwd_context.hash(safe_pin) 
+                hashed_pin = pwd_context.hash(new_pin) 
                 
                 conn = get_db_connection()
                 cur = conn.cursor()
@@ -1765,7 +1763,7 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
                 release_db_connection(conn)
                 
                 log_audit_action(user_id, "SET_PIN", f"Update security PIN shift", branch_id)
-                await update.message.reply_text(f"✅ PIN Shift Anda berhasil diperbarui dan telah dienkripsi.", parse_mode="Markdown")
+                await update.message.reply_text(f"✅ PIN Shift Anda berhasil diperbarui secara aman dan terenkripsi.", parse_mode="Markdown")
             else:
                 await update.message.reply_text("⚠️ Format salah. Contoh: `set pin 5678`", parse_mode="Markdown")
         except Exception as e:
