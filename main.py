@@ -1155,7 +1155,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         
     await update.message.reply_text(
-        f"🤖 **AZ.KO Enterprise Suite (v12.9.6)**\n"
+        f"🤖 **AZ.KO Enterprise Suite (v12.9.7)**\n"
         f"• Peran Anda: `{role.upper()}` | Cabang: ID `{branch_id}`\n\n"
         f"{access_info}\n\n"
         f"💡 *Tips: Anda juga bisa mengirim Voice Note perintah operasional!*\n"
@@ -1687,7 +1687,7 @@ def main():
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise v12.9.6 Berjalan!")
+    logger.info("✅ Bot AZ.KO Enterprise v12.9.7 Berjalan!")
     app.run_polling()
 
 if __name__ == "__main__":
