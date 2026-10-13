@@ -68,7 +68,10 @@ def init_connection_pool():
 
 def get_db_connection():
     if db_pool:
-        return db_pool.getconn()
+        try:
+            return db_pool.getconn()
+        except Exception:
+            pass
     return psycopg2.connect(DATABASE_URL)
 
 def release_db_connection(conn):
@@ -88,7 +91,7 @@ def check_rate_limit(user_id: int) -> bool:
     USER_LAST_ACTION[user_id] = now
     return True
 
-# --- 3. LOCAL SQLITE FALLBACK ---
+# --- 3. LOCAL SQLITE FALLBACK & OFFLINE QUEUE ---
 LOCAL_DB_FILE = "azko_local_offline.db"
 
 def init_local_sqlite():
@@ -99,11 +102,64 @@ def init_local_sqlite():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             action_type TEXT,
             payload TEXT,
+            status TEXT DEFAULT 'PENDING',
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
     """)
     conn.commit()
     conn.close()
+
+def log_offline_action(action_type: str, payload: dict):
+    try:
+        conn = sqlite3.connect(LOCAL_DB_FILE)
+        cur = conn.cursor()
+        cur.execute("INSERT INTO local_offline_queue (action_type, payload, status) VALUES (?, ?, 'PENDING');",
+                    (action_type, json.dumps(payload)))
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        logger.error(f"Gagal mencatat antrean offline: {e}")
+
+def sync_offline_queue_to_cloud():
+    """Background worker untuk sinkronisasi antrean offline ke PostgreSQL saat online"""
+    try:
+        conn_sqlite = sqlite3.connect(LOCAL_DB_FILE)
+        cur_sqlite = conn_sqlite.cursor()
+        cur_sqlite.execute("SELECT id, action_type, payload FROM local_offline_queue WHERE status = 'PENDING';")
+        rows = cur_sqlite.fetchall()
+        if not rows:
+            conn_sqlite.close()
+            return
+
+        conn_pg = get_db_connection()
+        cur_pg = conn_pg.cursor()
+
+        for q_id, action_type, payload_str in rows:
+            data = json.loads(payload_str)
+            try:
+                if action_type == "CHECKOUT":
+                    cur_pg.execute(
+                        "INSERT INTO sales_transactions (telegram_id, product_name, qty, total_revenue, total_hpp, tax, discount, branch_id, status) VALUES (%s, %s, %s, %s, %s, %s, 0, %s, 'ACTIVE');",
+                        (data['telegram_id'], data['product_name'], data['qty'], data['total_revenue'], data['total_hpp'], data['tax'], data['branch_id'])
+                    )
+                    conn_pg.commit()
+                elif action_type == "EXPENSE":
+                    cur_pg.execute(
+                        "INSERT INTO expenses (telegram_id, invoice_no, description, amount, branch_id) VALUES (%s, '-', %s, %s, %s);",
+                        (data['telegram_id'], data['description'], data['amount'], data['branch_id'])
+                    )
+                    conn_pg.commit()
+                
+                cur_sqlite.execute("UPDATE local_offline_queue SET status = 'SYNCED' WHERE id = ?;", (q_id,))
+                conn_sqlite.commit()
+            except Exception as ex:
+                logger.error(f"Gagal sinkronisasi item antrean {q_id}: {ex}")
+        
+        cur_pg.close()
+        release_db_connection(conn_pg)
+        conn_sqlite.close()
+    except Exception as e:
+        logger.error(f"Offline sync background error: {e}")
 
 # --- 4. INISIALISASI DATABASE & CACHE STATIS ---
 BRANCH_CACHE = {}
@@ -135,11 +191,14 @@ def init_db():
             CREATE TABLE IF NOT EXISTS users (
                 telegram_id BIGINT PRIMARY KEY, 
                 role VARCHAR(50) NOT NULL DEFAULT 'cashier', 
-                branch_id INTEGER DEFAULT 1
+                branch_id INTEGER DEFAULT 1,
+                shift_pin VARCHAR(10) DEFAULT '1234'
             );
         """)
+        cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS shift_pin VARCHAR(10) DEFAULT '1234';")
+
         for admin_id in ADMIN_IDS:
-            cur.execute("INSERT INTO users (telegram_id, role, branch_id) VALUES (%s, 'owner', 1) ON CONFLICT (telegram_id) DO NOTHING;", (admin_id,))
+            cur.execute("INSERT INTO users (telegram_id, role, branch_id, shift_pin) VALUES (%s, 'owner', 1, '1234') ON CONFLICT (telegram_id) DO NOTHING;", (admin_id,))
 
         cur.execute("""
             CREATE TABLE IF NOT EXISTS products_enterprise (
@@ -207,6 +266,34 @@ def init_db():
         """)
         cur.execute("ALTER TABLE shifts ADD COLUMN IF NOT EXISTS expected_cash NUMERIC(12, 2) DEFAULT 0;")
         cur.execute("ALTER TABLE shifts ADD COLUMN IF NOT EXISTS discrepancy NUMERIC(12, 2) DEFAULT 0;")
+
+        # --- 1B. TABEL BARU: RETUR & REFUNDS ---
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS returns_refunds (
+                id SERIAL PRIMARY KEY,
+                sale_id INTEGER,
+                product_name VARCHAR(255) NOT NULL,
+                qty_returned INTEGER NOT NULL,
+                refund_amount NUMERIC(12, 2) NOT NULL,
+                reason TEXT,
+                branch_id INTEGER DEFAULT 1,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+
+        # --- 1C. TABEL BARU: ACCOUNTS RECEIVABLE (PIUTANG TEMPO B2B) ---
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS credit_ledger (
+                id SERIAL PRIMARY KEY,
+                customer_name VARCHAR(255) NOT NULL,
+                total_credit NUMERIC(12, 2) NOT NULL,
+                paid_amount NUMERIC(12, 2) DEFAULT 0,
+                due_date DATE,
+                status VARCHAR(20) DEFAULT 'UNPAID',
+                branch_id INTEGER DEFAULT 1,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
 
         cur.execute("""
             CREATE TABLE IF NOT EXISTS pending_approvals (
@@ -467,6 +554,21 @@ def get_user_context(telegram_id):
         return 'cashier', 1
     return row[0].lower(), row[1]
 
+def verify_user_shift_pin(telegram_id: int, pin: str) -> bool:
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT shift_pin FROM users WHERE telegram_id = %s;", (telegram_id,))
+        row = cur.fetchone()
+        if not row:
+            return pin == '1234'
+        return str(row[0]) == str(pin)
+    except Exception:
+        return False
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
 def db_set_user_role_branch(admin_id: int, target_id: int, new_role: str, branch_id: int):
     conn = get_db_connection()
     cur = conn.cursor()
@@ -679,14 +781,14 @@ def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False):
     if telegram_id not in USER_CARTS or not USER_CARTS[telegram_id]:
         return "🛒 Keranjang kosong."
     
-    conn = get_db_connection()
-    cur = conn.cursor()
     cart_items = USER_CARTS[telegram_id]
     summary_msg = "🧾 **STRUK TRANSAKSI**\n\n"
     grand_total_rev = 0
     low_stock_alerts = []
 
     try:
+        conn = get_db_connection()
+        cur = conn.cursor()
         for item in cart_items:
             p_name, qty, price, hpp = item["product_name"], item["qty"], item["price"], item["hpp"]
             base_rev = price * qty
@@ -707,16 +809,31 @@ def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False):
             summary_msg += f"• {qty}x {p_name} = Rp {total_rev:,.0f}\n"
 
         conn.commit()
+        cur.close()
+        release_db_connection(conn)
         USER_CARTS[telegram_id] = []
         summary_msg += f"\n💰 **Total: Rp {grand_total_rev:,.0f}**"
         if low_stock_alerts:
             summary_msg += "\n\n" + "\n".join(low_stock_alerts)
         return summary_msg
     except Exception as e:
-        return f"❌ Gagal Checkout: {e}"
-    finally:
-        cur.close()
-        release_db_connection(conn)
+        # --- FITUR 1: OFFLINE-FIRST QUEUE FALLBACK ---
+        logger.warning(f"Koneksi cloud gagal ({e}), menyimpan transaksi ke offline queue lokal...")
+        for item in cart_items:
+            p_name, qty, price, hpp = item["product_name"], item["qty"], item["price"], item["hpp"]
+            base_rev = price * qty
+            total_rev = base_rev + (base_rev * 0.11 if use_tax else 0.0)
+            log_offline_action("CHECKOUT", {
+                "telegram_id": telegram_id,
+                "product_name": p_name,
+                "qty": qty,
+                "total_revenue": total_rev,
+                "total_hpp": hpp * qty,
+                "tax": base_rev * 0.11 if use_tax else 0.0,
+                "branch_id": branch_id
+            })
+        USER_CARTS[telegram_id] = []
+        return "⚠️ **MODE OFFLINE AKTIF**: Koneksi database terputus. Transaksi disimpan ke antrean lokal dan akan disinkronkan otomatis begitu online."
 
 def db_add_purchase(telegram_id: int, branch_id: int, supplier_name: str, product_name: str, qty: int, total_cost: float):
     conn = get_db_connection()
@@ -735,6 +852,75 @@ def db_add_purchase(telegram_id: int, branch_id: int, supplier_name: str, produc
         return f"✅ **PEMBELIAN STOK BERHASIL**\n• Supplier: {supplier_name}\n• Produk: {product_name} ({qty} unit)"
     except Exception as e:
         return f"❌ Gagal: {e}"
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+# --- FITUR 2: MANAJEMEN RETUR & PEMBATALAN STOK PARSIAL ---
+def db_process_return(telegram_id: int, branch_id: int, sale_id: int, qty_to_return: int, reason: str):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT product_name, qty, total_revenue FROM sales_transactions WHERE id = %s AND branch_id = %s AND status = 'ACTIVE';", (sale_id, branch_id))
+        row = cur.fetchone()
+        if not row:
+            return "⚠️ Transaksi aktif dengan ID tersebut tidak ditemukan."
+        
+        prod_name, original_qty, total_rev = row
+        if qty_to_return > original_qty:
+            return f"⚠️ Qty retur ({qty_to_return}) melebihi jumlah asli transaksi ({original_qty})."
+        
+        unit_price = float(total_rev) / original_qty
+        refund_amt = unit_price * qty_to_return
+
+        # Kembalikan stok
+        cur.execute("UPDATE products_enterprise SET stok = stok + %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (qty_to_return, prod_name, branch_id))
+        # Catat ke tabel returns
+        cur.execute("INSERT INTO returns_refunds (sale_id, product_name, qty_returned, refund_amount, reason, branch_id) VALUES (%s, %s, %s, %s, %s, %s);",
+                    (sale_id, prod_name, qty_to_return, refund_amt, reason, branch_id))
+        conn.commit()
+        log_audit_action(telegram_id, "PROCESS_RETURN", f"Retur {qty_to_return}x {prod_name} (Refund: Rp {refund_amt:,.0f})", branch_id)
+        return f"✅ **RETUR BERHASIL DIPROSES**\n• Produk: {qty_to_return}x {prod_name}\n• Dana Dikembalikan: `Rp {refund_amt:,.0f}`\n• Alasan: {reason}"
+    except Exception as e:
+        return f"❌ Gagal memproses retur: {e}"
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+# --- FITUR 4: ACCOUNTS RECEIVABLE / B2B CREDIT LEDGER ---
+def db_manage_credit_ledger(action: str, branch_id: int, customer_name: str, amount: float, due_days: int = 30):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        if action.upper() == "ADD":
+            due_date = datetime.now() + timedelta(days=due_days)
+            cur.execute("INSERT INTO credit_ledger (customer_name, total_credit, paid_amount, due_date, status, branch_id) VALUES (%s, %s, 0, %s, 'UNPAID', %s);",
+                        (customer_name.strip().title(), amount, due_date.date(), branch_id))
+            conn.commit()
+            return f"📒 **PIUTANG B2B DICATAT**\n• Pelanggan: {customer_name.strip().title()}\n• Total Piutang: `Rp {amount:,.0f}`\n• Jatuh Tempo: {due_date.strftime('%Y-%m-%d')}"
+        elif action.upper() == "PAY":
+            cur.execute("SELECT id, total_credit, paid_amount FROM credit_ledger WHERE LOWER(customer_name) = LOWER(%s) AND status = 'UNPAID' AND branch_id = %s;", (customer_name, branch_id))
+            row = cur.fetchone()
+            if not row:
+                return f"⚠️ Tidak ada piutang aktif untuk pelanggan '{customer_name}'."
+            c_id, total_cred, paid_amt = row
+            new_paid = float(paid_amt) + amount
+            new_status = 'PAID' if new_paid >= float(total_cred) else 'UNPAID'
+            cur.execute("UPDATE credit_ledger SET paid_amount = %s, status = %s WHERE id = %s;", (new_paid, new_status, c_id))
+            conn.commit()
+            return f"✅ **CICILAN/PELUNASAN PIUTANG DITERIMA**\n• Pelanggan: {customer_name}\n• Dibayar: `Rp {amount:,.0f}`\n• Status Piutang: `{new_status}`"
+        elif action.upper() == "LIST":
+            df_cred = pd.read_sql_query("SELECT customer_name, total_credit, paid_amount, due_date, status FROM credit_ledger WHERE branch_id = %s;", conn, params=(branch_id,))
+            if df_cred.empty:
+                return "📒 Belum ada data piutang pelanggan."
+            res = f"📒 **DAFTAR PIUTANG (ACCOUNTS RECEIVABLE)**\n\n"
+            for _, r in df_cred.iterrows():
+                sisa = float(r['total_credit']) - float(r['paid_amount'])
+                res += f"• **{r['customer_name']}**: Total Rp {float(r['total_credit']):,.0f} | Sisa Sektor: **Rp {sisa:,.0f}** | Status: `{r['status']}` (Due: {r['due_date']})\n"
+            return res
+        return "⚠️ Aksi piutang tidak valid."
+    except Exception as e:
+        return f"❌ Gagal memproses kredit ledger: {e}"
     finally:
         cur.close()
         release_db_connection(conn)
@@ -842,7 +1028,13 @@ def execute_approved_expense(approval_id: int):
         amount = data["amount"]
         tg_id = data.get("telegram_id")
         
-        cur.execute("INSERT INTO expenses (telegram_id, invoice_no, description, amount, branch_id) VALUES (%s, '-', %s, %s, %s);", (tg_id, desc, amount, branch_id))
+        try:
+            cur.execute("INSERT INTO expenses (telegram_id, invoice_no, description, amount, branch_id) VALUES (%s, '-', %s, %s, %s);", (tg_id, desc, amount, branch_id))
+            conn.commit()
+        except Exception:
+            # Fallback offline
+            log_offline_action("EXPENSE", {"telegram_id": tg_id, "description": desc, "amount": amount, "branch_id": branch_id})
+
         cur.execute("UPDATE pending_approvals SET status = 'APPROVED' WHERE id = %s;", (approval_id,))
         conn.commit()
         return True, f"Pengeluaran '{desc}' sebesar Rp {amount:,.0f} disetujui & dicatat."
@@ -1024,7 +1216,7 @@ def db_process_ocr_expense(telegram_id: int, branch_id: int, invoice_no: str, de
         release_db_connection(conn)
 
 # --- 12. FASTAPI ERP & POS WEBHOOK BRIDGE ---
-app_api = FastAPI(title="AZ.KO Enterprise API Bridge", version="2.0")
+app_api = FastAPI(title="AZ.KO Enterprise API Bridge", version="3.0")
 
 @app_api.post("/api/v1/sync-transaction")
 def sync_external_pos_transaction(data: dict, x_api_key: str = Header(None)):
@@ -1059,8 +1251,9 @@ def sync_external_pos_transaction(data: dict, x_api_key: str = Header(None)):
 def run_fastapi_server():
     uvicorn.run(app_api, host="0.0.0.0", port=int(os.getenv("PORT", 8000)), log_level="warning")
 
-# --- 13. AUTOMATED CRON SCHEDULER ---
-async def send_daily_digest(app_context):
+# --- 13. AUTOMATED CRON SCHEDULER & SYNC WORKER ---
+async def scheduled_background_tasks(app_context):
+    sync_offline_queue_to_cloud()
     for admin_id in ADMIN_IDS:
         try:
             conn = get_db_connection()
@@ -1102,31 +1295,28 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("📁 Unduh Excel Pro", callback_data="menu_excel"), InlineKeyboardButton("🔮 Prediksi Cash Flow", callback_data="menu_cashflow")],
             [InlineKeyboardButton("🎙️ Voice Briefing", callback_data="menu_voice"), InlineKeyboardButton("🏆 Rapor Kasir", callback_data="menu_scorecard")],
             [InlineKeyboardButton("📑 Cek Pajak PPN", callback_data="menu_tax"), InlineKeyboardButton("⚖️ Balancing Stok", callback_data="menu_balancing")],
-            [InlineKeyboardButton("👑 Master Konsolidasi 250+ Cabang", callback_data="menu_master")]
+            [InlineKeyboardButton("📒 Cek Piutang B2B", callback_data="menu_credit"), InlineKeyboardButton("👑 Master Konsolidasi", callback_data="menu_master")]
         ]
         access_info = (
             "👑 **AKSES & PERINTAH OWNER:**\n"
-            "• Master Konsolidasi 250+ Cabang\n"
-            "• Simulasi tes fraud (`/test_fraud`), Test Restock (`/test_restock`)\n"
-            "• Mengatur role user (`set role [id] [role] [branch_id]`)\n"
-            "• Menghapus user (`remove user [id]`)\n"
-            "• Approval pengeluaran besar & Konsultasi AI CFO\n"
-            "• Akses penuh seluruh fitur & laporan keuangan."
+            "• Master Konsolidasi Cabang\n"
+            "• Pelacakan Piutang (`piutang list`, `piutang bayar [nama] [jumlah]`)\n"
+            "• Keamanan PIN Shift (`set pin [nomor_pin]`)\n"
+            "• Approval pengeluaran & Konsultasi AI CFO."
         )
     elif role == 'manager':
         keyboard = [
             [InlineKeyboardButton("📊 Laporan Keuangan", callback_data="menu_analytics"), InlineKeyboardButton("📦 Cek Stok", callback_data="menu_stock")],
             [InlineKeyboardButton("📁 Unduh Excel Pro", callback_data="menu_excel"), InlineKeyboardButton("🔮 Prediksi Cash Flow", callback_data="menu_cashflow")],
             [InlineKeyboardButton("🎙️ Voice Briefing", callback_data="menu_voice"), InlineKeyboardButton("🏆 Rapor Kasir", callback_data="menu_scorecard")],
-            [InlineKeyboardButton("📑 Cek Pajak PPN", callback_data="menu_tax"), InlineKeyboardButton("⚖️ Balancing Stok", callback_data="menu_balancing")]
+            [InlineKeyboardButton("📒 Cek Piutang B2B", callback_data="menu_credit")]
         ]
         access_info = (
             "👔 **AKSES & PERINTAH MANAGER:**\n"
             "• Laporan keuangan & analitik cabang\n"
-            "• Prediksi cash flow & demand forecasting\n"
-            "• Export Excel Pro & Rapor kinerja kasir\n"
-            "• Cek pajak PPN & rekomendasi balancing stok\n"
-            "• Buka / tutup shift kasir dengan rekonsiliasi kas."
+            "• Manajemen retur barang (`retur [id_transaksi] [qty] [alasan]`)\n"
+            "• Manajemen piutang pelanggan B2B\n"
+            "• Buka/tutup shift kasir dengan verifikasi PIN."
         )
     elif role == 'staff_gudang':
         keyboard = [
@@ -1137,7 +1327,6 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "📦 **AKSES & PERINTAH STAFF GUDANG:**\n"
             "• Cek inventaris stok produk real-time\n"
             "• Prediksi stok habis (Demand Forecasting)\n"
-            "• Rekomendasi balancing & transfer stok antar cabang\n"
             "• Pencatatan pembelian stok dari supplier (Purchase Order)."
         )
     else:
@@ -1146,20 +1335,18 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ]
         access_info = (
             "🛒 **AKSES & PERINTAH KASIR:**\n"
-            "• Menambah produk ke keranjang belanja\n"
-            "• Checkout transaksi dengan/tanpa PPN 11%\n"
-            "• Pembatalan transaksi terakhir (*void* / *batalkan*)\n"
-            "• Buka shift (`buka shift [kas_awal]`)\n"
-            "• Tutup shift & rekonsiliasi kas (`tutup shift [kas_fisik]`)\n"
-            "• Scan nota pengeluaran via kamera (OCR Vision)."
+            "• Menambah produk ke keranjang belanja & Checkout (Offline-First Ready)\n"
+            "• Buka shift dengan PIN (`buka shift [kas_awal] pin [PIN]`)\n"
+            "• Tutup shift dengan PIN (`tutup shift [kas_fisik] pin [PIN]`)\n"
+            "• Retur barang (`retur [id] [qty] [alasan]`)."
         )
         
     await update.message.reply_text(
-        f"🤖 **AZ.KO Enterprise Suite (v12.9.7)**\n"
+        f"🤖 **AZ.KO Enterprise Suite (v13.0.0 Pro)**\n"
         f"• Peran Anda: `{role.upper()}` | Cabang: ID `{branch_id}`\n\n"
         f"{access_info}\n\n"
-        f"💡 *Tips: Anda juga bisa mengirim Voice Note perintah operasional!*\n"
-        f"Silakan pilih menu operasional di bawah atau ketik perintah teks bebas:", 
+        f"💡 *Fitur Baru: Offline Queue, Retur Parsial, PIN Shift Security, & Piutang B2B Ledger.*\n"
+        f"Silakan pilih menu di bawah atau ketik perintah teks bebas:", 
         reply_markup=InlineKeyboardMarkup(keyboard), 
         parse_mode="Markdown"
     )
@@ -1173,7 +1360,7 @@ async def test_role_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     simulated_role = args[0].lower()
     if simulated_role not in ['owner', 'manager', 'staff_gudang', 'cashier']:
-        await update.message.reply_text("⚠️ Role tidak valid. Pilih: owner, manager, staff_gudang, atau cashier.")
+        await update.message.reply_text("⚠️ Role tidak valid.")
         return
         
     conn = get_db_connection()
@@ -1185,108 +1372,34 @@ async def test_role_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cur.close()
         release_db_connection(conn)
         
-    await update.message.reply_text(f"🧪 **Simulasi Role Berhasil Diubah!**\nPeran Anda saat ini diuji sebagai: `{simulated_role.upper()}`.\n\nSilakan ketik /start untuk melihat perubahan menu tombol dan daftar akses secara instan.", parse_mode="Markdown")
+    await update.message.reply_text(f"🧪 **Simulasi Role Berhasil Diubah!**\nPeran Anda saat ini: `{simulated_role.upper()}`.\nKetik /start untuk melihat menu.", parse_mode="Markdown")
 
 async def test_fraud_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     role, branch_id = get_user_context(user_id)
-    
     if role != 'owner':
-        await update.message.reply_text("⛔ Perintah ini khusus untuk Owner.")
+        await update.message.reply_text("⛔ Khusus Owner.")
         return
-
     conn = get_db_connection()
     cur = conn.cursor()
     try:
         for i in range(3):
-            cur.execute(
-                """
-                INSERT INTO sales_transactions (telegram_id, product_name, qty, total_revenue, total_hpp, tax, discount, branch_id, status)
-                VALUES (%s, 'Produk Dummy Test', 1, 50000, 30000, 0, 0, %s, 'VOIDED');
-                """,
-                (user_id, branch_id)
-            )
+            cur.execute("INSERT INTO sales_transactions (telegram_id, product_name, qty, total_revenue, total_hpp, tax, discount, branch_id, status) VALUES (%s, 'Dummy', 1, 50000, 30000, 0, 0, %s, 'VOIDED');", (user_id, branch_id))
         conn.commit()
-    except Exception as e:
-        await update.message.reply_text(f"❌ Gagal inject data fraud: {e}")
-        return
     finally:
         cur.close()
         release_db_connection(conn)
-
     alerts = check_and_alert_fraud(branch_id, context)
-    if alerts:
-        await update.message.reply_text("🧪 **Simulasi Fraud Berhasil Dijalankan!**\n\n" + "\n".join(alerts), parse_mode="Markdown")
-    else:
-        await update.message.reply_text("⚠️ Data void masuk, tetapi alert belum terpicu.")
+    await update.message.reply_text("🧪 **Simulasi Fraud Dijalankan!**\n\n" + ("\n".join(alerts) if alerts else "Aman."))
 
 async def test_restock_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     role, branch_id = get_user_context(user_id)
-    
     if role != 'owner':
-        await update.message.reply_text("⛔ Perintah ini khusus untuk Owner.")
+        await update.message.reply_text("⛔ Khusus Owner.")
         return
-
-    conn = get_db_connection()
-    cur = conn.cursor()
-    try:
-        cur.execute("SELECT branch_id, product_name, stok FROM products_enterprise WHERE stok <= 3;")
-        critical_items = cur.fetchall()
-    finally:
-        cur.close()
-        release_db_connection(conn)
-
-    if not critical_items:
-        await update.message.reply_text("✅ Tidak ada produk dengan stok kritis (<= 3 unit) saat ini.")
-        return
-
-    count = 0
-    for b_id, product_name, stok in critical_items:
-        branch_name = BRANCH_CACHE.get(b_id, f"Cabang {b_id}")
-        reorder_qty = 20
-        est_cost = reorder_qty * 15000
-        supplier = "Supplier Utama Korporat"
-
-        conn = get_db_connection()
-        cur = conn.cursor()
-        try:
-            action_data = json.dumps({
-                "supplier_name": supplier,
-                "product_name": product_name,
-                "qty": reorder_qty,
-                "total_cost": est_cost
-            })
-            cur.execute(
-                "INSERT INTO pending_approvals (requester_id, branch_id, action_type, action_data) VALUES (0, %s, 'AUTO_PO', %s) RETURNING id;",
-                (b_id, action_data)
-            )
-            approval_id = cur.fetchone()[0]
-            conn.commit()
-
-            keyboard = [[
-                InlineKeyboardButton("📦 Setujui PO Otomatis", callback_data=f"app_po_{approval_id}"),
-                InlineKeyboardButton("❌ Tolak", callback_data=f"rej_po_{approval_id}")
-            ]]
-            
-            await update.message.reply_text(
-                f"🤖 **AUTONOMOUS RESTOCK AGENT (TEST)**\n\n"
-                f"• Cabang: `{branch_name}`\n"
-                f"• Produk Kritis: `{product_name}` (Sisa: {stok} unit)\n"
-                f"• **AI Rekomendasi**: Auto-Purchase Order sebanyak {reorder_qty} unit ke {supplier}.\n\n"
-                f"Setujui pemesanan ini?",
-                reply_markup=InlineKeyboardMarkup(keyboard),
-                parse_mode="Markdown"
-            )
-            count += 1
-        except Exception as e:
-            await update.message.reply_text(f"❌ Error test restock: {e}")
-        finally:
-            cur.close()
-            release_db_connection(conn)
-
-    if count == 0:
-        await update.message.reply_text("⚠️ Gagal memicu draf PO.")
+    check_and_trigger_autonomous_restock(context)
+    await update.message.reply_text("🤖 Cek autonomous restock dijalankan.")
 
 async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -1297,7 +1410,7 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
 
     if data == "menu_analytics":
         if role == 'staff_gudang':
-            await query.message.reply_text("⛔ Akses ditolak: Staff Gudang tidak memiliki izin melihat Laporan Keuangan.")
+            await query.message.reply_text("⛔ Akses ditolak.")
             return
         msg, chart_path = db_get_sales_analytics(branch_id)
         if chart_path and os.path.exists(chart_path):
@@ -1330,6 +1443,8 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
         await query.message.reply_text(db_get_tax_compliance_report(branch_id)[:4000], parse_mode="Markdown")
     elif data == "menu_balancing":
         await query.message.reply_text(db_get_stock_balancing_recommendation()[:4000], parse_mode="Markdown")
+    elif data == "menu_credit":
+        await query.message.reply_text(db_manage_credit_ledger("LIST", branch_id, "", 0)[:4000], parse_mode="Markdown")
     elif data == "menu_excel":
         if role == 'staff_gudang':
             await query.message.reply_text("⛔ Akses ditolak.")
@@ -1350,7 +1465,7 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
         if role == 'owner':
             await query.message.reply_text(db_get_master_consolidation()[:4000], parse_mode="Markdown")
         else:
-            await query.message.reply_text("⛔ Hanya Owner yang dapat mengakses Master Konsolidasi.")
+            await query.message.reply_text("⛔ Hanya Owner.")
 
 async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -1371,43 +1486,55 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         finally:
             cur.close()
             release_db_connection(conn)
-        await query.edit_message_text(text="❌ Permintaan/PO Ditolak.")
+        await query.edit_message_text(text="❌ Ditolak.")
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     if not check_rate_limit(user_id): return
     if update.message.sticker: return
-
     role, branch_id = get_user_context(user_id)
     if role == 'staff_gudang':
-        await update.message.reply_text("⛔ Staff Gudang tidak memiliki izin melakukan scan nota pengeluaran.")
+        await update.message.reply_text("⛔ Staff Gudang tidak diizinkan scan nota.")
         return
-
-    await update.message.reply_text("📸 **OCR Vision Scanner**: Menganalisa struk/nota...")
-
+    await update.message.reply_text("📸 **OCR Vision Scanner**: Menganalisa nota...")
     try:
         photo_file = await update.message.photo[-1].get_file()
         photo_bytes = await photo_file.download_as_bytearray()
-        
         vision_model = genai.GenerativeModel("gemini-3.5-flash-lite")
         prompt = "Analisis gambar nota ini. Balas HANYA JSON: {\"invoice_no\": \"nomor\", \"description\": \"keterangan toko\", \"amount\": angka_total_tanpa_titik}"
         response = vision_model.generate_content([prompt, {"mime_type": "image/jpeg", "data": bytes(photo_bytes)}])
-
         match = re.search(r'```(?:json)?(.*?)```', response.text, re.DOTALL)
         data = json.loads(match.group(1).strip() if match else response.text.strip())
-
         msg = db_process_ocr_expense(user_id, branch_id, str(data.get("invoice_no", "-")), data.get("description", "Nota"), float(data.get("amount", 0)))
         await update.message.reply_text(msg[:4000], parse_mode="Markdown")
     except Exception as e:
         logger.error(f"OCR ERROR: {e}")
-        await update.message.reply_text(f"❌ Gagal memproses gambar nota: AI Lite Model Error.")
+        await update.message.reply_text(f"❌ Gagal OCR.")
 
 async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYPE, full_text: str):
     user_id = update.effective_user.id
     if not check_rate_limit(user_id): return
-
     user_text = full_text.lower()
     role, branch_id = get_user_context(user_id)
+
+    # --- FITUR 3: OTOMASI KEAMANAN PIN SHIFT ---
+    if user_text.startswith("set pin"):
+        try:
+            match = re.search(r'set pin\s+(\d+)', user_text)
+            if match:
+                new_pin = match.group(1)
+                conn = get_db_connection()
+                cur = conn.cursor()
+                cur.execute("UPDATE users SET shift_pin = %s WHERE telegram_id = %s;", (new_pin, user_id))
+                conn.commit()
+                cur.close()
+                release_db_connection(conn)
+                await update.message.reply_text(f"✅ PIN Shift Anda berhasil diperbarui menjadi: `{new_pin}`", parse_mode="Markdown")
+            else:
+                await update.message.reply_text("⚠️ Format salah. Contoh: `set pin 5678`", parse_mode="Markdown")
+        except Exception as e:
+            await update.message.reply_text(f"❌ Gagal update PIN: {e}")
+        return
 
     if user_text.startswith("set role"):
         if role == 'owner':
@@ -1422,9 +1549,9 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
                 else:
                     await update.message.reply_text("⚠️ Format salah. Contoh: `set role 11223344 staff_gudang 2`", parse_mode="Markdown")
             except Exception as e:
-                await update.message.reply_text(f"⚠️ Error memproses RBAC: {e}")
+                await update.message.reply_text(f"⚠️ Error RBAC: {e}")
         else:
-            await update.message.reply_text("⛔ Hanya Owner yang bisa mengatur RBAC.")
+            await update.message.reply_text("⛔ Hanya Owner.")
         return
 
     if user_text.startswith("remove user") or user_text.startswith("hapus user"):
@@ -1435,48 +1562,98 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
                     target_id = int(match.group(1))
                     conn = get_db_connection()
                     cur = conn.cursor()
-                    try:
-                        cur.execute("DELETE FROM users WHERE telegram_id = %s;", (target_id,))
-                        conn.commit()
-                        log_audit_action(user_id, "REMOVE_USER", f"Hapus user {target_id}", branch_id)
-                    finally:
-                        cur.close()
-                        release_db_connection(conn)
-                    await update.message.reply_text(f"✅ **USER BERHASIL DIHAPUS**\n• User ID `{target_id}` telah dicabut aksesnya dari sistem.", parse_mode="Markdown")
-                else:
-                    await update.message.reply_text("⚠️ Format salah. Contoh: `remove user 11223344`", parse_mode="Markdown")
+                    cur.execute("DELETE FROM users WHERE telegram_id = %s;", (target_id,))
+                    conn.commit()
+                    cur.close()
+                    release_db_connection(conn)
+                    await update.message.reply_text(f"✅ User ID `{target_id}` dihapus.", parse_mode="Markdown")
             except Exception as e:
-                await update.message.reply_text(f"⚠️ Error menghapus user: {e}")
+                await update.message.reply_text(f"❌ Error: {e}")
         else:
-            await update.message.reply_text("⛔ Hanya Owner yang bisa menghapus user.")
+            await update.message.reply_text("⛔ Hanya Owner.")
+        return
+
+    # --- FITUR 4: ACCOUNTS RECEIVABLE / PIUTANG B2B ---
+    if user_text.startswith("piutang"):
+        if "list" in user_text:
+            await update.message.reply_text(db_manage_credit_ledger("LIST", branch_id, "", 0)[:4000], parse_mode="Markdown")
+            return
+        elif "tambah" in user_text:
+            try:
+                nums = re.findall(r'\d+(?:[.,]\d+)?', user_text.replace('.', '').replace(',', ''))
+                amount = float(nums[0]) if nums else 0
+                cust_name = re.sub(r'piutang|tambah|\b\d+\b', '', full_text, flags=re.IGNORECASE).strip()
+                msg = db_manage_credit_ledger("ADD", branch_id, cust_name, amount)
+                await update.message.reply_text(msg[:4000], parse_mode="Markdown")
+                return
+            except Exception:
+                await update.message.reply_text("⚠️ Format piutang tambah salah. Contoh: `piutang tambah PT Maju Jaya 1500000`", parse_mode="Markdown")
+                return
+        elif "bayar" in user_text:
+            try:
+                nums = re.findall(r'\d+(?:[.,]\d+)?', user_text.replace('.', '').replace(',', ''))
+                amount = float(nums[0]) if nums else 0
+                cust_name = re.sub(r'piutang|bayar|\b\d+\b', '', full_text, flags=re.IGNORECASE).strip()
+                msg = db_manage_credit_ledger("PAY", branch_id, cust_name, amount)
+                await update.message.reply_text(msg[:4000], parse_mode="Markdown")
+                return
+            except Exception:
+                await update.message.reply_text("⚠️ Format piutang bayar salah. Contoh: `piutang bayar PT Maju Jaya 500000`", parse_mode="Markdown")
+                return
+
+    # --- FITUR 2: RETUR & REFUNDS PARSIAL ---
+    if user_text.startswith("retur"):
+        try:
+            nums = re.findall(r'\d+', user_text)
+            if len(nums) >= 2:
+                s_id = int(nums[0])
+                q_ret = int(nums[1])
+                reason = re.sub(r'retur|\b\d+\b', '', full_text, flags=re.IGNORECASE).strip()
+                if not reason: reason = "Retur Pelanggan"
+                msg = db_process_return(user_id, branch_id, s_id, q_ret, reason)
+                await update.message.reply_text(msg[:4000], parse_mode="Markdown")
+                return
+        except Exception:
+            pass
+        await update.message.reply_text("⚠️ Format retur salah. Contoh: `retur 5 1 Barang cacat`", parse_mode="Markdown")
         return
 
     if role == 'staff_gudang' and any(w in user_text for w in ["checkout", "keranjang", "void", "batalkan", "shift"]):
-        await update.message.reply_text("⛔ Akses ditolak: Staff Gudang tidak memiliki izin melakukan transaksi kasir.")
+        await update.message.reply_text("⛔ Akses ditolak.")
         return
 
     if "batalkan" in user_text or "void" in user_text:
         await update.message.reply_text(db_void_last_sale_direct(user_id, branch_id)[:4000], parse_mode="Markdown")
         return
 
+    # --- PENERAPAN PIN PADA BUKA/TUTUP SHIFT ---
     if "buka shift" in user_text:
+        match_pin = re.search(r'pin\s+(\d+)', user_text)
+        entered_pin = match_pin.group(1) if match_pin else '1234'
+        if not verify_user_shift_pin(user_id, entered_pin):
+            await update.message.reply_text("⛔ **PIN Shift Salah!** Akses buka shift ditolak. Gunakan format: `buka shift 500000 pin [PIN]`")
+            return
         nums = re.findall(r'\d+', user_text.replace('.', '').replace(',', ''))
         start_cash = float(nums[0]) if nums else 0
-        await update.message.reply_text(db_manage_shift_advanced(user_id, branch_id, "OPEN", start_cash)[:4000], parse_mode="Markdown")
+        await update.message.reply_text(db_manage_shift_advanced(user_id, branch_id, "OPEN", start_cash)[:4000])
         return
 
     if "tutup shift" in user_text:
-        cleaned_text = user_text.replace('tutup shift', '').strip()
+        match_pin = re.search(r'pin\s+(\d+)', user_text)
+        entered_pin = match_pin.group(1) if match_pin else '1234'
+        if not verify_user_shift_pin(user_id, entered_pin):
+            await update.message.reply_text("⛔ **PIN Shift Salah!** Akses tutup shift ditolak. Gunakan format: `tutup shift 750000 pin [PIN]`")
+            return
+        cleaned_text = re.sub(r'pin\s+\d+', '', user_text).replace('tutup shift', '').strip()
         nums = re.findall(r'\d+(?:[.,]\d+)?', cleaned_text.replace('.', '').replace(',', ''))
         physical_cash = float(nums[0]) if nums else 0.0
-        
         response_msg = db_manage_shift_advanced(user_id, branch_id, "CLOSE", physical_cash)
         await update.message.reply_text(response_msg[:4000])
         return
 
     if "tambah produk" in user_text or "buat produk" in user_text:
         if role == 'cashier':
-            await update.message.reply_text("⛔ Kasir tidak diizinkan menambah produk baru.")
+            await update.message.reply_text("⛔ Kasir tidak diizinkan.")
             return
         try:
             nums = [float(n.replace('.', '').replace(',', '')) for n in re.findall(r'\d+(?:[.,]\d+)?', user_text)]
@@ -1519,7 +1696,7 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
 
     if any(w in user_text for w in ["catat", "pengeluaran", "beli", "bayar"]) and not "keranjang" in user_text:
         if role == 'staff_gudang':
-            await update.message.reply_text("⛔ Staff Gudang tidak diizinkan mencatat pengeluaran operasional.")
+            await update.message.reply_text("⛔ Staff Gudang tidak diizinkan.")
             return
         try:
             nums = re.findall(r'\d+', user_text.replace('.', '').replace(',', ''))
@@ -1536,15 +1713,17 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
                     await update.message.reply_text("⏳ Pengeluaran > Rp 100rb memerlukan persetujuan Owner.")
                     return
                 
-                conn = get_db_connection()
-                cur = conn.cursor()
                 try:
+                    conn = get_db_connection()
+                    cur = conn.cursor()
                     cur.execute("INSERT INTO expenses (telegram_id, invoice_no, description, amount, branch_id) VALUES (%s, '-', %s, %s, %s);", (user_id, desc, amount, branch_id))
                     conn.commit()
-                    log_audit_action(user_id, "ADD_EXPENSE", f"Pengeluaran {desc} Rp {amount}", branch_id)
-                finally:
                     cur.close()
                     release_db_connection(conn)
+                    log_audit_action(user_id, "ADD_EXPENSE", f"Pengeluaran {desc} Rp {amount}", branch_id)
+                except Exception:
+                    log_offline_action("EXPENSE", {"telegram_id": user_id, "description": desc, "amount": amount, "branch_id": branch_id})
+
                 await update.message.reply_text(f"✅ Pengeluaran dicatat: {desc} (Rp {amount:,.0f})", parse_mode="Markdown")
                 return
         except: pass
@@ -1633,33 +1812,27 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     if not check_rate_limit(user_id): return
-
-    await update.message.reply_text("🎙️ **Voice Intelligence**: Mendengarkan & memproses perintah suara Anda...")
-
+    await update.message.reply_text("🎙️ **Voice Intelligence**: Mendengarkan...")
     try:
         voice_file = await update.message.voice.get_file()
         voice_bytes = await voice_file.download_as_bytearray()
-
         audio_model = genai.GenerativeModel("gemini-3.5-flash-lite")
         prompt = "Dengarkan audio perintah operasional bisnis ini. Ubah audio ini menjadi transkrip teks perintah operasional secara akurat dalam Bahasa Indonesia."
         response = audio_model.generate_content([
             prompt,
             {"mime_type": "audio/ogg", "data": bytes(voice_bytes)}
         ])
-        
         transcribed_text = response.text.strip()
         await update.message.reply_text(f"📝 *Transkrip Suara*: \"{transcribed_text[:1024]}\"", parse_mode="Markdown")
-
         await process_text_command(update, context, transcribed_text)
-
     except Exception as e:
-        logger.error(f"VOICE COMMAND ERROR: {e}")
-        await update.message.reply_text(f"❌ Gagal memproses perintah suara: {e}")
+        logger.error(f"VOICE ERROR: {e}")
+        await update.message.reply_text(f"❌ Gagal proses suara.")
 
 # --- 15. MAIN RUNNER ---
 def main():
     if not TELEGRAM_TOKEN or not GEMINI_API_KEY or not DATABASE_URL or not ERP_API_KEY:
-        logger.error("❌ Environment belum lengkap! Pastikan TELEGRAM_TOKEN, GEMINI_API_KEY, DATABASE_URL, dan ERP_API_KEY sudah terisi.")
+        logger.error("❌ Environment belum lengkap!")
         return
         
     init_db()
@@ -1673,7 +1846,7 @@ def main():
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     
     scheduler = BackgroundScheduler()
-    scheduler.add_job(lambda: app.job_queue.run_once(send_daily_digest, 0), 'cron', hour=21, minute=0)
+    scheduler.add_job(lambda: app.job_queue.run_once(scheduled_background_tasks, 0), 'cron', hour=21, minute=0)
     scheduler.add_job(lambda: app.job_queue.run_once(check_and_trigger_autonomous_restock, 0), 'cron', hour=9, minute=0)
     scheduler.start()
     
@@ -1687,7 +1860,7 @@ def main():
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
-    logger.info("✅ Bot AZ.KO Enterprise v12.9.7 Berjalan!")
+    logger.info("✅ Bot AZ.KO Enterprise v13.0.0 Pro Berjalan!")
     app.run_polling()
 
 if __name__ == "__main__":
