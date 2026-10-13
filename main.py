@@ -1747,13 +1747,14 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
             await update.message.reply_text("⚠️ Format belanja member salah. Contoh: `member belanja 08123456789 250000`", parse_mode="Markdown")
             return
 
-    # PERBAIKAN TOTAL: MENGAMANKAN BCRYPT MAX 72 BYTES DAN MENDUKUNG PIN ANGKA/HURUF
+    # PERBAIKAN MUTLAK: MENGAMANKAN BCRYPT MAX 72 BYTES DENGAN ENKODE UTF-8 EXPLICIT
     if user_text.startswith("set pin"):
         try:
             match = re.search(r'set pin\s+(.+)', user_text)
             if match:
                 new_pin = match.group(1).strip()
-                safe_pin = new_pin[:72] # Potong aman maksimal 72 karakter
+                # Potong secara ketat berdasarkan byte utf-8 maksimal 72 byte
+                safe_pin = new_pin.encode('utf-8')[:72].decode('utf-8', errors='ignore')
                 hashed_pin = pwd_context.hash(safe_pin) 
                 
                 conn = get_db_connection()
@@ -2096,5 +2097,5 @@ def main():
     logger.info("✅ Bot AZ.KO Enterprise v14.0 Ultimate Pro Berjalan!")
     app.run_polling()
 
-if __name__ == "__main__":
+if __name__ == "main__":
     main()
