@@ -2511,7 +2511,7 @@ def db_process_ocr_expense(telegram_id: int, branch_id: int, invoice_no: str, de
         cur.close()
         release_db_connection(conn)
 
-# --- 13B. ENTERPRISE WEB DASHBOARD (NAME + PIN AUTH, ROLE-BASED VIEWS & LIVE API) ---
+# --- 13B. ENTERPRISE WEB DASHBOARD (NAME + PIN AUTH, ROLE-BASED VIEWS, LIVE ACTIONS & CONFIRM MODALS) ---
 WEB_SESSIONS = {}  # token -> {"telegram_id": int, "name": str, "role": str, "branch_id": int, "expires_at": float}
 WEB_SESSION_TTL = 60 * 60 * 12  # 12 jam
 
@@ -2536,6 +2536,16 @@ def _get_web_session(token: str):
         WEB_SESSIONS.pop(token, None)
         return None
     return sess
+
+def _map_job_to_role(job_title: str) -> str:
+    jt = (job_title or "").strip().lower()
+    if "owner" in jt or "pemilik" in jt or "direktur" in jt:
+        return "owner"
+    if "manager" in jt or "manajer" in jt or "spv" in jt or "supervisor" in jt:
+        return "manager"
+    if "gudang" in jt or "warehouse" in jt or "logistik" in jt or "bom" in jt:
+        return "staff_gudang"
+    return "cashier"
 
 def authenticate_web_user(name_input: str, pin_input: str):
     clean_name = (name_input or "").strip()
@@ -2562,13 +2572,27 @@ def authenticate_web_user(name_input: str, pin_input: str):
 
         if not row:
             cur.execute("""
-                SELECT u.telegram_id, e.name, u.role, u.branch_id, u.shift_pin
-                FROM employees e
-                JOIN users u ON (u.telegram_id = e.telegram_id OR (e.telegram_id IS NULL AND u.branch_id = e.branch_id))
-                WHERE u.status = 'ACTIVE' AND LOWER(TRIM(e.name)) = LOWER(%s)
+                SELECT id, telegram_id, name, role_title, branch_id
+                FROM employees
+                WHERE status = 'ACTIVE' AND LOWER(TRIM(name)) = LOWER(%s)
+                ORDER BY id DESC
                 LIMIT 1;
             """, (clean_name,))
-            row = cur.fetchone()
+            erow = cur.fetchone()
+            if erow:
+                emp_id, e_tg_id, e_name, e_job, e_branch = erow
+                mapped_role = _map_job_to_role(e_job)
+                if e_tg_id:
+                    cur.execute(
+                        "SELECT telegram_id, %s, role, branch_id, shift_pin FROM users WHERE telegram_id = %s AND status = 'ACTIVE';",
+                        (e_name, int(e_tg_id))
+                    )
+                    u_match = cur.fetchone()
+                    if u_match:
+                        row = u_match
+                if not row:
+                    synthetic_id = -int(emp_id)
+                    row = (synthetic_id, e_name, mapped_role, int(e_branch or 1), DEFAULT_INITIAL_PIN)
 
         if not row:
             return None, "Akun tidak ditemukan atau tidak aktif. Pastikan nama sesuai dengan yang terdaftar di sistem."
@@ -2608,6 +2632,8 @@ def authenticate_web_user(name_input: str, pin_input: str):
 def web_change_own_pin(telegram_id: int, new_pin: str, branch_id: int):
     if not is_valid_pin_format(new_pin):
         return False, "PIN harus terdiri dari 4–8 digit angka."
+    if telegram_id < 0:
+        return False, "Akun karyawan tanpa ID Telegram memakai PIN awal default."
     conn = get_db_connection()
     cur = conn.cursor()
     try:
@@ -2840,7 +2866,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
       <form id="loginForm" class="space-y-4">
         <div>
           <label class="block text-xs font-medium text-slate-300 mb-1.5">Nama Pengguna / Karyawan</label>
-          <input id="loginName" type="text" required placeholder="Contoh: Budi Santoso atau Owner_..."
+          <input id="loginName" type="text" required placeholder="Contoh: Andi atau Owner_..."
             class="w-full px-4 py-2.5 rounded-xl bg-slate-900/90 border border-slate-700/80 text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 transition" />
         </div>
         <div>
@@ -2887,7 +2913,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
           <button onclick="openPinModal()" class="flex-1 py-2 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 transition cursor-pointer">
             Ganti PIN
           </button>
-          <button onclick="logoutWeb()" class="py-2 px-3 rounded-lg bg-rose-950/60 hover:bg-rose-900/70 border border-rose-800/50 text-xs font-medium text-rose-300 transition cursor-pointer">
+          <button onclick="requestConfirmLogout()" class="py-2 px-3 rounded-lg bg-rose-950/60 hover:bg-rose-900/70 border border-rose-800/50 text-xs font-medium text-rose-300 transition cursor-pointer">
             Keluar
           </button>
         </div>
@@ -2917,6 +2943,20 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
     </main>
   </div>
 
+  <!-- MODAL KONFIRMASI AKSI -->
+  <div id="confirmModal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="w-full max-w-sm glass-card rounded-2xl p-6 gold-border space-y-4">
+      <div>
+        <h3 id="confirmTitle" class="text-base font-bold text-white">Konfirmasi Tindakan</h3>
+        <p id="confirmMessage" class="text-xs text-slate-300 mt-1.5 leading-relaxed">Apakah Anda yakin ingin melanjutkan tindakan ini?</p>
+      </div>
+      <div class="flex justify-end gap-2">
+        <button onclick="closeConfirmModal()" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-300 cursor-pointer">Batal</button>
+        <button id="confirmProceedBtn" onclick="proceedConfirmedAction()" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer">Ya, Konfirmasi</button>
+      </div>
+    </div>
+  </div>
+
   <!-- MODAL GANTI PIN -->
   <div id="pinModal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
     <div class="w-full max-w-sm glass-card rounded-2xl p-6 gold-border">
@@ -2927,7 +2967,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
       <div id="pinModalMsg" class="hidden text-xs mb-3"></div>
       <div class="flex justify-end gap-2">
         <button onclick="closePinModal()" class="px-4 py-2 rounded-xl bg-slate-800 text-xs font-medium text-slate-300 cursor-pointer">Batal</button>
-        <button onclick="submitNewPin()" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer">Simpan PIN</button>
+        <button onclick="requestConfirmPinChange()" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer">Simpan PIN</button>
       </div>
     </div>
   </div>
@@ -3185,6 +3225,50 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         `).join("");
 
         box.innerHTML = `
+          <div id="webActionBanner" class="hidden p-3.5 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-xs text-emerald-200 whitespace-pre-line"></div>
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <form onsubmit="requestConfirmAction(event, 'add_product', 'Konfirmasi Tambah Produk', 'Apakah Anda yakin ingin menambahkan produk ini ke inventaris?')" class="glass-card rounded-2xl p-5 space-y-3">
+              <h3 class="text-sm font-bold text-white">Tambah Produk Baru</h3>
+              <input name="product_name" required placeholder="Nama produk (mis. Kopi Gula Aren)" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              <div class="grid grid-cols-3 gap-2">
+                <input name="hpp" type="number" required placeholder="HPP (mis. 6000)" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                <input name="price" type="number" required placeholder="Harga Jual" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                <input name="stok" type="number" required placeholder="Stok Awal" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              </div>
+              <button type="submit" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer">Simpan Produk</button>
+            </form>
+
+            <form onsubmit="requestConfirmAction(event, 'stock_opname', 'Konfirmasi Stock Opname', 'Stok sistem akan disesuaikan dengan stok fisik yang diinput. Lanjutkan?')" class="glass-card rounded-2xl p-5 space-y-3">
+              <h3 class="text-sm font-bold text-white">Stock Opname Fisik</h3>
+              <input name="product_name" required placeholder="Nama produk yang diopname" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              <div class="grid grid-cols-2 gap-2">
+                <input name="physical_qty" type="number" required placeholder="Stok fisik terhitung" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                <input name="reason" placeholder="Catatan / alasan" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              </div>
+              <button type="submit" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer">Catat Opname</button>
+            </form>
+          </div>
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <form onsubmit="requestConfirmAction(event, 'add_material', 'Konfirmasi Bahan Baku', 'Saldo bahan baku akan ditambahkan ke sistem. Lanjutkan?')" class="glass-card rounded-2xl p-5 space-y-3">
+              <h3 class="text-sm font-bold text-white">Tambah Stok Bahan Baku</h3>
+              <input name="material_name" required placeholder="Nama bahan baku (mis. Susu Cair)" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              <div class="grid grid-cols-2 gap-2">
+                <input name="qty" type="number" step="any" required placeholder="Jumlah stok" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                <input name="unit" value="ml" placeholder="Satuan (ml / gram)" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              </div>
+              <button type="submit" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 text-xs font-bold cursor-pointer">Update Bahan Baku</button>
+            </form>
+
+            <form onsubmit="requestConfirmAction(event, 'set_bom', 'Konfirmasi Resep BOM', 'Resep produksi (BOM) akan disimpan untuk produk ini. Lanjutkan?')" class="glass-card rounded-2xl p-5 space-y-3">
+              <h3 class="text-sm font-bold text-white">Set Resep Produksi (BOM)</h3>
+              <input name="product_name" required placeholder="Nama produk jual" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              <div class="grid grid-cols-2 gap-2">
+                <input name="material_name" required placeholder="Nama bahan baku" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                <input name="qty_per_unit" type="number" step="any" required placeholder="Takaran / unit" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              </div>
+              <button type="submit" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 text-xs font-bold cursor-pointer">Simpan Resep BOM</button>
+            </form>
+          </div>
           <div class="glass-card rounded-2xl p-6">
             <h3 class="text-sm font-bold text-white mb-4">Stok Produk Jadi</h3>
             ${{tableHtml(["Produk", "HPP", "Harga Jual", "Stok"], prodRows)}}
@@ -3226,6 +3310,33 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         }}).join("");
 
         box.innerHTML = `
+          <div id="webActionBanner" class="hidden p-3.5 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-xs text-emerald-200 whitespace-pre-line"></div>
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <form onsubmit="requestConfirmAction(event, 'add_expense', 'Konfirmasi Pengeluaran', 'Pengeluaran operasional ini akan dicatat ke buku keuangan. Lanjutkan?')" class="glass-card rounded-2xl p-5 space-y-3">
+              <h3 class="text-sm font-bold text-white">Catat Pengeluaran Operasional</h3>
+              <input name="description" required placeholder="Keterangan pengeluaran" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              <input name="amount" type="number" required placeholder="Nominal (Rp)" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              <button type="submit" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer">Catat Pengeluaran</button>
+            </form>
+            <form onsubmit="requestConfirmAction(event, 'add_credit', 'Konfirmasi Piutang B2B', 'Piutang pelanggan baru akan dicatat ke ledger piutang. Lanjutkan?')" class="glass-card rounded-2xl p-5 space-y-3">
+              <h3 class="text-sm font-bold text-white">Catat Piutang Pelanggan B2B</h3>
+              <input name="customer_name" required placeholder="Nama pelanggan / perusahaan" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              <input name="amount" type="number" required placeholder="Nominal piutang (Rp)" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              <button type="submit" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer">Simpan Piutang</button>
+            </form>
+          </div>
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <form onsubmit="requestConfirmAction(event, 'ai_consult', 'Konfirmasi Konsultasi AI', 'Kirim pertanyaan strategi/evaluasi ini ke AI CFO?')" class="glass-card rounded-2xl p-5 space-y-3">
+              <h3 class="text-sm font-bold text-white">AI Strategic & CFO Consultant</h3>
+              <input name="question" required placeholder="Tanya strategi margin, arus kas, atau evaluasi cabang..." class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              <button type="submit" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 text-xs font-bold cursor-pointer">Minta Analisis AI</button>
+            </form>
+            <form onsubmit="requestConfirmAction(event, 'ai_what_if', 'Konfirmasi Simulasi What-If', 'Jalankan simulasi skenario bisnis ini berdasarkan data cabang?')" class="glass-card rounded-2xl p-5 space-y-3">
+              <h3 class="text-sm font-bold text-white">AI What-If Business Simulator</h3>
+              <input name="scenario" required placeholder="Contoh: Jika harga naik 10% atau buka cabang baru..." class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              <button type="submit" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 text-xs font-bold cursor-pointer">Jalankan Simulasi</button>
+            </form>
+          </div>
           <div class="glass-card rounded-2xl p-6">
             <h3 class="text-sm font-bold text-white mb-4">Buku Piutang Pelanggan (Accounts Receivable)</h3>
             ${{tableHtml(["Pelanggan", "Total Piutang", "Sisa Tagihan", "Jatuh Tempo", "Status"], credRows)}}
@@ -3260,6 +3371,24 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         }}).join("");
 
         box.innerHTML = `
+          <div id="webActionBanner" class="hidden p-3.5 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-xs text-emerald-200 whitespace-pre-line"></div>
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <form onsubmit="requestConfirmAction(event, 'hr_add', 'Konfirmasi Tambah Karyawan', 'Karyawan baru akan didaftarkan dengan PIN awal 0000. Lanjutkan?')" class="glass-card rounded-2xl p-5 space-y-3">
+              <h3 class="text-sm font-bold text-white">Tambah Karyawan Baru (PIN Awal 0000)</h3>
+              <input name="name" required placeholder="Nama karyawan" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              <div class="grid grid-cols-2 gap-2">
+                <input name="role_title" value="Kasir" placeholder="Jabatan" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                <input name="base_salary" type="number" value="3000000" placeholder="Gaji pokok" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              </div>
+              <button type="submit" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer">Daftarkan Karyawan</button>
+            </form>
+            <form onsubmit="requestConfirmAction(event, 'add_payable', 'Konfirmasi Hutang Supplier', 'Catatan hutang ke supplier akan disimpan ke sistem. Lanjutkan?')" class="glass-card rounded-2xl p-5 space-y-3">
+              <h3 class="text-sm font-bold text-white">Catat Hutang Supplier</h3>
+              <input name="supplier_name" required placeholder="Nama supplier" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              <input name="amount" type="number" required placeholder="Nominal hutang (Rp)" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              <button type="submit" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer">Catat Hutang</button>
+            </form>
+          </div>
           <div class="glass-card rounded-2xl p-6">
             <h3 class="text-sm font-bold text-white mb-4">Rekap Gaji, Lembur & Kasbon Karyawan</h3>
             ${{tableHtml(["Karyawan", "Jabatan", "Gaji Pokok", "Lembur", "Kasbon", "Take-Home Pay"], payRows)}}
@@ -3276,6 +3405,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
             <td class="py-2.5 px-4 font-semibold text-white">${{a.action_type}}</td>
             <td class="py-2.5 px-4 text-slate-300">${{a.requester_id}}</td>
             <td class="py-2.5 px-4"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${{a.status === 'APPROVED' ? 'bg-emerald-500/15 text-emerald-300' : (a.status === 'PENDING' ? 'bg-amber-500/15 text-amber-300' : 'bg-rose-500/15 text-rose-300')}}">${{a.status}}</span></td>
+            <td class="py-2.5 px-4">${{a.status === 'PENDING' ? `<button onclick="requestConfirmDecision(${{a.id}}, 'approve')" class="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-bold mr-1 cursor-pointer">Setujui</button><button onclick="requestConfirmDecision(${{a.id}}, 'reject')" class="px-2.5 py-1 rounded bg-rose-700 hover:bg-rose-600 text-white text-[10px] font-bold cursor-pointer">Tolak</button>` : '-'}}</td>
           </tr>
         `).join("");
         const audRows = (dashData.audit_logs || []).map(l => `
@@ -3287,9 +3417,10 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         `).join("");
 
         box.innerHTML = `
+          <div id="webActionBanner" class="hidden p-3.5 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-xs text-emerald-200 whitespace-pre-line"></div>
           <div class="glass-card rounded-2xl p-6">
             <h3 class="text-sm font-bold text-white mb-4">Riwayat & Status Approval</h3>
-            ${{tableHtml(["ID", "Aksi", "Pemohon", "Status"], appRows)}}
+            ${{tableHtml(["ID", "Aksi", "Pemohon", "Status", "Aksi Owner"], appRows)}}
           </div>
           <div class="glass-card rounded-2xl p-6">
             <h3 class="text-sm font-bold text-white mb-4">Jejak Aktivitas Audit (Audit Trail)</h3>
@@ -3316,6 +3447,15 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         `).join("");
 
         box.innerHTML = `
+          <div id="webActionBanner" class="hidden p-3.5 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-xs text-emerald-200 whitespace-pre-line"></div>
+          <form onsubmit="requestConfirmAction(event, 'add_expense', 'Konfirmasi Pengeluaran Kasir', 'Catat pengeluaran operasional shift ini ke sistem?')" class="glass-card rounded-2xl p-5 space-y-3">
+            <h3 class="text-sm font-bold text-white">Catat Pengeluaran Kasir</h3>
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <input name="description" required placeholder="Keterangan pengeluaran" class="sm:col-span-2 px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              <input name="amount" type="number" required placeholder="Nominal (Rp)" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+            </div>
+            <button type="submit" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer">Simpan Pengeluaran</button>
+          </form>
           <div class="glass-card rounded-2xl p-6">
             <h3 class="text-sm font-bold text-white mb-4">Rekonsiliasi & Riwayat Shift Kasir</h3>
             ${{tableHtml(["Shift", "Status", "Kas Awal", "Kas Akhir", "Selisih"], shiftRows)}}
@@ -3326,6 +3466,102 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
           </div>
         `;
       }}
+    }}
+
+    let pendingConfirmCallback = null;
+
+    function openConfirmModal(title, message, onConfirm) {{
+      document.getElementById("confirmTitle").textContent = title;
+      document.getElementById("confirmMessage").textContent = message;
+      pendingConfirmCallback = onConfirm;
+      document.getElementById("confirmModal").classList.remove("hidden");
+    }}
+
+    function closeConfirmModal() {{
+      pendingConfirmCallback = null;
+      document.getElementById("confirmModal").classList.add("hidden");
+    }}
+
+    async function proceedConfirmedAction() {{
+      const fn = pendingConfirmCallback;
+      closeConfirmModal();
+      if (typeof fn === "function") {{
+        await fn();
+      }}
+    }}
+
+    function requestConfirmLogout() {{
+      openConfirmModal(
+        "Konfirmasi Keluar",
+        "Apakah Anda yakin ingin keluar dari sesi dashboard web?",
+        () => {{ logoutWeb(); }}
+      );
+    }}
+
+    function requestConfirmPinChange() {{
+      const pin = document.getElementById("newPinInput").value.trim();
+      if (!pin) {{
+        const msgEl = document.getElementById("pinModalMsg");
+        msgEl.textContent = "Masukkan PIN baru terlebih dahulu.";
+        msgEl.className = "text-xs mb-3 text-rose-400";
+        msgEl.classList.remove("hidden");
+        return;
+      }}
+      openConfirmModal(
+        "Konfirmasi Ganti PIN",
+        "PIN pribadi Anda akan diganti dan langsung dipakai untuk login web & shift. Lanjutkan?",
+        async () => {{ await submitNewPin(); }}
+      );
+    }}
+
+    function requestConfirmAction(ev, actionName, title, message) {{
+      ev.preventDefault();
+      const formEl = ev.target;
+      const fd = new FormData(formEl);
+      const payload = Object.fromEntries(fd.entries());
+      payload.action = actionName;
+      const sel = document.getElementById("branchSelector");
+      if (sel && sel.value) payload.branch_id = Number(sel.value);
+
+      openConfirmModal(title, message, async () => {{
+        const res = await fetch("/api/web/action", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json", "X-Web-Token": authToken }},
+          body: JSON.stringify(payload)
+        }});
+        const json = await res.json();
+        await loadDashboardData();
+        const banner = document.getElementById("webActionBanner");
+        if (banner) {{
+          banner.textContent = (json.message || json.detail || "Diproses.");
+          banner.className = "p-3.5 rounded-xl text-xs whitespace-pre-line " + (res.ok ? "bg-emerald-500/15 border border-emerald-500/40 text-emerald-200" : "bg-rose-500/15 border border-rose-500/40 text-rose-200");
+          banner.classList.remove("hidden");
+        }}
+        if (res.ok) formEl.reset();
+      }});
+    }}
+
+    function requestConfirmDecision(approvalId, decision) {{
+      const label = decision === "approve" ? "menyetujui" : "menolak";
+      openConfirmModal(
+        "Konfirmasi Approval",
+        `Apakah Anda yakin ingin ${{label}} permintaan approval #${{approvalId}}?`,
+        async () => {{
+          const res = await fetch("/api/web/action", {{
+            method: "POST",
+            headers: {{ "Content-Type": "application/json", "X-Web-Token": authToken }},
+            body: JSON.stringify({{ action: "approval_decision", approval_id: approvalId, decision: decision }})
+          }});
+          const json = await res.json();
+          await loadDashboardData();
+          const banner = document.getElementById("webActionBanner");
+          if (banner) {{
+            banner.textContent = (json.message || json.detail || "Diproses.");
+            banner.className = "p-3.5 rounded-xl text-xs whitespace-pre-line " + (res.ok ? "bg-emerald-500/15 border border-emerald-500/40 text-emerald-200" : "bg-rose-500/15 border border-rose-500/40 text-rose-200");
+            banner.classList.remove("hidden");
+          }}
+        }}
+      );
     }}
 
     function mountSalesChart() {{
@@ -3421,6 +3657,141 @@ async def web_change_pin_endpoint(request: Request, x_web_token: str = Header(No
     if not ok:
         raise HTTPException(status_code=400, detail=msg)
     return {"status": "ok", "message": msg}
+
+@app_api.post("/api/web/action")
+async def web_execute_action(request: Request, x_web_token: str = Header(None)):
+    sess = _get_web_session(x_web_token or "")
+    if not sess:
+        raise HTTPException(status_code=401, detail="Sesi login berakhir atau tidak valid.")
+    body = await request.json()
+    act = str(body.get("action") or "").strip().lower()
+    role = sess["role"]
+    uid = int(sess["telegram_id"])
+    b_id = int(body.get("branch_id") or sess["branch_id"]) if role == "owner" else int(sess["branch_id"])
+
+    if act == "add_product":
+        if role not in ("owner", "manager", "staff_gudang"):
+            raise HTTPException(status_code=403, detail="Akses tambah produk khusus Owner/Manager/Staff Gudang.")
+        res = await asyncio.to_thread(
+            db_add_product, uid, b_id,
+            str(body.get("product_name") or "").strip(),
+            float(body.get("price") or 0),
+            float(body.get("hpp") or 0),
+            int(body.get("stok") or 0)
+        )
+        return {"status": "ok", "message": res}
+
+    if act == "stock_opname":
+        if role not in ("owner", "manager", "staff_gudang"):
+            raise HTTPException(status_code=403, detail="Akses stock opname khusus Owner/Manager/Staff Gudang.")
+        res = await asyncio.to_thread(
+            db_stock_opname, uid, b_id,
+            str(body.get("product_name") or "").strip(),
+            int(body.get("physical_qty") or 0),
+            str(body.get("reason") or "Opname via Web").strip()
+        )
+        return {"status": "ok", "message": res}
+
+    if act == "add_material":
+        if role not in ("owner", "manager", "staff_gudang"):
+            raise HTTPException(status_code=403, detail="Akses bahan baku khusus Owner/Manager/Staff Gudang.")
+        mname = str(body.get("material_name") or "").strip()
+        qty_m = float(body.get("qty") or 0)
+        unit_m = str(body.get("unit") or "ml").strip()
+        res = await asyncio.to_thread(db_manage_bom_and_materials, "ADD_MAT", b_id, f"{mname} {qty_m} {unit_m}")
+        return {"status": "ok", "message": res}
+
+    if act == "set_bom":
+        if role not in ("owner", "manager", "staff_gudang"):
+            raise HTTPException(status_code=403, detail="Akses resep BOM khusus Owner/Manager/Staff Gudang.")
+        pname = str(body.get("product_name") or "").strip()
+        mname = str(body.get("material_name") or "").strip()
+        takaran = float(body.get("qty_per_unit") or 0)
+        res = await asyncio.to_thread(db_manage_bom_and_materials, "ADD_BOM", b_id, f"{pname} | {mname} | {takaran}")
+        return {"status": "ok", "message": res}
+
+    if act == "add_expense":
+        if role not in ("owner", "manager", "cashier"):
+            raise HTTPException(status_code=403, detail="Akses pengeluaran tidak diizinkan.")
+        desc = str(body.get("description") or "Pengeluaran Operasional").strip()
+        amt = float(body.get("amount") or 0)
+        if amt <= 0:
+            raise HTTPException(status_code=400, detail="Nominal pengeluaran harus lebih dari 0.")
+        conn = get_db_connection()
+        cur = conn.cursor()
+        try:
+            cur.execute(
+                "INSERT INTO expenses (telegram_id, invoice_no, description, amount, branch_id) VALUES (%s, '-', %s, %s, %s);",
+                (uid, desc, amt, b_id)
+            )
+            conn.commit()
+            log_audit_action(uid, "WEB_ADD_EXPENSE", f"{desc} Rp {amt:,.0f}", b_id)
+            return {"status": "ok", "message": f"Pengeluaran '{desc}' Rp {amt:,.0f} berhasil dicatat."}
+        finally:
+            cur.close()
+            release_db_connection(conn)
+
+    if act == "add_credit":
+        if role not in ("owner", "manager"):
+            raise HTTPException(status_code=403, detail="Akses piutang khusus Owner/Manager.")
+        res = await asyncio.to_thread(
+            db_manage_credit_ledger, "ADD", b_id,
+            str(body.get("customer_name") or "").strip(),
+            float(body.get("amount") or 0)
+        )
+        return {"status": "ok", "message": res}
+
+    if act == "add_payable":
+        if role not in ("owner", "manager"):
+            raise HTTPException(status_code=403, detail="Akses hutang supplier khusus Owner/Manager.")
+        res = await asyncio.to_thread(
+            db_manage_supplier_payable, "ADD", b_id,
+            str(body.get("supplier_name") or "").strip(),
+            float(body.get("amount") or 0)
+        )
+        return {"status": "ok", "message": res}
+
+    if act == "hr_add":
+        if role not in ("owner", "manager"):
+            raise HTTPException(status_code=403, detail="Akses HR khusus Owner/Manager.")
+        ename = str(body.get("name") or "").strip()
+        jtitle = str(body.get("role_title") or "Kasir").strip()
+        sal = float(body.get("base_salary") or 3000000)
+        res = await asyncio.to_thread(db_hr_manage, "ADD_EMP", b_id, f"{ename} | {jtitle} | {sal}", uid)
+        return {"status": "ok", "message": res}
+
+    if act == "approval_decision":
+        if role != "owner":
+            raise HTTPException(status_code=403, detail="Hanya Owner yang dapat menyetujui/menolak approval.")
+        aid = int(body.get("approval_id") or 0)
+        dec = str(body.get("decision") or "").lower()
+        if dec == "approve":
+            _, msg = await asyncio.to_thread(execute_approved_expense, aid)
+            return {"status": "ok", "message": msg}
+        if dec == "reject":
+            conn = get_db_connection()
+            cur = conn.cursor()
+            try:
+                cur.execute("UPDATE pending_approvals SET status = 'REJECTED' WHERE id = %s;", (aid,))
+                conn.commit()
+                return {"status": "ok", "message": f"Approval #{aid} ditolak."}
+            finally:
+                cur.close()
+                release_db_connection(conn)
+
+    if act == "ai_consult":
+        if role not in ("owner", "manager"):
+            raise HTTPException(status_code=403, detail="Konsultasi AI khusus Owner/Manager.")
+        ans = await asyncio.to_thread(ask_ai_strategic_consultant, str(body.get("question") or "").strip(), b_id, uid)
+        return {"status": "ok", "message": ans}
+
+    if act == "ai_what_if":
+        if role not in ("owner", "manager"):
+            raise HTTPException(status_code=403, detail="Simulasi What-If khusus Owner/Manager.")
+        ans = await asyncio.to_thread(run_ai_what_if_simulator, str(body.get("scenario") or "").strip(), b_id)
+        return {"status": "ok", "message": ans}
+
+    raise HTTPException(status_code=400, detail="Aksi tidak dikenali.")
 
 @app_api.post("/telegram-webhook")
 async def telegram_webhook_endpoint(request: Request, x_telegram_bot_api_secret_token: str = Header(None)):
