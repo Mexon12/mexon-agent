@@ -502,24 +502,25 @@ def db_get_dead_stock_bundling(branch_id: int):
     except Exception as e:
         return f"❌ Gagal membuat rekomendasi bundling: {e}"
 
-# --- 8C. NEW: TEXT-TO-SQL DATA ANALYST (READ-ONLY, POSTGRES ILIKE SAFE) ---
+# --- 8C. TEXT-TO-SQL DATA ANALYST (FIXED ENUM & ILIKE) ---
 def ask_ai_text_to_sql(user_query: str, branch_id: int):
     schema = """
     Tables (PostgreSQL):
-    - branches(id, name)
+    - branches(id, name) -> id=1 adalah 'Cabang Pusat', id=2 adalah 'Cabang Lahat'
     - products_enterprise(id, product_name, price, hpp, stok, branch_id)
-    - sales_transactions(id, telegram_id, product_name, qty, total_revenue, total_hpp, tax, discount, branch_id, status, created_at)
+    - sales_transactions(id, telegram_id, product_name, qty, total_revenue, total_hpp, tax, discount, branch_id, status, created_at) -> nilai kolom status HANYA 'ACTIVE' atau 'VOIDED'
     - expenses(id, telegram_id, invoice_no, description, amount, branch_id, created_at)
     - purchases(id, supplier_name, product_name, qty, total_cost, branch_id, created_at)
-    - credit_ledger(id, customer_name, total_credit, paid_amount, due_date, status, branch_id)
+    - credit_ledger(id, customer_name, total_credit, paid_amount, due_date, status, branch_id) -> status: 'UNPAID' atau 'PAID'
     - customer_loyalty(id, customer_phone, customer_name, points, tier, total_spend)
     """
     prompt = f"""
     Ubah pertanyaan bisnis ini menjadi 1 query PostgreSQL SELECT yang aman dan valid (read-only).
-    ATURAN PENTING:
-    - Cabang Pusat = branch_id = 1, Cabang Lahat = branch_id = 2. Selalu filter pakai branch_id jika cabang disebut.
-    - Jika memfilter teks (seperti nama produk/cabang), WAJIB gunakan ILIKE (bukan =).
-    - Default branch_id jika tidak disebut: {branch_id}.
+    ATURAN WAJIB:
+    - Untuk transaksi penjualan sah, WAJIB gunakan: status = 'ACTIVE' (huruf kapital).
+    - Cabang Pusat = branch_id = 1, Cabang Lahat = branch_id = 2. Selalu filter pakai branch_id (jangan filter pakai teks nama cabang).
+    - Jika memfilter teks lain (seperti product_name), WAJIB gunakan ILIKE.
+    - Default branch_id jika cabang tidak disebutkan: {branch_id}.
     {schema}
     Pertanyaan: "{user_query}"
     Balas HANYA query SQL mentah tanpa markdown atau penjelasan.
@@ -527,6 +528,7 @@ def ask_ai_text_to_sql(user_query: str, branch_id: int):
     try:
         sql = call_gemini_ai(prompt).text
         sql = re.sub(r'```(?:sql)?|```', '', sql).strip()
+        logger.info(f"🔎 GENERATED SQL: {sql}")
         sql_upper = sql.upper()
         forbidden = ["DROP", "DELETE", "UPDATE", "INSERT", "ALTER", "TRUNCATE", "GRANT", ";--"]
         if not sql_upper.startswith("SELECT") or any(f in sql_upper for f in forbidden):
@@ -545,6 +547,7 @@ def ask_ai_text_to_sql(user_query: str, branch_id: int):
         ans = call_gemini_ai(summary_prompt).text
         return f"🔎 **AI DATA ANALYST (LIVE SQL)**\n\n{ans}"
     except Exception as e:
+        logger.error(f"SQL ERROR: {e}")
         return f"❌ Gagal menganalisis data SQL: {e}"
 
 # --- 8D. NEW: PDF GENERATOR (PO & INVOICE B2B) ---
