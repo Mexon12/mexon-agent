@@ -40,9 +40,12 @@ from telegram.ext import (
     filters,
     ContextTypes,
 )
-import google.generativeai as genai
+from google import genai
+from google.genai import types
 
 # --- 1. KONFIGURASI API, WHITE-LABEL & LOGGING (ANTI-TOKEN LEAK) ---
+import warnings
+warnings.filterwarnings("ignore", message="pandas only supports SQLAlchemy connectable")
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO
@@ -75,7 +78,7 @@ if not ERP_API_KEY:
 
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
-genai.configure(api_key=GEMINI_API_KEY)
+gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 pwd_context = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
 
@@ -102,15 +105,17 @@ def get_memory_context(user_id: int) -> str:
     hist = USER_CHAT_MEMORY.get(user_id, [])
     return "\n".join(hist) if hist else "Belum ada riwayat percakapan."
 
-# --- 2. RESILIENT AI CALLS (TENACITY) ---
+# --- 2. RESILIENT AI CALLS (TENACITY + GOOGLE GENAI SDK) ---
 @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10))
 def call_gemini_ai(prompt, model_name="gemini-3.5-flash-lite", image_data=None, audio_data=None):
-    model = genai.GenerativeModel(model_name)
+    client = gemini_client or genai.Client(api_key=GEMINI_API_KEY)
     if image_data:
-        return model.generate_content([prompt, {"mime_type": "image/jpeg", "data": image_data}])
-    if audio_data:
-        return model.generate_content([prompt, {"mime_type": "audio/ogg", "data": audio_data}])
-    return model.generate_content(prompt)
+        contents = [prompt, types.Part.from_bytes(data=image_data, mime_type="image/jpeg")]
+    elif audio_data:
+        contents = [prompt, types.Part.from_bytes(data=audio_data, mime_type="audio/ogg")]
+    else:
+        contents = prompt
+    return client.models.generate_content(model=model_name, contents=contents)
 
 # --- 3. CONNECTION POOLING POSTGRESQL ---
 db_pool = None
@@ -126,7 +131,9 @@ def init_connection_pool():
 def get_db_connection():
     if db_pool:
         try:
-            return db_pool.getconn()
+            conn = db_pool.getconn()
+            if conn and not getattr(conn, "closed", 0):
+                return conn
         except Exception:
             pass
     return psycopg2.connect(DATABASE_URL)
@@ -134,11 +141,20 @@ def get_db_connection():
 def release_db_connection(conn):
     if db_pool and conn:
         try:
-            db_pool.putconn(conn)
+            if getattr(conn, "closed", 0):
+                conn.close()
+            else:
+                db_pool.putconn(conn)
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    elif conn:
+        try:
+            conn.close()
         except Exception:
             pass
-    elif conn:
-        conn.close()
 
 def check_rate_limit(user_id: int) -> bool:
     now = time.time()
@@ -743,14 +759,11 @@ class MexonExecutivePDF(FPDF):
         self.set_auto_page_break(auto=True, margin=22)
 
     def header(self):
-        # Banner gelap elegan di bagian atas
         self.set_fill_color(15, 23, 42)
         self.rect(0, 0, 210, 36, "F")
-        # Aksen garis emas/amber di bawah banner
         self.set_fill_color(217, 119, 6)
         self.rect(0, 36, 210, 2.2, "F")
 
-        # Badge inisial brand di kiri atas
         self.set_fill_color(30, 41, 59)
         self.set_draw_color(217, 119, 6)
         self.set_line_width(0.6)
@@ -761,7 +774,6 @@ class MexonExecutivePDF(FPDF):
         self.set_xy(12, 12)
         self.cell(16, 8, initials, align="C")
 
-        # Nama brand & subtitle
         self.set_text_color(255, 255, 255)
         self.set_font("Helvetica", "B", 14)
         self.set_xy(32, 8)
@@ -772,7 +784,6 @@ class MexonExecutivePDF(FPDF):
         self.set_xy(32, 16.5)
         self.cell(105, 6, f"UNIT OPERASIONAL: {self.branch_label.upper()}", ln=False)
 
-        # Judul dokumen & nomor referensi di kanan
         self.set_text_color(251, 191, 36)
         self.set_font("Helvetica", "B", 12)
         self.set_xy(125, 8.5)
@@ -812,7 +823,6 @@ def generate_po_pdf(supplier: str, product: str, qty: int, total_cost: float, br
     pdf.alias_nb_pages()
     pdf.add_page()
 
-    # Kartu Informasi Supplier & Metadata PO
     top_y = pdf.get_y()
     pdf.set_fill_color(248, 250, 252)
     pdf.set_draw_color(203, 213, 225)
@@ -854,7 +864,6 @@ def generate_po_pdf(supplier: str, product: str, qty: int, total_cost: float, br
 
     pdf.set_y(top_y + 35)
 
-    # Header Tabel Item
     pdf.set_fill_color(15, 23, 42)
     pdf.set_text_color(255, 255, 255)
     pdf.set_font("Helvetica", "B", 9.5)
@@ -865,7 +874,6 @@ def generate_po_pdf(supplier: str, product: str, qty: int, total_cost: float, br
     pdf.cell(37, 9, "Harga Satuan", fill=True, align="R")
     pdf.cell(37, 9, "Subtotal", fill=True, align="R", ln=True)
 
-    # Baris Item (Zebra striping)
     pdf.set_fill_color(248, 250, 252)
     pdf.set_text_color(30, 41, 59)
     pdf.set_font("Helvetica", "", 9.5)
@@ -878,7 +886,6 @@ def generate_po_pdf(supplier: str, product: str, qty: int, total_cost: float, br
 
     pdf.ln(5)
 
-    # Ringkasan Total Highlight Box
     pdf.set_x(102)
     pdf.set_fill_color(254, 243, 199)
     pdf.set_draw_color(217, 119, 6)
@@ -890,7 +897,6 @@ def generate_po_pdf(supplier: str, product: str, qty: int, total_cost: float, br
 
     pdf.ln(10)
 
-    # Catatan & Blok Otorisasi
     note_y = pdf.get_y()
     pdf.set_x(12)
     pdf.set_font("Helvetica", "B", 9)
@@ -938,7 +944,6 @@ def generate_invoice_pdf(customer_name: str, amount: float, branch_id: int) -> s
     pdf.alias_nb_pages()
     pdf.add_page()
 
-    # Kartu Informasi Tagihan & Pelanggan
     top_y = pdf.get_y()
     pdf.set_fill_color(248, 250, 252)
     pdf.set_draw_color(203, 213, 225)
@@ -980,7 +985,6 @@ def generate_invoice_pdf(customer_name: str, amount: float, branch_id: int) -> s
 
     pdf.set_y(top_y + 37)
 
-    # Header Tabel Tagihan
     pdf.set_fill_color(15, 23, 42)
     pdf.set_text_color(255, 255, 255)
     pdf.set_font("Helvetica", "B", 9.5)
@@ -990,7 +994,6 @@ def generate_invoice_pdf(customer_name: str, amount: float, branch_id: int) -> s
     pdf.cell(24, 9, "Termin", fill=True, align="C")
     pdf.cell(46, 9, "Jumlah (IDR)", fill=True, align="R", ln=True)
 
-    # Baris Tagihan
     pdf.set_fill_color(248, 250, 252)
     pdf.set_text_color(30, 41, 59)
     pdf.set_font("Helvetica", "", 9.5)
@@ -1002,7 +1005,6 @@ def generate_invoice_pdf(customer_name: str, amount: float, branch_id: int) -> s
 
     pdf.ln(5)
 
-    # Blok Ringkasan Pembayaran
     pdf.set_x(102)
     pdf.set_font("Helvetica", "", 9)
     pdf.set_text_color(71, 85, 105)
@@ -1024,7 +1026,6 @@ def generate_invoice_pdf(customer_name: str, amount: float, branch_id: int) -> s
 
     pdf.ln(10)
 
-    # Instruksi Pembayaran
     pdf.set_x(12)
     pdf.set_fill_color(241, 245, 249)
     pdf.set_draw_color(203, 213, 225)
@@ -1557,7 +1558,6 @@ def ask_ai_strategic_consultant(user_query: str, branch_id: int, user_id: int = 
     except Exception as e:
         return f"❌ Gagal memproses konsultasi AI: {e}"
 
-
 # --- 10B. ENTERPRISE HR, PAYROLL, HUTANG SUPPLIER, BOM, STOCK OPNAME & FORENSIC INSPECTOR ---
 def db_hr_manage(action: str, branch_id: int, payload_text: str, actor_id: int) -> str:
     conn = get_db_connection()
@@ -2029,33 +2029,52 @@ def cart_add_item_smart(user_id: int, branch_id: int, line: str, qty: int):
 
 def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False):
     conn = get_db_connection()
+    if getattr(conn, "closed", 0):
+        conn = psycopg2.connect(DATABASE_URL)
     cur = conn.cursor()
     summary_msg = f"🧾 **STRUK TRANSAKSI ({get_brand_name()})**\n\n"
     grand_total_rev = 0
     low_stock_alerts = []
     cart_items = []
     try:
-        cur.execute("SELECT product_name, qty, price, hpp FROM shopping_carts WHERE telegram_id = %s AND branch_id = %s;", (telegram_id, branch_id))
-        cart_items = cur.fetchall()
+        try:
+            cur.execute("SELECT product_name, qty, price, hpp FROM shopping_carts WHERE telegram_id = %s AND branch_id = %s;", (telegram_id, branch_id))
+            cart_items = cur.fetchall()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            release_db_connection(conn)
+            conn = psycopg2.connect(DATABASE_URL)
+            cur = conn.cursor()
+            cur.execute("SELECT product_name, qty, price, hpp FROM shopping_carts WHERE telegram_id = %s AND branch_id = %s;", (telegram_id, branch_id))
+            cart_items = cur.fetchall()
+
         if not cart_items: return "🛒 Keranjang kosong."
         for p_name, qty, price, hpp in cart_items:
             base_rev = float(price) * qty
             tax_amount = base_rev * 0.11 if use_tax else 0.0
             total_rev = base_rev + tax_amount
             cur.execute("UPDATE products_enterprise SET stok = stok - %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s RETURNING stok;", (qty, p_name, branch_id))
-            cur.execute("SELECT product_name, material_name, qty_per_unit FROM bom_recipes WHERE branch_id = %s;", (branch_id,))
-            bom_rows = cur.fetchall()
-            for b_prod, m_name, q_per in bom_rows:
-                b_low = (b_prod or "").strip().lower()
-                p_low = (p_name or "").strip().lower()
-                if b_low and (b_low == p_low or b_low in p_low or p_low in b_low):
-                    used_mat = float(q_per) * qty
-                    cur.execute(
-                        "UPDATE raw_materials SET stock_qty = GREATEST(stock_qty - %s, 0) WHERE LOWER(material_name) = LOWER(%s);",
-                        (used_mat, m_name)
-                    )
             stok_row = cur.fetchone()
             sisa_stok = stok_row[0] if stok_row else 0
+
+            try:
+                cur.execute("SELECT product_name, material_name, qty_per_unit FROM bom_recipes WHERE branch_id = %s;", (branch_id,))
+                bom_rows = cur.fetchall()
+                for b_prod, m_name, q_per in bom_rows:
+                    b_low = (b_prod or "").strip().lower()
+                    p_low = (p_name or "").strip().lower()
+                    if b_low and (b_low == p_low or b_low in p_low or p_low in b_low):
+                        used_mat = float(q_per) * qty
+                        cur.execute(
+                            "UPDATE raw_materials SET stock_qty = GREATEST(stock_qty - %s, 0) WHERE LOWER(material_name) = LOWER(%s);",
+                            (used_mat, m_name)
+                        )
+            except Exception as bom_ex:
+                logger.warning(f"BOM deduction skipped/warning: {bom_ex}")
+
             if sisa_stok <= 5:
                 low_stock_alerts.append(f"⚠️ *STOK MENIPIS*: `{p_name}` sisa {sisa_stok} unit!")
             cur.execute("INSERT INTO sales_transactions (telegram_id, product_name, qty, total_revenue, total_hpp, tax, discount, branch_id, status) VALUES (%s, %s, %s, %s, %s, %s, 0, %s, 'ACTIVE');",
@@ -2068,6 +2087,10 @@ def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False):
         if low_stock_alerts: summary_msg += "\n\n" + "\n".join(low_stock_alerts)
         return summary_msg
     except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         logger.warning(f"Mode offline aktif ({e})")
         for p_name, qty, price, hpp in cart_items:
             base_rev = float(price) * qty
@@ -2076,9 +2099,12 @@ def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False):
                 "total_revenue": base_rev + (base_rev * 0.11 if use_tax else 0.0),
                 "total_hpp": float(hpp) * qty, "tax": base_rev * 0.11 if use_tax else 0.0, "branch_id": branch_id
             })
-        return "⚠️ **MODE OFFLINE AKTIF**: Transaksi disimpan ke antrean lokal dan akan disinkronkan otomatis."
+        return f"⚠️ **MODE OFFLINE AKTIF** (`{str(e)[:90]}`): Transaksi disimpan ke antrean lokal dan akan disinkronkan otomatis."
     finally:
-        cur.close()
+        try:
+            cur.close()
+        except Exception:
+            pass
         release_db_connection(conn)
 
 def db_add_purchase(telegram_id: int, branch_id: int, supplier_name: str, product_name: str, qty: int, total_cost: float):
@@ -2761,21 +2787,18 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     photo_file = await update.message.photo[-1].get_file()
     photo_bytes = bytes(await photo_file.download_as_bytearray())
 
-    # MODE 1: VISUAL AUDIT LACI KASIR / SETORAN
     if any(w in caption for w in ["laci", "kas", "setor", "shift"]):
         await update.message.reply_text("👁️ **Visual Audit AI**: Memeriksa foto laci kasir / setoran...")
         msg = await asyncio.to_thread(process_visual_audit, user_id, branch_id, "CASH_DRAWER", photo_bytes)
         await update.message.reply_text(msg[:4000], parse_mode="Markdown")
         return
 
-    # MODE 2: VISUAL AUDIT RAK & STOK GUDANG
     if any(w in caption for w in ["rak", "gudang", "stok"]):
         await update.message.reply_text("👁️ **Visual Audit AI**: Memeriksa kondisi rak & stok gudang...")
         msg = await asyncio.to_thread(process_visual_audit, user_id, branch_id, "WAREHOUSE_SHELF", photo_bytes)
         await update.message.reply_text(msg[:4000], parse_mode="Markdown")
         return
 
-    # MODE 3 (DEFAULT): OCR NOTA MULTI-ITEM
     if role == 'staff_gudang':
         await update.message.reply_text("⛔ Staff Gudang tidak diizinkan scan nota (tambahkan caption `rak` untuk Visual Audit gudang).", parse_mode="Markdown")
         return
@@ -2802,7 +2825,6 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
     add_to_memory(user_id, "User", full_text)
     user_text = full_text.lower()
 
-    # NEW v17.0: HR, ABSENSI, LEMBUR, KASBON & PAYROLL
     if user_text.startswith("hr "):
         if role not in ('owner', 'manager'):
             return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
@@ -2822,7 +2844,6 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
             msg = "⚠️ Format HR: `hr tambah [Nama] | [Jabatan] | [Gaji]`, `hr kasbon [Nama] [Nominal]`, `hr lembur [Nama] [Jam]`, `hr absen [Nama] [Hari]`, `hr slip`"
         return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
 
-    # NEW v17.0: HUTANG SUPPLIER (ACCOUNTS PAYABLE)
     if user_text.startswith("hutang "):
         if role not in ('owner', 'manager'):
             return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
@@ -2841,7 +2862,6 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
             msg = "⚠️ Format: `hutang tambah [Supplier] [Nominal]`, `hutang bayar [Supplier] [Nominal]`, `hutang list`"
         return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
 
-    # NEW v17.0: BILL OF MATERIALS (BOM) & BAHAN BAKU
     if user_text.startswith("bahan "):
         if role not in ('owner', 'manager', 'staff_gudang'):
             return await update.message.reply_text("⛔ Akses ditolak.")
@@ -2862,7 +2882,6 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
             msg = db_manage_bom_and_materials("LIST", branch_id, "")
         return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
 
-    # NEW v17.0: STOCK OPNAME & PENYESUAIAN STOK
     if user_text.startswith("opname "):
         if role not in ('owner', 'manager', 'staff_gudang'):
             return await update.message.reply_text("⛔ Akses ditolak.")
@@ -2877,14 +2896,11 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         msg = db_stock_opname(user_id, branch_id, prod_part, phys_qty, reason_txt)
         return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
 
-    # NEW v17.0: AUDIT LOG & APPROVAL INSPECTOR
     if user_text.startswith("audit log") or user_text.startswith("cek approval"):
         if role != 'owner':
             return await update.message.reply_text("⛔ Khusus Owner.")
         return await update.message.reply_text(db_get_audit_and_approvals(branch_id)[:4000], parse_mode="Markdown")
 
-
-    # NEW v16.0: WHITE-LABEL SET BRAND
     if user_text.startswith("set brand"):
         if role != 'owner':
             return await update.message.reply_text("⛔ Hanya Owner yang dapat mengubah nama brand White-Label.")
@@ -2892,7 +2908,6 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         msg = db_set_brand_name(user_id, new_brand, branch_id)
         return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
 
-    # NEW v16.0: WHATSAPP BRIDGE (TAGIH PIUTANG / KIRIM PESAN)
     if user_text.startswith("wa tagih"):
         if role not in ('owner', 'manager'):
             return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
@@ -2925,7 +2940,6 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
             return await update.message.reply_text(res_wa[:4000], parse_mode="Markdown", disable_web_page_preview=True)
         return await update.message.reply_text("⚠️ Format: `wa kirim [NoHP] [Pesan]`", parse_mode="Markdown")
 
-    # NEW v16.0: KONFIRMASI QRIS (DEMO / OWNER VERIFICATION)
     if user_text.startswith("konfirmasi qris"):
         if role not in ('owner', 'manager'):
             return await update.message.reply_text("⛔ Hanya Owner/Manager yang bisa verifikasi QRIS manual.")
@@ -2935,7 +2949,6 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
             return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
         return await update.message.reply_text("⚠️ Format: `konfirmasi qris [ORDER_ID]`", parse_mode="Markdown")
 
-    # PDF PO & INVOICE COMMANDS (RBAC LOCKED)
     if user_text.startswith("pdf po"):
         if role not in ('owner', 'manager', 'staff_gudang'):
             return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager/Gudang).")
@@ -3145,7 +3158,6 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
             await update.message.reply_text("\n".join(msgs)[:4000], parse_mode="Markdown")
             return
 
-    # NEW v16.0: DYNAMIC QRIS CHECKOUT
     if "checkout qris" in user_text or "bayar qris" in user_text:
         use_tax = "pajak" in user_text or "ppn" in user_text
         order_id, caption, qr_url = cart_checkout_qris(user_id, branch_id, use_tax=use_tax)
@@ -3200,7 +3212,6 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
             await update.message.reply_text(f"✅ Pengeluaran dicatat: {desc} (Rp {amount:,.0f})", parse_mode="Markdown")
             return
 
-    # ASYNC NLU INTENT (RBAC & BRANCH ISOLATION HARDENED)
     nlu_res = await asyncio.to_thread(parse_intent_with_ai, full_text)
     intent = nlu_res.get("intent", "OTHER")
     target_b_id = extract_branch_id_from_hint(nlu_res.get("branch_hint"), branch_id) if role == 'owner' else branch_id
