@@ -80,7 +80,7 @@ def get_memory_context(user_id: int) -> str:
 
 # --- 2. RESILIENT AI CALLS (TENACITY) ---
 @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10))
-def call_gemini_ai(prompt, model_name="gemini-2.5-flash-lite", image_data=None, audio_data=None):
+def call_gemini_ai(prompt, model_name="gemini-3.5-flash-lite", image_data=None, audio_data=None):
     model = genai.GenerativeModel(model_name)
     if image_data:
         return model.generate_content([prompt, {"mime_type": "image/jpeg", "data": image_data}])
