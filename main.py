@@ -2257,15 +2257,26 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         if role not in ('owner', 'manager', 'staff_gudang'):
             return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager/Gudang).")
         try:
-            parts = full_text.split()
-            if len(parts) >= 6:
-                supp, prod, qty, cost = parts[2], parts[3], int(parts[4]), float(parts[5].replace('.', '').replace(',', ''))
-                pdf_path = await asyncio.to_thread(generate_po_pdf, supp, prod, qty, cost, branch_id)
-                with open(pdf_path, 'rb') as doc:
-                    await update.message.reply_document(document=InputFile(doc, filename=pdf_path), caption=f"📄 **PDF Purchase Order ({get_brand_name()}) Siap!**", parse_mode="Markdown")
-                os.remove(pdf_path)
-                return
-        except: pass
+            body = full_text[len("pdf po"):].strip()
+            parts = body.split()
+            if len(parts) >= 4:
+                supp = parts[0]
+                cost_raw = re.sub(r'(?i)^rp\s*', '', parts[-1]).replace('.', '').replace(',', '')
+                cost = float(cost_raw)
+                qty = int(re.sub(r'[^0-9]', '', parts[-2]))
+                prod = " ".join(parts[1:-2]).strip()
+                if prod and qty > 0:
+                    pdf_path = await asyncio.to_thread(generate_po_pdf, supp, prod, qty, cost, branch_id)
+                    with open(pdf_path, 'rb') as doc:
+                        await update.message.reply_document(
+                            document=InputFile(doc, filename=pdf_path),
+                            caption=f"📄 **PDF Purchase Order ({get_brand_name()}) Siap!**",
+                            parse_mode="Markdown"
+                        )
+                    os.remove(pdf_path)
+                    return
+        except Exception as e:
+            logger.error(f"PDF PO PARSE ERROR: {e}")
         await update.message.reply_text("⚠️ Format: `pdf po [Supplier] [Produk] [Qty] [TotalHarga]`", parse_mode="Markdown")
         return
 
