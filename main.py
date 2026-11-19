@@ -444,6 +444,73 @@ def init_db():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS employees (
+                id SERIAL PRIMARY KEY,
+                telegram_id BIGINT,
+                name VARCHAR(255) NOT NULL,
+                role_title VARCHAR(100) DEFAULT 'Staff',
+                base_salary NUMERIC(12, 2) DEFAULT 0,
+                branch_id INTEGER DEFAULT 1,
+                status VARCHAR(20) DEFAULT 'ACTIVE',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS hr_records (
+                id SERIAL PRIMARY KEY,
+                employee_id INTEGER REFERENCES employees(id),
+                record_type VARCHAR(30) NOT NULL,
+                amount NUMERIC(12, 2) DEFAULT 0,
+                hours_or_days NUMERIC(8, 2) DEFAULT 0,
+                notes TEXT,
+                branch_id INTEGER DEFAULT 1,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS supplier_payables (
+                id SERIAL PRIMARY KEY,
+                supplier_name VARCHAR(255) NOT NULL,
+                total_payable NUMERIC(12, 2) NOT NULL,
+                paid_amount NUMERIC(12, 2) DEFAULT 0,
+                due_date DATE,
+                status VARCHAR(20) DEFAULT 'UNPAID',
+                branch_id INTEGER DEFAULT 1,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS bom_recipes (
+                id SERIAL PRIMARY KEY,
+                product_name VARCHAR(255) NOT NULL,
+                material_name VARCHAR(255) NOT NULL,
+                qty_per_unit NUMERIC(10, 3) NOT NULL,
+                branch_id INTEGER DEFAULT 1
+            );
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS raw_materials (
+                id SERIAL PRIMARY KEY,
+                material_name VARCHAR(255) UNIQUE NOT NULL,
+                stock_qty NUMERIC(12, 3) DEFAULT 0,
+                unit VARCHAR(30) DEFAULT 'unit',
+                min_stock NUMERIC(12, 3) DEFAULT 5
+            );
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS stock_opname_logs (
+                id SERIAL PRIMARY KEY,
+                telegram_id BIGINT NOT NULL,
+                product_name VARCHAR(255) NOT NULL,
+                system_qty INTEGER NOT NULL,
+                physical_qty INTEGER NOT NULL,
+                diff_qty INTEGER NOT NULL,
+                reason TEXT,
+                branch_id INTEGER DEFAULT 1,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
         cur.execute("CREATE TABLE IF NOT EXISTS audit_logs (id SERIAL PRIMARY KEY, telegram_id BIGINT NOT NULL, action VARCHAR(100) NOT NULL, details TEXT NOT NULL, branch_id INTEGER, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);")
     finally:
         cur.close()
@@ -1005,7 +1072,7 @@ def get_system_health_report() -> str:
         f"• Dynamic QRIS Gateway: `🟢 Aktif ({QRIS_MERCHANT_ID})`" +
         f"\n• Uptime Server: `{uptime_min} menit`\n"
         f"• Mode Telegram: `{'Webhook (Secret Verified)' if WEBHOOK_URL else 'Polling'}`\n"
-        f"• Security Mode: `Strict Whitelist & RBAC Hardened (v16.0)`\n"
+        f"• Security Mode: `Strict Whitelist & RBAC Hardened (v17.0)`\n"
         f"• Cache Cabang: `{len(BRANCH_CACHE)} cabang termuat`"
     )
 
@@ -1490,6 +1557,251 @@ def ask_ai_strategic_consultant(user_query: str, branch_id: int, user_id: int = 
     except Exception as e:
         return f"❌ Gagal memproses konsultasi AI: {e}"
 
+
+# --- 10B. ENTERPRISE HR, PAYROLL, HUTANG SUPPLIER, BOM, STOCK OPNAME & FORENSIC INSPECTOR ---
+def db_hr_manage(action: str, branch_id: int, payload_text: str, actor_id: int) -> str:
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        act = action.upper()
+        if act == "ADD_EMP":
+            parts = [p.strip() for p in payload_text.split("|")]
+            if len(parts) < 2:
+                return "⚠️ Format: `hr tambah [Nama] | [Jabatan] | [GajiPokok]`"
+            emp_name = parts[0].title()
+            job_title = parts[1].title() if len(parts) >= 2 else "Staff"
+            sal = float(re.sub(r'[^0-9.]', '', parts[2].replace('.', '').replace(',', ''))) if len(parts) >= 3 and re.search(r'\d', parts[2]) else 3000000.0
+            cur.execute(
+                "INSERT INTO employees (name, role_title, base_salary, branch_id, status) VALUES (%s, %s, %s, %s, 'ACTIVE') RETURNING id;",
+                (emp_name, job_title, sal, branch_id)
+            )
+            emp_id = cur.fetchone()[0]
+            conn.commit()
+            log_audit_action(actor_id, "HR_ADD_EMPLOYEE", f"Tambah karyawan #{emp_id} {emp_name} ({job_title})", branch_id)
+            return f"👥 **KARYAWAN TERDAFTAR**\n• ID: `#{emp_id}` | Nama: **{emp_name}**\n• Jabatan: `{job_title}` | Gaji Pokok: `Rp {sal:,.0f}`"
+
+        elif act in ("KASBON", "LEMBUR", "ABSEN"):
+            tokens = payload_text.strip().split()
+            if not tokens:
+                return f"⚠️ Format: `hr {act.lower()} [Nama/ID] [Angka] [Catatan]`"
+            nums = [float(n.replace('.', '').replace(',', '')) for n in re.findall(r'\d+(?:[.,]\d+)?', payload_text)]
+            val = nums[0] if nums else (1.0 if act == "ABSEN" else 0.0)
+            target_token = tokens[0]
+            if target_token.isdigit():
+                cur.execute("SELECT id, name FROM employees WHERE id = %s AND status = 'ACTIVE';", (int(target_token),))
+            else:
+                cur.execute("SELECT id, name FROM employees WHERE LOWER(name) LIKE LOWER(%s) AND status = 'ACTIVE' LIMIT 1;", (f"%{target_token}%",))
+            emp_row = cur.fetchone()
+            if not emp_row:
+                return f"⚠️ Karyawan '{target_token}' tidak ditemukan. Daftarkan dulu dengan `hr tambah ...`."
+            emp_id, emp_name = emp_row
+            note = re.sub(r'\b\d+(?:[.,]\d+)?\b', '', payload_text[len(target_token):]).strip() or act
+            amt_val = val if act == "KASBON" else (val * 25000.0 if act == "LEMBUR" else 0.0)
+            hrs_val = val if act in ("LEMBUR", "ABSEN") else 0.0
+            cur.execute(
+                "INSERT INTO hr_records (employee_id, record_type, amount, hours_or_days, notes, branch_id) VALUES (%s, %s, %s, %s, %s, %s);",
+                (emp_id, act, amt_val, hrs_val, note, branch_id)
+            )
+            conn.commit()
+            log_audit_action(actor_id, f"HR_{act}", f"{emp_name}: {val} ({note})", branch_id)
+            return f"✅ **CATATAN HR ({act}) TERSIMPAN**\n• Karyawan: **{emp_name}** (`#{emp_id}`)\n• Nilai: `{val:,.0f}` | Keterangan: {note}"
+
+        elif act == "SLIP":
+            df_emp = pd.read_sql_query("SELECT id, name, role_title, base_salary FROM employees WHERE branch_id = %s AND status = 'ACTIVE' ORDER BY id;", conn, params=(branch_id,))
+            if df_emp.empty:
+                return "👥 Belum ada data karyawan aktif di cabang ini."
+            df_rec = pd.read_sql_query("SELECT employee_id, record_type, COALESCE(SUM(amount),0) as tot_amt, COALESCE(SUM(hours_or_days),0) as tot_hrs FROM hr_records WHERE branch_id = %s GROUP BY employee_id, record_type;", conn, params=(branch_id,))
+            b_name = BRANCH_CACHE.get(branch_id, f"Cabang {branch_id}")
+            out = f"💼 **REKAP GAJI & KASBON ({b_name.upper()})**\n\n"
+            total_payroll = 0.0
+            for _, er in df_emp.iterrows():
+                eid = int(er['id'])
+                base = float(er['base_salary'])
+                sub = df_rec[df_rec['employee_id'] == eid] if not df_rec.empty else pd.DataFrame()
+                kasbon = float(sub[sub['record_type'] == 'KASBON']['tot_amt'].sum()) if not sub.empty and 'KASBON' in sub['record_type'].values else 0.0
+                lembur = float(sub[sub['record_type'] == 'LEMBUR']['tot_amt'].sum()) if not sub.empty and 'LEMBUR' in sub['record_type'].values else 0.0
+                absen = float(sub[sub['record_type'] == 'ABSEN']['tot_hrs'].sum()) if not sub.empty and 'ABSEN' in sub['record_type'].values else 0.0
+                take_home = max(base + lembur - kasbon, 0.0)
+                total_payroll += take_home
+                out += (
+                    f"• **#{eid} {er['name']}** ({er['role_title']}): Hadir `{absen:.0f}x`\n"
+                    f"  Gaji Pokok Rp {base:,.0f} + Lembur Rp {lembur:,.0f} - Kasbon Rp {kasbon:,.0f}\n"
+                    f"  👉 **THP: Rp {take_home:,.0f}**\n\n"
+                )
+            out += f"💰 **Total Estimasi Gaji Bersih Cabang: Rp {total_payroll:,.0f}**"
+            return out
+
+        return "⚠️ Perintah HR: `hr tambah ...`, `hr kasbon ...`, `hr lembur ...`, `hr absen ...`, `hr slip`"
+    except Exception as e:
+        return f"❌ Gagal proses HR: {e}"
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+def db_manage_supplier_payable(action: str, branch_id: int, supplier_name: str, amount: float, due_days: int = 14) -> str:
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        act = action.upper()
+        if act == "ADD":
+            due_dt = (datetime.now() + timedelta(days=due_days)).date()
+            cur.execute(
+                "INSERT INTO supplier_payables (supplier_name, total_payable, paid_amount, due_date, status, branch_id) VALUES (%s, %s, 0, %s, 'UNPAID', %s);",
+                (supplier_name.strip().title(), amount, due_dt, branch_id)
+            )
+            conn.commit()
+            return f"🏦 **HUTANG SUPPLIER DICATAT**\n• Supplier: **{supplier_name.strip().title()}**\n• Nominal: `Rp {amount:,.0f}` | Jatuh Tempo: `{due_dt}`"
+        elif act == "PAY":
+            cur.execute("SELECT id, total_payable, paid_amount FROM supplier_payables WHERE LOWER(supplier_name) LIKE LOWER(%s) AND status = 'UNPAID' AND branch_id = %s ORDER BY id ASC LIMIT 1;", (f"%{supplier_name.strip()}%", branch_id))
+            row = cur.fetchone()
+            if not row:
+                return f"⚠️ Tidak ada hutang aktif untuk supplier '{supplier_name}'."
+            pid, tot_p, paid_p = row
+            new_paid = float(paid_p) + amount
+            new_status = "PAID" if new_paid >= float(tot_p) else "UNPAID"
+            cur.execute("UPDATE supplier_payables SET paid_amount = %s, status = %s WHERE id = %s;", (new_paid, new_status, pid))
+            conn.commit()
+            return f"✅ **PEMBAYARAN HUTANG SUPPLIER TERCATAT**\n• Supplier: **{supplier_name.strip().title()}**\n• Bayar: `Rp {amount:,.0f}` | Status: `{new_status}`"
+        elif act == "LIST":
+            df_p = pd.read_sql_query("SELECT supplier_name, total_payable, paid_amount, due_date, status FROM supplier_payables WHERE branch_id = %s ORDER BY id DESC;", conn, params=(branch_id,))
+            if df_p.empty:
+                return "🏦 Belum ada catatan hutang ke supplier."
+            res = "🏦 **DAFTAR HUTANG SUPPLIER (ACCOUNTS PAYABLE)**\n\n"
+            for _, r in df_p.iterrows():
+                sisa = max(float(r['total_payable']) - float(r['paid_amount']), 0.0)
+                res += f"• **{r['supplier_name']}**: Total Rp {float(r['total_payable']):,.0f} | Sisa: **Rp {sisa:,.0f}** | `{r['status']}` (Due: {r['due_date']})\n"
+            return res
+        return "⚠️ Perintah hutang: `hutang tambah [Supplier] [Nominal]`, `hutang bayar [Supplier] [Nominal]`, `hutang list`"
+    except Exception as e:
+        return f"❌ Gagal proses hutang supplier: {e}"
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+def db_manage_bom_and_materials(action: str, branch_id: int, payload_text: str) -> str:
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        act = action.upper()
+        if act == "ADD_MAT":
+            parts = payload_text.strip().split()
+            if len(parts) < 2:
+                return "⚠️ Format: `bahan tambah [NamaBahan] [Stok] [Satuan]`"
+            qty_val = float(re.sub(r'[^0-9.]', '', parts[-2] if len(parts) >= 3 and re.search(r'\d', parts[-2]) else parts[-1]))
+            unit_val = parts[-1] if len(parts) >= 3 and not re.search(r'\d', parts[-1]) else "gram"
+            mat_name = " ".join(parts[:-2] if (len(parts) >= 3 and re.search(r'\d', parts[-2])) else parts[:-1]).strip().title() or parts[0].title()
+            cur.execute(
+                "INSERT INTO raw_materials (material_name, stock_qty, unit) VALUES (%s, %s, %s) ON CONFLICT (material_name) DO UPDATE SET stock_qty = raw_materials.stock_qty + EXCLUDED.stock_qty, unit = EXCLUDED.unit;",
+                (mat_name, qty_val, unit_val)
+            )
+            conn.commit()
+            return f"🧪 **STOK BAHAN BAKU DIPERBARUI**\n• Bahan: **{mat_name}**\n• Saldo: `{qty_val:,.1f} {unit_val}`"
+
+        elif act == "ADD_BOM":
+            parts = [p.strip() for p in payload_text.split("|")]
+            if len(parts) < 3:
+                return "⚠️ Format: `bom set [ProdukJual] | [BahanBaku] | [TakaranPerUnit]`"
+            prod_n = parts[0].title()
+            mat_n = parts[1].title()
+            takaran = float(re.sub(r'[^0-9.]', '', parts[2].replace(',', '.')))
+            cur.execute("INSERT INTO bom_recipes (product_name, material_name, qty_per_unit, branch_id) VALUES (%s, %s, %s, %s);", (prod_n, mat_n, takaran, branch_id))
+            conn.commit()
+            return f"📋 **RESEP BOM TERSIMPAN**\n• Produk: **{prod_n}**\n• Bahan: **{mat_n}** (`{takaran:g}` per unit terjual)"
+
+        elif act == "LIST":
+            df_m = pd.read_sql_query("SELECT material_name, stock_qty, unit, min_stock FROM raw_materials ORDER BY material_name;", conn)
+            df_b = pd.read_sql_query("SELECT product_name, material_name, qty_per_unit FROM bom_recipes WHERE branch_id = %s ORDER BY product_name;", conn, params=(branch_id,))
+            out = "🧪 **STOK BAHAN BAKU & RESEP BOM**\n\n"
+            if df_m.empty:
+                out += "• Bahan Baku: *Belum ada data.*\n"
+            else:
+                out += "*Stok Bahan Baku:*\n"
+                for _, r in df_m.iterrows():
+                    st_icon = "🔴" if float(r['stock_qty']) <= float(r['min_stock']) else "🟢"
+                    out += f"  {st_icon} **{r['material_name']}**: `{float(r['stock_qty']):,.1f} {r['unit']}`\n"
+            out += "\n"
+            if df_b.empty:
+                out += "• Resep BOM: *Belum ada resep.*\n"
+            else:
+                out += "*Resep Produksi (BOM):*\n"
+                for _, r in df_b.iterrows():
+                    out += f"  • **{r['product_name']}** -> `{float(r['qty_per_unit']):g}` x *{r['material_name']}*\n"
+            return out
+
+        return "⚠️ Perintah BOM: `bahan tambah [Bahan] [Qty] [Satuan]`, `bom set [Produk] | [Bahan] | [Qty]`, `bom list`"
+    except Exception as e:
+        return f"❌ Gagal proses BOM: {e}"
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+def db_stock_opname(telegram_id: int, branch_id: int, product_hint: str, physical_qty: int, reason: str) -> str:
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT id, product_name, stok FROM products_enterprise WHERE branch_id = %s;", (branch_id,))
+        prods = cur.fetchall()
+        if not prods:
+            return "⚠️ Belum ada produk di cabang ini untuk opname."
+        matched = None
+        for pid, pname, pstok in prods:
+            if product_hint.lower() in pname.lower() or pname.lower() in product_hint.lower():
+                matched = (pid, pname, int(pstok))
+                break
+        if not matched:
+            names = {p[1].lower(): p for p in prods}
+            m = difflib.get_close_matches(product_hint.lower(), names.keys(), n=1, cutoff=0.4)
+            if m:
+                matched = names[m[0]]
+        if not matched:
+            return f"⚠️ Produk '{product_hint}' tidak ditemukan di cabang ini."
+
+        pid, pname, sys_stok = matched
+        diff = physical_qty - sys_stok
+        cur.execute("UPDATE products_enterprise SET stok = %s WHERE id = %s;", (physical_qty, pid))
+        cur.execute(
+            "INSERT INTO stock_opname_logs (telegram_id, product_name, system_qty, physical_qty, diff_qty, reason, branch_id) VALUES (%s, %s, %s, %s, %s, %s, %s);",
+            (telegram_id, pname, sys_stok, physical_qty, diff, reason, branch_id)
+        )
+        conn.commit()
+        log_audit_action(telegram_id, "STOCK_OPNAME", f"Opname {pname}: sistem {sys_stok} -> fisik {physical_qty} (selisih {diff:+d}) | {reason}", branch_id)
+        icon = "🟢 Sesuai" if diff == 0 else ("🟡 Lebih" if diff > 0 else "🔴 Kurang/Susut")
+        return (
+            f"📏 **STOCK OPNAME SELESAI**\n"
+            f"• Produk: **{pname}**\n"
+            f"• Stok Sistem: `{sys_stok}` ➡️ Stok Fisik: **`{physical_qty}`**\n"
+            f"• Selisih: **`{diff:+d} unit`** ({icon})\n"
+            f"• Alasan: {reason}"
+        )
+    except Exception as e:
+        return f"❌ Gagal stock opname: {e}"
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+def db_get_audit_and_approvals(branch_id: int) -> str:
+    conn = get_db_connection()
+    try:
+        df_app = pd.read_sql_query("SELECT id, requester_id, action_type, status, created_at FROM pending_approvals WHERE branch_id = %s ORDER BY id DESC LIMIT 8;", conn, params=(branch_id,))
+        df_aud = pd.read_sql_query("SELECT telegram_id, action, details, created_at FROM audit_logs WHERE branch_id = %s ORDER BY id DESC LIMIT 8;", conn, params=(branch_id,))
+    finally:
+        release_db_connection(conn)
+
+    res = f"🛡️ **AUDIT LOG & APPROVAL MONITOR (Cabang {branch_id})**\n\n"
+    res += "*Pending / Riwayat Approval:*\n"
+    if df_app.empty:
+        res += "  • Tidak ada data approval.\n"
+    else:
+        for _, r in df_app.iterrows():
+            res += f"  • `#{int(r['id'])}` `{r['action_type']}` — **{r['status']}** (Req: `{r['requester_id']}`)\n"
+    res += "\n*Aktivitas Audit Terakhir:*\n"
+    if df_aud.empty:
+        res += "  • Belum ada log audit.\n"
+    else:
+        for _, r in df_aud.iterrows():
+            res += f"  • `{r['action']}` oleh `{r['telegram_id']}`: {str(r['details'])[:60]}\n"
+    return res
+
 # --- 11. KONTROL AKSES & RBAC (STRICT WHITELIST) ---
 def get_user_context(telegram_id):
     conn = get_db_connection()
@@ -1731,6 +2043,10 @@ def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False):
             tax_amount = base_rev * 0.11 if use_tax else 0.0
             total_rev = base_rev + tax_amount
             cur.execute("UPDATE products_enterprise SET stok = stok - %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s RETURNING stok;", (qty, p_name, branch_id))
+            cur.execute("SELECT material_name, qty_per_unit FROM bom_recipes WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (p_name, branch_id))
+            for m_name, q_per in cur.fetchall():
+                used_mat = float(q_per) * qty
+                cur.execute("UPDATE raw_materials SET stock_qty = GREATEST(stock_qty - %s, 0) WHERE LOWER(material_name) = LOWER(%s);", (used_mat, m_name))
             stok_row = cur.fetchone()
             sisa_stok = stok_row[0] if stok_row else 0
             if sisa_stok <= 5:
@@ -2079,7 +2395,7 @@ async def fastapi_lifespan(app: FastAPI):
         await telegram_app.stop()
         await telegram_app.shutdown()
 
-app_api = FastAPI(title="AI Agent Mexon Enterprise API Bridge", version="16.0", lifespan=fastapi_lifespan)
+app_api = FastAPI(title="AI Agent Mexon Enterprise API Bridge", version="17.0", lifespan=fastapi_lifespan)
 
 @app_api.get("/health")
 async def health_check():
@@ -2208,11 +2524,13 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("🌅 Morning CEO Briefing", callback_data="menu_morning"), InlineKeyboardButton("🎙️ Voice Briefing", callback_data="menu_voice")],
             [InlineKeyboardButton("🏆 Rapor Kasir", callback_data="menu_scorecard"), InlineKeyboardButton("📑 Cek Pajak PPN", callback_data="menu_tax")],
             [InlineKeyboardButton("⚖️ Balancing Stok", callback_data="menu_balancing"), InlineKeyboardButton("🏷️ Dead-Stock & Bundling", callback_data="menu_deadstock")],
-            [InlineKeyboardButton("📒 Cek Piutang B2B", callback_data="menu_credit"), InlineKeyboardButton("🩺 System Health", callback_data="menu_health")],
+            [InlineKeyboardButton("📒 Cek Piutang B2B", callback_data="menu_credit"), InlineKeyboardButton("🏦 Hutang Supplier", callback_data="menu_payable")],
+            [InlineKeyboardButton("👥 Rekap Gaji HR", callback_data="menu_hr_slip"), InlineKeyboardButton("🧪 Stok & Resep BOM", callback_data="menu_bom")],
+            [InlineKeyboardButton("🛡️ Audit & Approval", callback_data="menu_audit"), InlineKeyboardButton("🩺 System Health", callback_data="menu_health")],
             [InlineKeyboardButton("👑 Master Konsolidasi", callback_data="menu_master")]
         ]
         access_info = (
-            f"👑 **OWNER FULL ACCESS (v16.0 White-Label):**\n"
+            f"👑 **OWNER FULL ACCESS (v17.0 White-Label):**\n"
             f"• `simulasi ...` (AI What-If CFO Simulator)\n"
             f"• `set brand [Nama]` (Ganti Nama Brand Instan)\n"
             f"• `checkout qris` | `wa tagih [Nama] [NoHP]`\n"
@@ -2236,7 +2554,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         access_info = "🛒 **KASIR ACCESS:** Keranjang & `checkout` / `checkout qris`, Loyalty, Shift PIN + Share Location, Foto Laci (caption `laci`), Retur & Pengajuan Void."
 
     await update.message.reply_text(
-        f"🤖 **{brand} (v16.0 Ultimate Enterprise)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\n{access_info}\n\nPilih menu atau ketik perintah bebas:",
+        f"🤖 **{brand} (v17.0 Ultimate Enterprise)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\n{access_info}\n\nPilih menu atau ketik perintah bebas:",
         reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown"
     )
 
@@ -2369,6 +2687,18 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
     elif data == "menu_master":
         if role == 'owner': await query.message.reply_text(db_get_master_consolidation()[:4000], parse_mode="Markdown")
         else: await query.message.reply_text("⛔ Hanya Owner.")
+    elif data == "menu_payable":
+        if role not in ('owner', 'manager'): return await query.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
+        await query.message.reply_text(db_manage_supplier_payable("LIST", branch_id, "", 0)[:4000], parse_mode="Markdown")
+    elif data == "menu_hr_slip":
+        if role not in ('owner', 'manager'): return await query.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
+        await query.message.reply_text(db_hr_manage("SLIP", branch_id, "", query.from_user.id)[:4000], parse_mode="Markdown")
+    elif data == "menu_bom":
+        if role not in ('owner', 'manager', 'staff_gudang'): return await query.message.reply_text("⛔ Akses ditolak.")
+        await query.message.reply_text(db_manage_bom_and_materials("LIST", branch_id, "")[:4000], parse_mode="Markdown")
+    elif data == "menu_audit":
+        if role != 'owner': return await query.message.reply_text("⛔ Khusus Owner.")
+        await query.message.reply_text(db_get_audit_and_approvals(branch_id)[:4000], parse_mode="Markdown")
 
 async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -2464,6 +2794,88 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
 
     add_to_memory(user_id, "User", full_text)
     user_text = full_text.lower()
+
+    # NEW v17.0: HR, ABSENSI, LEMBUR, KASBON & PAYROLL
+    if user_text.startswith("hr "):
+        if role not in ('owner', 'manager'):
+            return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
+        rest = full_text[3:].strip()
+        rest_low = rest.lower()
+        if rest_low.startswith("tambah "):
+            msg = db_hr_manage("ADD_EMP", branch_id, rest[7:].strip(), user_id)
+        elif rest_low.startswith("kasbon "):
+            msg = db_hr_manage("KASBON", branch_id, rest[7:].strip(), user_id)
+        elif rest_low.startswith("lembur "):
+            msg = db_hr_manage("LEMBUR", branch_id, rest[7:].strip(), user_id)
+        elif rest_low.startswith("absen "):
+            msg = db_hr_manage("ABSEN", branch_id, rest[6:].strip(), user_id)
+        elif rest_low.startswith("slip") or rest_low.startswith("gaji"):
+            msg = db_hr_manage("SLIP", branch_id, "", user_id)
+        else:
+            msg = "⚠️ Format HR: `hr tambah [Nama] | [Jabatan] | [Gaji]`, `hr kasbon [Nama] [Nominal]`, `hr lembur [Nama] [Jam]`, `hr absen [Nama] [Hari]`, `hr slip`"
+        return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
+
+    # NEW v17.0: HUTANG SUPPLIER (ACCOUNTS PAYABLE)
+    if user_text.startswith("hutang "):
+        if role not in ('owner', 'manager'):
+            return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
+        rest = full_text[7:].strip()
+        rest_low = rest.lower()
+        if rest_low.startswith("list"):
+            msg = db_manage_supplier_payable("LIST", branch_id, "", 0)
+        elif rest_low.startswith("tambah ") or rest_low.startswith("bayar "):
+            act = "ADD" if rest_low.startswith("tambah ") else "PAY"
+            sub_txt = rest[7:].strip()
+            nums = re.findall(r'\d+(?:[.,]\d+)?', sub_txt.replace('.', '').replace(',', ''))
+            amt = float(nums[-1]) if nums else 0.0
+            supp_n = re.sub(r'\b\d+(?:[.,]\d+)?\b', '', sub_txt).strip() or "Supplier"
+            msg = db_manage_supplier_payable(act, branch_id, supp_n, amt)
+        else:
+            msg = "⚠️ Format: `hutang tambah [Supplier] [Nominal]`, `hutang bayar [Supplier] [Nominal]`, `hutang list`"
+        return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
+
+    # NEW v17.0: BILL OF MATERIALS (BOM) & BAHAN BAKU
+    if user_text.startswith("bahan "):
+        if role not in ('owner', 'manager', 'staff_gudang'):
+            return await update.message.reply_text("⛔ Akses ditolak.")
+        rest = full_text[6:].strip()
+        if rest.lower().startswith("tambah "):
+            msg = db_manage_bom_and_materials("ADD_MAT", branch_id, rest[7:].strip())
+        else:
+            msg = db_manage_bom_and_materials("LIST", branch_id, "")
+        return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
+
+    if user_text.startswith("bom "):
+        if role not in ('owner', 'manager', 'staff_gudang'):
+            return await update.message.reply_text("⛔ Akses ditolak.")
+        rest = full_text[4:].strip()
+        if rest.lower().startswith("set "):
+            msg = db_manage_bom_and_materials("ADD_BOM", branch_id, rest[4:].strip())
+        else:
+            msg = db_manage_bom_and_materials("LIST", branch_id, "")
+        return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
+
+    # NEW v17.0: STOCK OPNAME & PENYESUAIAN STOK
+    if user_text.startswith("opname "):
+        if role not in ('owner', 'manager', 'staff_gudang'):
+            return await update.message.reply_text("⛔ Akses ditolak.")
+        rest = full_text[7:].strip()
+        nums = re.findall(r'\d+', rest)
+        if not nums:
+            return await update.message.reply_text("⚠️ Format: `opname [Produk] [StokFisik] [Alasan]`\nContoh: `opname Kopi Susu 18 Rusak 2`", parse_mode="Markdown")
+        phys_qty = int(nums[0])
+        reason_part = re.search(r'\b' + re.escape(nums[0]) + r'\b(.*)', rest)
+        reason_txt = (reason_part.group(1).strip() if reason_part else "") or "Opname Fisik"
+        prod_part = rest.split(nums[0], 1)[0].strip() or rest
+        msg = db_stock_opname(user_id, branch_id, prod_part, phys_qty, reason_txt)
+        return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
+
+    # NEW v17.0: AUDIT LOG & APPROVAL INSPECTOR
+    if user_text.startswith("audit log") or user_text.startswith("cek approval"):
+        if role != 'owner':
+            return await update.message.reply_text("⛔ Khusus Owner.")
+        return await update.message.reply_text(db_get_audit_and_approvals(branch_id)[:4000], parse_mode="Markdown")
+
 
     # NEW v16.0: WHITE-LABEL SET BRAND
     if user_text.startswith("set brand"):
@@ -2913,7 +3325,7 @@ def main():
         run_fastapi_server()
     else:
         threading.Thread(target=run_fastapi_server, daemon=True).start()
-        logger.info(f"✅ {get_brand_name()} v16.0 Berjalan (Polling + FastAPI)!")
+        logger.info(f"✅ {get_brand_name()} v17.0 Berjalan (Polling + FastAPI)!")
         telegram_app.run_polling()
 
 if __name__ == "__main__":
