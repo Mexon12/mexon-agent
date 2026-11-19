@@ -15,6 +15,8 @@ from fpdf import FPDF
 import json
 import re
 import asyncio
+import requests
+from urllib.parse import quote
 from datetime import datetime, timedelta
 from gtts import gTTS
 import time
@@ -40,12 +42,11 @@ from telegram.ext import (
 )
 import google.generativeai as genai
 
-# --- 1. KONFIGURASI API & LOGGING (ANTI-TOKEN LEAK) ---
+# --- 1. KONFIGURASI API, WHITE-LABEL & LOGGING (ANTI-TOKEN LEAK) ---
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO
 )
-# Bungkam log httpx/httpcore agar TELEGRAM_TOKEN tidak pernah tercetak di Logs Railway
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
@@ -56,9 +57,18 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 ERP_API_KEY = os.getenv("ERP_API_KEY")
 WEBHOOK_URL = os.getenv("WEBHOOK_URL")
 
-# Secret token untuk verifikasi Webhook Telegram (fallback ke ERP_API_KEY jika WEBHOOK_SECRET kosong)
-_raw_secret = os.getenv("WEBHOOK_SECRET") or ERP_API_KEY or "azko_secret_token"
-WEBHOOK_SECRET = re.sub(r'[^A-Za-z0-9_-]', '', _raw_secret)[:256] or "azko_secret_token"
+# Opsional: Integrasi WhatsApp Gateway (Fonnte/Wablas/Generic) & QRIS
+WA_API_URL = os.getenv("WA_API_URL", "")
+WA_API_TOKEN = os.getenv("WA_API_TOKEN", "")
+QRIS_MERCHANT_ID = os.getenv("QRIS_MERCHANT_ID", "MEXON-QRIS-DEMO")
+
+# White-Label Default Brand Name (Bisa diubah via ENV atau perintah Telegram `set brand`)
+DEFAULT_BRAND_NAME = os.getenv("BRAND_NAME", "AI Agent Mexon")
+BRAND_CACHE = {"brand_name": DEFAULT_BRAND_NAME}
+
+# Secret token untuk verifikasi Webhook Telegram
+_raw_secret = os.getenv("WEBHOOK_SECRET") or ERP_API_KEY or "mexon_secret_token"
+WEBHOOK_SECRET = re.sub(r'[^A-Za-z0-9_-]', '', _raw_secret)[:256] or "mexon_secret_token"
 
 if not ERP_API_KEY:
     logger.error("❌ CRITICAL: ERP_API_KEY belum disetel di environment variables!")
@@ -75,6 +85,12 @@ SPAM_COOLDOWN_SECONDS = 1.0
 APP_START_TIME = time.time()
 
 telegram_app = None
+
+def get_brand_name() -> str:
+    return BRAND_CACHE.get("brand_name", DEFAULT_BRAND_NAME)
+
+def safe_pdf_text(text: str) -> str:
+    return text.encode("latin-1", "ignore").decode("latin-1").strip() or "AI Agent Mexon"
 
 def add_to_memory(user_id: int, role: str, text: str):
     if user_id not in USER_CHAT_MEMORY:
@@ -133,7 +149,7 @@ def check_rate_limit(user_id: int) -> bool:
     return True
 
 # --- 4. LOCAL SQLITE FALLBACK & OFFLINE QUEUE ---
-LOCAL_DB_FILE = "azko_local_offline.db"
+LOCAL_DB_FILE = "mexon_local_offline.db"
 
 def init_local_sqlite():
     conn = sqlite3.connect(LOCAL_DB_FILE)
@@ -211,7 +227,7 @@ def sync_offline_queue_to_cloud():
     except Exception as e:
         logger.error(f"Offline sync background error: {e}")
 
-# --- 5. INISIALISASI DATABASE & CACHE STATIS ---
+# --- 5. INISIALISASI DATABASE, CACHE CABANG & WHITE-LABEL ---
 BRANCH_CACHE = {}
 
 def load_branch_cache():
@@ -228,11 +244,59 @@ def load_branch_cache():
         cur.close()
         release_db_connection(conn)
 
+def load_brand_cache():
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT setting_value FROM company_settings WHERE setting_key = 'brand_name';")
+        row = cur.fetchone()
+        if row and row[0]:
+            BRAND_CACHE["brand_name"] = row[0]
+    except Exception as e:
+        logger.error(f"Gagal memuat cache white-label: {e}")
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+def db_set_brand_name(admin_id: int, new_name: str, branch_id: int) -> str:
+    clean_name = new_name.strip()[:80]
+    if not clean_name:
+        return "⚠️ Nama brand tidak boleh kosong."
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("""
+            INSERT INTO company_settings (setting_key, setting_value)
+            VALUES ('brand_name', %s)
+            ON CONFLICT (setting_key) DO UPDATE SET setting_value = EXCLUDED.setting_value, updated_at = CURRENT_TIMESTAMP;
+        """, (clean_name,))
+        conn.commit()
+        BRAND_CACHE["brand_name"] = clean_name
+        log_audit_action(admin_id, "UPDATE_BRAND", f"Ubah nama white-label menjadi: {clean_name}", branch_id)
+        return f"✅ **WHITE-LABEL BERHASIL DIPERBARUI**\n• Nama Brand Aktif: `{clean_name}`\nSeluruh menu, PDF PO/Invoice, dan persona AI kini otomatis memakai nama baru."
+    except Exception as e:
+        return f"❌ Gagal update nama brand: {e}"
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
 def init_db():
     conn = get_db_connection()
     conn.autocommit = True
     cur = conn.cursor()
     try:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS company_settings (
+                setting_key VARCHAR(100) PRIMARY KEY,
+                setting_value TEXT NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+        cur.execute(
+            "INSERT INTO company_settings (setting_key, setting_value) VALUES ('brand_name', %s) ON CONFLICT (setting_key) DO NOTHING;",
+            (DEFAULT_BRAND_NAME,)
+        )
+
         cur.execute("CREATE TABLE IF NOT EXISTS branches (id SERIAL PRIMARY KEY, name VARCHAR(255) NOT NULL);")
         cur.execute("INSERT INTO branches (id, name) VALUES (1, 'Cabang Pusat') ON CONFLICT (id) DO NOTHING;")
         cur.execute("INSERT INTO branches (id, name) VALUES (2, 'Cabang Lahat') ON CONFLICT (id) DO NOTHING;")
@@ -358,11 +422,34 @@ def init_db():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS qris_payments (
+                order_id VARCHAR(100) PRIMARY KEY,
+                telegram_id BIGINT NOT NULL,
+                branch_id INTEGER NOT NULL,
+                amount NUMERIC(12, 2) NOT NULL,
+                use_tax BOOLEAN DEFAULT FALSE,
+                cart_snapshot TEXT NOT NULL,
+                status VARCHAR(20) DEFAULT 'PENDING',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS visual_audits (
+                id SERIAL PRIMARY KEY,
+                telegram_id BIGINT NOT NULL,
+                branch_id INTEGER NOT NULL,
+                audit_type VARCHAR(50) NOT NULL,
+                ai_findings TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
         cur.execute("CREATE TABLE IF NOT EXISTS audit_logs (id SERIAL PRIMARY KEY, telegram_id BIGINT NOT NULL, action VARCHAR(100) NOT NULL, details TEXT NOT NULL, branch_id INTEGER, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);")
     finally:
         cur.close()
         release_db_connection(conn)
     load_branch_cache()
+    load_brand_cache()
 
 # --- 6. AUDIT TRAIL, IMMUTABLE FORENSICS & REAL-TIME FRAUD PUSH ---
 def push_realtime_alert_to_owners(message: str):
@@ -386,7 +473,7 @@ def log_audit_action(telegram_id: int, action: str, details: str, branch_id: int
         risk = 10
         if any(k in action for k in ["VOID", "DISCREPANCY", "DELETE", "REMOVE", "UNAUTHORIZED"]):
             risk = 85
-        elif "PRICE" in action:
+        elif "PRICE" in action or "BRAND" in action:
             risk = 50
         cur.execute("INSERT INTO immutable_forensics (actor_id, action_type, risk_score, details) VALUES (%s, %s, %s, %s);",
                     (telegram_id, action, risk, details))
@@ -394,7 +481,7 @@ def log_audit_action(telegram_id: int, action: str, details: str, branch_id: int
         if risk >= 80:
             b_name = BRANCH_CACHE.get(branch_id, f"Cabang {branch_id}")
             push_realtime_alert_to_owners(
-                f"🚨 **REAL-TIME FRAUD / HIGH-RISK ALERT**\n"
+                f"🚨 **REAL-TIME FRAUD / HIGH-RISK ALERT ({get_brand_name()})**\n"
                 f"• Cabang: `{b_name}`\n• Aktor ID: `{telegram_id}`\n• Aksi: `{action}` (Risk: {risk}%)\n• Detail: {details}"
             )
     except Exception as e:
@@ -499,7 +586,7 @@ def db_get_dead_stock_bundling(branch_id: int):
         return "✅ **DEAD-STOCK MONITOR**: Tidak ada produk mati! Semua produk bergerak dalam 14 hari terakhir."
 
     prompt = f"""
-    Anda adalah Retail Merchandising & Pricing Strategist.
+    Anda adalah Retail Merchandising & Pricing Strategist untuk {get_brand_name()}.
     Produk Dead-Stock (0 penjualan 14 hari terakhir): {dead_stock.to_dict(orient='records')}
     Produk Terlaris (Top Sellers): {top_sellers}
     Buatkan 2-3 ide paket BUNDLING promo yang menggabungkan produk dead-stock dengan top seller, lengkap dengan rekomendasi harga bundling dan estimasi margin agar arus kas cepat cair. Jawab ringkas dan langsung bisa dieksekusi kasir.
@@ -533,7 +620,7 @@ def ask_ai_text_to_sql(user_query: str, branch_id: int, role: str = "owner"):
     - Untuk transaksi penjualan sah, WAJIB gunakan: status = 'ACTIVE' (huruf kapital).
     {branch_rule}
     - Jika memfilter teks lain (seperti product_name), WAJIB gunakan ILIKE.
-    - DILARANG mengakses tabel users, audit_logs, immutable_forensics, shifts, atau pending_approvals.
+    - DILARANG mengakses tabel users, audit_logs, immutable_forensics, shifts, company_settings, atau pending_approvals.
     {schema}
     Pertanyaan: "{user_query}"
     Balas HANYA query SQL mentah tanpa markdown atau penjelasan.
@@ -545,7 +632,7 @@ def ask_ai_text_to_sql(user_query: str, branch_id: int, role: str = "owner"):
         sql_upper = sql.upper()
 
         forbidden_ops = ["DROP", "DELETE", "UPDATE", "INSERT", "ALTER", "TRUNCATE", "GRANT", "REVOKE", "CREATE", "COPY", ";--", ";"]
-        forbidden_tables = ["USERS", "SHIFT_PIN", "AUDIT_LOGS", "IMMUTABLE_FORENSICS", "PENDING_APPROVALS", "SHIFTS", "PG_CATALOG", "INFORMATION_SCHEMA", "PG_"]
+        forbidden_tables = ["USERS", "SHIFT_PIN", "AUDIT_LOGS", "IMMUTABLE_FORENSICS", "PENDING_APPROVALS", "SHIFTS", "COMPANY_SETTINGS", "PG_CATALOG", "INFORMATION_SCHEMA", "PG_"]
 
         if not sql_upper.startswith("SELECT") or any(f in sql_upper for f in forbidden_ops):
             return "⛔ Query ditolak demi keamanan database (hanya 1 operasi SELECT murni yang diizinkan)."
@@ -578,45 +665,47 @@ def ask_ai_text_to_sql(user_query: str, branch_id: int, role: str = "owner"):
         logger.error(f"SQL ERROR: {e}")
         return f"❌ Gagal menganalisis data SQL: {e}"
 
-# --- 8D. PDF GENERATOR (PO & INVOICE B2B) ---
+# --- 8D. PDF GENERATOR (PO & INVOICE B2B - WHITE-LABEL DYNAMIC) ---
 def generate_po_pdf(supplier: str, product: str, qty: int, total_cost: float, branch_id: int) -> str:
+    brand = safe_pdf_text(get_brand_name().upper())
     pdf = FPDF()
     pdf.add_page()
     pdf.set_font("Helvetica", "B", 16)
-    pdf.cell(0, 10, "AZ.KO ENTERPRISE SUITE - PURCHASE ORDER", ln=True, align="C")
+    pdf.cell(0, 10, f"{brand} - PURCHASE ORDER", ln=True, align="C")
     pdf.set_font("Helvetica", "", 11)
-    b_name = BRANCH_CACHE.get(branch_id, f"Cabang {branch_id}")
+    b_name = safe_pdf_text(BRANCH_CACHE.get(branch_id, f"Cabang {branch_id}"))
     pdf.cell(0, 8, f"Tanggal: {datetime.now().strftime('%d-%m-%Y %H:%M')} | Cabang: {b_name}", ln=True, align="C")
     pdf.ln(8)
     pdf.set_font("Helvetica", "B", 12)
-    pdf.cell(0, 8, f"Kepada Supplier: {supplier}", ln=True)
+    pdf.cell(0, 8, f"Kepada Supplier: {safe_pdf_text(supplier)}", ln=True)
     pdf.ln(4)
     pdf.set_font("Helvetica", "B", 11)
     pdf.cell(90, 10, "Nama Produk", border=1)
     pdf.cell(35, 10, "Qty", border=1, align="C")
     pdf.cell(65, 10, "Estimasi Total (IDR)", border=1, align="R", ln=True)
     pdf.set_font("Helvetica", "", 11)
-    pdf.cell(90, 10, product, border=1)
+    pdf.cell(90, 10, safe_pdf_text(product), border=1)
     pdf.cell(35, 10, str(qty), border=1, align="C")
     pdf.cell(65, 10, f"Rp {total_cost:,.0f}", border=1, align="R", ln=True)
     pdf.ln(12)
-    pdf.cell(0, 8, "Dokumen diterbitkan otomatis oleh AZ.KO Enterprise AI Agent.", ln=True)
+    pdf.cell(0, 8, f"Dokumen diterbitkan otomatis oleh {safe_pdf_text(get_brand_name())}.", ln=True)
     filename = f"PO_{supplier.replace(' ', '_')}_{int(time.time())}.pdf"
     pdf.output(filename)
     return filename
 
 def generate_invoice_pdf(customer_name: str, amount: float, branch_id: int) -> str:
+    brand = safe_pdf_text(get_brand_name().upper())
     pdf = FPDF()
     pdf.add_page()
     pdf.set_font("Helvetica", "B", 16)
-    pdf.cell(0, 10, "AZ.KO ENTERPRISE SUITE - INVOICE B2B", ln=True, align="C")
+    pdf.cell(0, 10, f"{brand} - INVOICE B2B", ln=True, align="C")
     pdf.set_font("Helvetica", "", 11)
-    b_name = BRANCH_CACHE.get(branch_id, f"Cabang {branch_id}")
+    b_name = safe_pdf_text(BRANCH_CACHE.get(branch_id, f"Cabang {branch_id}"))
     inv_no = f"INV-{branch_id}-{int(time.time())}"
     pdf.cell(0, 8, f"No: {inv_no} | Tanggal: {datetime.now().strftime('%d-%m-%Y')} | {b_name}", ln=True, align="C")
     pdf.ln(8)
     pdf.set_font("Helvetica", "B", 12)
-    pdf.cell(0, 8, f"Ditagihkan Kepada: {customer_name}", ln=True)
+    pdf.cell(0, 8, f"Ditagihkan Kepada: {safe_pdf_text(customer_name)}", ln=True)
     pdf.ln(4)
     pdf.set_font("Helvetica", "", 12)
     pdf.cell(120, 10, "Total Tagihan / Piutang", border=1)
@@ -642,15 +731,251 @@ def get_system_health_report() -> str:
     except Exception as e:
         db_status = f"🔴 Error ({e})"
 
+    wa_status = "🟢 API Aktif" if (WA_API_URL and WA_API_TOKEN) else "🟡 Mode Link wa.me (Siap Pakai)"
     return (
-        f"🩺 **AZ.KO AUTONOMOUS SYSTEM HEALTH**\n\n"
+        f"🩺 **{get_brand_name().upper()} SYSTEM HEALTH**\n\n"
+        f"• Brand Aktif (White-Label): `{get_brand_name()}`\n"
         f"• Status Database PostgreSQL: {db_status}\n"
         f"• Antrean Offline SQLite: `{offline_q} pending`\n"
+        f"• Jembatan WhatsApp: {wa_status}\n"
+        f"• Dynamic QRIS Gateway: `🟢 Aktif ({QRIS_MERCHANT_ID})`\n"
         f"• Uptime Server: `{uptime_min} menit`\n"
         f"• Mode Telegram: `{'Webhook (Secret Verified)' if WEBHOOK_URL else 'Polling'}`\n"
-        f"• Security Mode: `Strict Whitelist & RBAC Hardened (v15.1)`\n"
+        f"• Security Mode: `Strict Whitelist & RBAC Hardened (v16.0)`\n"
         f"• Cache Cabang: `{len(BRANCH_CACHE)} cabang termuat`"
     )
+
+# --- 8F. NEW v16.0: AI "WHAT-IF" BUSINESS SIMULATOR ---
+def run_ai_what_if_simulator(scenario: str, branch_id: int) -> str:
+    conn = get_db_connection()
+    try:
+        df_sales = pd.read_sql_query("""
+            SELECT product_name, SUM(qty) as total_qty, SUM(total_revenue) as omset, SUM(total_hpp) as hpp
+            FROM sales_transactions WHERE branch_id = %s AND status = 'ACTIVE'
+            GROUP BY product_name;
+        """, conn, params=(branch_id,))
+        df_exp = pd.read_sql_query("SELECT COALESCE(SUM(amount), 0) as total_exp FROM expenses WHERE branch_id = %s;", conn, params=(branch_id,))
+        df_prod = pd.read_sql_query("SELECT product_name, price, hpp, stok FROM products_enterprise WHERE branch_id = %s;", conn, params=(branch_id,))
+    finally:
+        release_db_connection(conn)
+
+    total_exp = float(df_exp['total_exp'].iloc[0]) if not df_exp.empty else 0
+    b_name = BRANCH_CACHE.get(branch_id, f"Cabang {branch_id}")
+    prompt = f"""
+    Anda adalah CFO & Financial Modeler kelas korporat di {get_brand_name()}.
+    Gunakan data historis asli {b_name} berikut untuk menjalankan SIMULASI "WHAT-IF":
+    - Ringkasan Penjualan per Produk: {df_sales.to_dict(orient='records') if not df_sales.empty else 'Belum ada penjualan'}
+    - Daftar Harga & HPP Produk: {df_prod.to_dict(orient='records') if not df_prod.empty else 'Kosong'}
+    - Total Pengeluaran Tercatat: Rp {total_exp:,.0f}
+
+    Skenario Owner: "{scenario}"
+
+    Berikan hasil simulasi terstruktur:
+    1. Kondisi Baseline (Saat Ini)
+    2. Proyeksi Dampak Skenario (Estimasi Omset, Margin/Profit, atau Titik Impas / BEP)
+    3. Risiko Utama & Rekomendasi Keputusan (GO / ADJUST / NO-GO)
+    Jawab tegas, berbasis angka nyata, ringkas, dan hindari simbol markdown rumit.
+    """
+    try:
+        ans = call_gemini_ai(prompt).text
+        return f"🧪 **AI WHAT-IF BUSINESS SIMULATOR ({b_name.upper()})**\n\n{ans}"
+    except Exception as e:
+        return f"❌ Gagal menjalankan simulasi What-If: {e}"
+
+# --- 8G. NEW v16.0: WHATSAPP BRIDGE (AUTO-SEND API + FALLBACK WA.ME LINK) ---
+def send_whatsapp_message(phone: str, message: str) -> str:
+    clean_phone = re.sub(r'[^0-9]', '', phone)
+    if clean_phone.startswith("0"):
+        clean_phone = "62" + clean_phone[1:]
+    if WA_API_URL and WA_API_TOKEN:
+        try:
+            resp = requests.post(
+                WA_API_URL,
+                headers={"Authorization": WA_API_TOKEN},
+                data={"target": clean_phone, "message": message},
+                timeout=10
+            )
+            if resp.status_code in (200, 201):
+                return f"✅ **WHATSAPP TERKIRIM OTOMATIS**\n• Tujuan: `+{clean_phone}`\n• Pesan berhasil diteruskan via WhatsApp Gateway."
+        except Exception as e:
+            logger.error(f"WA Gateway error: {e}")
+
+    wa_link = f"https://wa.me/{clean_phone}?text={quote(message)}"
+    return (
+        f"📲 **WHATSAPP BRIDGE SIAP KIRIM**\n"
+        f"• Tujuan: `+{clean_phone}`\n"
+        f"• Klik link untuk kirim langsung: [Buka WhatsApp]({wa_link})\n\n"
+        f"📝 *Draf Pesan:*\n{message}"
+    )
+
+# --- 8H. NEW v16.0: DYNAMIC QRIS CHECKOUT & AUTO-SETTLEMENT ---
+def cart_checkout_qris(telegram_id: int, branch_id: int, use_tax: bool = False):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT product_name, qty, price, hpp FROM shopping_carts WHERE telegram_id = %s AND branch_id = %s;", (telegram_id, branch_id))
+        cart_items = cur.fetchall()
+        if not cart_items:
+            return None, "🛒 Keranjang kosong. Tambah item dulu sebelum membuat QRIS.", None
+
+        total_amount = 0.0
+        snapshot = []
+        item_lines = []
+        for p_name, qty, price, hpp in cart_items:
+            base = float(price) * qty
+            tax_amt = base * 0.11 if use_tax else 0.0
+            total_amount += (base + tax_amt)
+            snapshot.append({"product_name": p_name, "qty": qty, "price": float(price), "hpp": float(hpp)})
+            item_lines.append(f"• {qty}x {p_name} = Rp {base + tax_amt:,.0f}")
+
+        order_id = f"QRIS-{branch_id}-{int(time.time())}"
+        cur.execute(
+            "INSERT INTO qris_payments (order_id, telegram_id, branch_id, amount, use_tax, cart_snapshot, status) VALUES (%s, %s, %s, %s, %s, %s, 'PENDING');",
+            (order_id, telegram_id, branch_id, total_amount, use_tax, json.dumps(snapshot))
+        )
+        conn.commit()
+
+        qr_payload = f"00020101021226300014ID.MEXON.QRIS0215{QRIS_MERCHANT_ID}540{int(total_amount)}5802ID5914{safe_pdf_text(get_brand_name())[:14]}6215{order_id}"
+        qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=360x360&data={quote(qr_payload)}"
+        caption = (
+            f"💳 **DYNAMIC QRIS ({get_brand_name().upper()})**\n"
+            f"• Order ID: `{order_id}`\n"
+            + "\n".join(item_lines) +
+            f"\n\n💰 **Total Bayar Pas: Rp {total_amount:,.0f}**\n"
+            f"🔒 *Anti-Bukti Palsu: Stok & struk otomatis lunas saat sinyal webhook masuk.*\n"
+            f"*(Demo/Verifikasi manual Owner: ketik `konfirmasi qris {order_id}`)*"
+        )
+        return order_id, caption, qr_url
+    except Exception as e:
+        return None, f"❌ Gagal membuat QRIS: {e}", None
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+def settle_qris_order(order_id: str, actor_id: int = 0):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT telegram_id, branch_id, amount, use_tax, cart_snapshot, status FROM qris_payments WHERE order_id = %s;", (order_id,))
+        row = cur.fetchone()
+        if not row:
+            return False, f"⚠️ Order QRIS `{order_id}` tidak ditemukan."
+        tg_id, branch_id, amount, use_tax, snap_str, status = row
+        if status == 'PAID':
+            return False, f"ℹ️ Order QRIS `{order_id}` sudah lunas sebelumnya."
+
+        items = json.loads(snap_str)
+        summary = f"✅ **QRIS LUNAS OTOMATIS ({order_id})**\n\n"
+        for it in items:
+            p_name, qty, price, hpp = it["product_name"], int(it["qty"]), float(it["price"]), float(it["hpp"])
+            base_rev = price * qty
+            tax_amt = base_rev * 0.11 if use_tax else 0.0
+            total_rev = base_rev + tax_amt
+            cur.execute("UPDATE products_enterprise SET stok = stok - %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (qty, p_name, branch_id))
+            cur.execute(
+                "INSERT INTO sales_transactions (telegram_id, product_name, qty, total_revenue, total_hpp, tax, discount, branch_id, status) VALUES (%s, %s, %s, %s, %s, %s, 0, %s, 'ACTIVE');",
+                (tg_id, p_name, qty, total_rev, hpp * qty, tax_amt, branch_id)
+            )
+            summary += f"• {qty}x {p_name} = Rp {total_rev:,.0f}\n"
+
+        cur.execute("DELETE FROM shopping_carts WHERE telegram_id = %s AND branch_id = %s;", (tg_id, branch_id))
+        cur.execute("UPDATE qris_payments SET status = 'PAID' WHERE order_id = %s;", (order_id,))
+        conn.commit()
+        log_audit_action(actor_id or tg_id, "QRIS_SETTLED", f"Pelunasan QRIS {order_id} Rp {float(amount):,.0f}", branch_id)
+        summary += f"\n💰 **Total Diterima: Rp {float(amount):,.0f}**"
+        return True, summary
+    except Exception as e:
+        return False, f"❌ Gagal pelunasan QRIS: {e}"
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+# --- 8I. NEW v16.0: PROACTIVE MORNING CEO BRIEFING (AUDIO + TEKS) ---
+def generate_morning_ceo_briefing():
+    conn = get_db_connection()
+    try:
+        df_yest = pd.read_sql_query("""
+            SELECT branch_id, product_name, qty, total_revenue, total_hpp
+            FROM sales_transactions
+            WHERE status = 'ACTIVE' AND created_at >= NOW() - INTERVAL '24 hours';
+        """, conn)
+        df_low = pd.read_sql_query("SELECT branch_id, product_name, stok FROM products_enterprise WHERE stok <= 5;", conn)
+        df_due = pd.read_sql_query("SELECT customer_name, (total_credit - paid_amount) as sisa FROM credit_ledger WHERE status = 'UNPAID' AND due_date <= CURRENT_DATE + INTERVAL '3 days';", conn)
+    finally:
+        release_db_connection(conn)
+
+    omset_24h = float(df_yest['total_revenue'].sum()) if not df_yest.empty else 0
+    qty_24h = int(df_yest['qty'].sum()) if not df_yest.empty else 0
+    low_list = df_low.to_dict(orient='records') if not df_low.empty else []
+    due_list = df_due.to_dict(orient='records') if not df_due.empty else []
+
+    prompt = f"""
+    Anda adalah asisten eksekutif pribadi (Chief of Staff) untuk {get_brand_name()}.
+    Tulis naskah Voice Note pagi (durasi ~35-45 detik saat dibacakan, maksimal 75 kata, bahasa Indonesia natural, hangat, dan langsung ke inti, TANPA simbol bintang/markdown/emoji).
+    Data 24 jam terakhir:
+    - Total Omset: Rp {int(omset_24h):,} ({qty_24h} unit terjual)
+    - Stok Kritis (<=5): {low_list[:5]}
+    - Piutang Jatuh Tempo Dekat: {due_list[:3]}
+    Akhiri dengan 1 pertanyaan aksi cepat kepada Bos.
+    """
+    try:
+        script = call_gemini_ai(prompt).text.replace("*", "").replace("#", "").strip()
+    except Exception:
+        script = f"Selamat pagi Bos dari {get_brand_name()}. Dalam 24 jam terakhir tercatat {qty_24h} unit terjual dengan omset {int(omset_24h):,} rupiah. Terdapat {len(low_list)} produk dengan stok menipis yang perlu perhatian."
+
+    audio_path = f"morning_briefing_{int(time.time())}.mp3"
+    gTTS(text=script, lang='id', slow=False).save(audio_path)
+    return audio_path, script
+
+async def send_morning_ceo_briefing_job(app_context):
+    audio_path, script = await asyncio.to_thread(generate_morning_ceo_briefing)
+    for admin_id in ADMIN_IDS:
+        try:
+            with open(audio_path, 'rb') as voice:
+                await app_context.bot.send_voice(
+                    chat_id=admin_id,
+                    voice=voice,
+                    caption=f"🌅 **PROACTIVE MORNING CEO BRIEFING ({get_brand_name()})**\n\n{script[:900]}",
+                    parse_mode="Markdown"
+                )
+        except Exception as e:
+            logger.error(f"Gagal kirim morning briefing ke {admin_id}: {e}")
+    if os.path.exists(audio_path):
+        os.remove(audio_path)
+
+# --- 8J. NEW v16.0: VISUAL AUDIT (LACI KASIR & RAK GUDANG) ---
+def process_visual_audit(telegram_id: int, branch_id: int, audit_type: str, photo_bytes: bytes) -> str:
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        if audit_type == "CASH_DRAWER":
+            cur.execute("SELECT start_cash, created_at FROM shifts WHERE branch_id = %s AND status = 'OPEN' ORDER BY created_at DESC LIMIT 1;", (branch_id,))
+            shift_row = cur.fetchone()
+            ctx_info = "Belum ada shift OPEN saat ini."
+            if shift_row:
+                start_cash, st = shift_row
+                cur.execute("SELECT COALESCE(SUM(total_revenue), 0) FROM sales_transactions WHERE branch_id = %s AND status = 'ACTIVE' AND created_at >= %s;", (branch_id, st))
+                sales_tot = float(cur.fetchone()[0])
+                ctx_info = f"Kas Awal Shift: Rp {float(start_cash):,.0f}, Penjualan Shift Ini: Rp {sales_tot:,.0f}, Estimasi Kas Seharusnya: Rp {float(start_cash) + sales_tot:,.0f}."
+            prompt = f"Anda adalah Auditor Keuangan {get_brand_name()}. Analisis foto laci kasir / bukti setor ini. Konteks sistem: {ctx_info}. Identifikasi nominal uang/bukti transfer yang terlihat, cek apakah terlihat wajar atau ada kejanggalan, lalu beri kesimpulan audit singkat."
+        else:
+            df_prod = pd.read_sql_query("SELECT product_name, stok FROM products_enterprise WHERE branch_id = %s;", conn, params=(branch_id,))
+            ctx_info = str(df_prod.to_dict(orient='records')) if not df_prod.empty else "Database stok kosong."
+            prompt = f"Anda adalah Auditor Gudang {get_brand_name()}. Analisis foto rak/stok fisik gudang ini. Data stok di database: {ctx_info}. Perkirakan kondisi kepenuhan rak (kosong/menipis/penuh), deteksi potensi selisih dengan database, dan beri rekomendasi restock singkat."
+
+        res = call_gemini_ai(prompt, "gemini-3.5-flash-lite", image_data=photo_bytes)
+        findings = res.text.strip()
+        cur.execute("INSERT INTO visual_audits (telegram_id, branch_id, audit_type, ai_findings) VALUES (%s, %s, %s, %s);",
+                    (telegram_id, branch_id, audit_type, findings))
+        conn.commit()
+        log_audit_action(telegram_id, f"VISUAL_AUDIT_{audit_type}", findings[:150], branch_id)
+        label = "LACI KASIR / SETORAN" if audit_type == "CASH_DRAWER" else "RAK & STOK GUDANG"
+        return f"👁️ **VISUAL AUDIT AI ({label})**\n\n{findings}"
+    except Exception as e:
+        return f"❌ Gagal melakukan visual audit: {e}"
+    finally:
+        cur.close()
+        release_db_connection(conn)
 
 # --- 9. AUTONOMOUS RESTOCKING & AUTO-PURCHASE ORDER ---
 def check_and_trigger_autonomous_restock(app_context):
@@ -696,7 +1021,7 @@ def check_and_trigger_autonomous_restock(app_context):
                     ctx.bot.send_message(
                         chat_id=admin_id,
                         text=(
-                            f"🤖 **AUTONOMOUS RESTOCK AGENT**\n\n"
+                            f"🤖 **AUTONOMOUS RESTOCK AGENT ({get_brand_name()})**\n\n"
                             f"• Cabang: `{b_n}`\n• Produk Kritis: `{p_n}` (Sisa: {s_q} unit)\n"
                             f"• **AI Rekomendasi**: Auto-PO {r_q} unit ke {supplier}.\n\nSetujui pemesanan ini?"
                         ),
@@ -891,7 +1216,7 @@ def ask_ai_strategic_consultant(user_query: str, branch_id: int, user_id: int = 
     )
     try:
         prompt = f"""
-        Anda adalah Senior Management Consultant & CFO Korporat.
+        Anda adalah Senior Management Consultant & CFO Korporat untuk {get_brand_name()}.
         Gunakan data asli perusahaan berikut untuk menjawab secara taktis, berbasis angka, dan solutif:
         {summary_context}
         Pertanyaan Owner: "{user_query}"
@@ -920,7 +1245,7 @@ def get_user_context(telegram_id):
 def unauthorized_msg(user_id: int) -> str:
     return (
         f"⛔ **AKSES DITOLAK (UNAUTHORIZED)**\n\n"
-        f"ID Telegram Anda (`{user_id}`) belum terdaftar aktif di sistem **AZ.KO Enterprise**.\n"
+        f"ID Telegram Anda (`{user_id}`) belum terdaftar aktif di sistem **{get_brand_name()}**.\n"
         f"Silakan kirim ID tersebut ke Owner untuk diaktifkan melalui perintah `set role`."
     )
 
@@ -959,6 +1284,10 @@ def db_set_user_role_branch(admin_id: int, target_id: int, new_role: str, branch
 # --- 12. AI NLU & ADVANCED INTENT PARSING ---
 def parse_intent_with_ai(user_text: str):
     text_lower = user_text.lower()
+    if any(w in text_lower for w in ["simulasi", "what if", "what-if", "bagaimana jika", "kalau saya naikkan", "buka cabang", "hitung bep"]):
+        return {"intent": "WHAT_IF", "branch_hint": None}
+    if any(w in text_lower for w in ["briefing pagi", "morning briefing"]):
+        return {"intent": "MORNING_BRIEFING", "branch_hint": None}
     if any(w in text_lower for w in ["dead stock", "dead-stock", "bundling", "tidak laku"]):
         return {"intent": "DEAD_STOCK", "branch_hint": None}
     if any(w in text_lower for w in ["kesehatan sistem", "health", "status server"]):
@@ -970,7 +1299,8 @@ def parse_intent_with_ai(user_text: str):
         Analisis teks perintah operasional berikut: "{user_text}"
         Tentukan intent ke salah satu kategori:
         - "CHECK_STOCK", "FORECAST", "TAX_REPORT", "STOCK_BALANCING", "DOWNLOAD_EXCEL",
-        - "ANALYTICS", "PURCHASE_ORDER", "DEAD_STOCK", "SYSTEM_HEALTH", "TEXT_TO_SQL" (jika bertanya data spesifik/perbandingan/ranking dari database),
+        - "ANALYTICS", "PURCHASE_ORDER", "DEAD_STOCK", "SYSTEM_HEALTH", "WHAT_IF", "MORNING_BRIEFING",
+        - "TEXT_TO_SQL" (jika bertanya data spesifik/perbandingan/ranking dari database),
         - "CONSULTANT" (jika minta saran/evaluasi/strategi), "OTHER".
         Balas HANYA JSON valid:
         {{"intent": "KATEGORI", "branch_hint": "cabang", "supplier": "nama_supplier", "product": "nama_produk", "qty": angka}}
@@ -1003,7 +1333,7 @@ def db_get_master_consolidation():
         cur.close()
         release_db_connection(conn)
 
-    res = "👑 **MASTER CONSOLIDATED DASHBOARD**\n\n"
+    res = f"👑 **MASTER CONSOLIDATED DASHBOARD ({get_brand_name().upper()})**\n\n"
     grand_omset, grand_net = 0, 0
     for b_id, b_name in branches:
         s_b = df_sales_all[df_sales_all['branch_id'] == b_id] if not df_sales_all.empty else pd.DataFrame()
@@ -1124,7 +1454,7 @@ def cart_add_item_smart(user_id: int, branch_id: int, line: str, qty: int):
 def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False):
     conn = get_db_connection()
     cur = conn.cursor()
-    summary_msg = "🧾 **STRUK TRANSAKSI**\n\n"
+    summary_msg = f"🧾 **STRUK TRANSAKSI ({get_brand_name()})**\n\n"
     grand_total_rev = 0
     low_stock_alerts = []
     cart_items = []
@@ -1251,7 +1581,7 @@ def db_manage_shift_advanced(telegram_id: int, branch_id: int, action: str, phys
             if cur.fetchone(): return "⚠️ Masih ada shift aktif di cabang ini."
             cur.execute("INSERT INTO shifts (telegram_id, status, start_cash, branch_id) VALUES (%s, 'OPEN', %s, %s);", (telegram_id, physical_cash, branch_id))
             conn.commit()
-            return f"🟢 **SHIFT DIBUKA**\n• Kas Awal: Rp {physical_cash:,.0f}\n💡 *Kirim Lokasi (Share Location) untuk verifikasi kehadiran shift.*"
+            return f"🟢 **SHIFT DIBUKA**\n• Kas Awal: Rp {physical_cash:,.0f}\n💡 *Kirim Lokasi (Share Location) untuk absensi, atau kirim Foto dengan caption 'laci' untuk Visual Audit kas.*"
         elif action.upper() == "CLOSE":
             cur.execute("SELECT id, start_cash, created_at FROM shifts WHERE branch_id = %s AND status = 'OPEN' ORDER BY created_at DESC LIMIT 1;", (branch_id,))
             row = cur.fetchone()
@@ -1380,7 +1710,7 @@ def db_get_sales_analytics(branch_id: int):
     chart_path = f'sales_analytics_chart_{int(time.time())}.png'
     plt.savefig(chart_path)
     plt.close()
-    summary = f"📊 **LAPORAN KEUANGAN**\n• Terjual: `{df_sales['qty'].sum()} unit`\n• Omset: `Rp {omset:,.0f}`\n• Pengeluaran: `Rp {exp:,.0f}`\n• **Laba Bersih: Rp {laba_bersih:,.0f}**"
+    summary = f"📊 **LAPORAN KEUANGAN ({get_brand_name()})**\n• Terjual: `{df_sales['qty'].sum()} unit`\n• Omset: `Rp {omset:,.0f}`\n• Pengeluaran: `Rp {exp:,.0f}`\n• **Laba Bersih: Rp {laba_bersih:,.0f}**"
     return summary, chart_path
 
 def db_generate_gtts_audio(branch_id: int):
@@ -1393,7 +1723,7 @@ def db_generate_gtts_audio(branch_id: int):
     omset = float(df_sales['omset'].iloc[0]) if not df_sales.empty and pd.notna(df_sales['omset'].iloc[0]) else 0
     qty = int(df_sales['qty'].iloc[0]) if not df_sales.empty and pd.notna(df_sales['qty'].iloc[0]) else 0
     exp = float(df_exp['exp'].iloc[0]) if not df_exp.empty and pd.notna(df_exp['exp'].iloc[0]) else 0
-    script_text = f"Halo Bos. Laporan Cabang {branch_id}. Terjual {qty} unit, omset {int(omset):,} rupiah, pengeluaran {int(exp):,} rupiah."
+    script_text = f"Halo Bos. Laporan {get_brand_name()} Cabang {branch_id}. Terjual {qty} unit, omset {int(omset):,} rupiah, pengeluaran {int(exp):,} rupiah."
     audio_filename = f"gtts_briefing_c{branch_id}_{int(time.time())}.mp3"
     gTTS(text=script_text, lang='id', slow=False).save(audio_filename)
     return audio_filename, script_text
@@ -1413,7 +1743,8 @@ def db_export_excel(branch_id: int):
     finally:
         release_db_connection(conn)
 
-    excel_path = f'Laporan_Enterprise_Pro_{int(time.time())}.xlsx'
+    safe_brand = re.sub(r'[^A-Za-z0-9_]', '_', get_brand_name())
+    excel_path = f'Laporan_{safe_brand}_{int(time.time())}.xlsx'
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
     header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
@@ -1470,7 +1801,7 @@ def db_process_ocr_expense(telegram_id: int, branch_id: int, invoice_no: str, de
         cur.close()
         release_db_connection(conn)
 
-# --- 14. FASTAPI ERP, POS WEBHOOK & TELEGRAM WEBHOOK BRIDGE (SECRET TOKEN VERIFIED) ---
+# --- 14. FASTAPI ERP, POS, QRIS & TELEGRAM WEBHOOK BRIDGE ---
 @asynccontextmanager
 async def fastapi_lifespan(app: FastAPI):
     if WEBHOOK_URL and telegram_app:
@@ -1484,11 +1815,11 @@ async def fastapi_lifespan(app: FastAPI):
         await telegram_app.stop()
         await telegram_app.shutdown()
 
-app_api = FastAPI(title="AZ.KO Enterprise API Bridge", version="15.1", lifespan=fastapi_lifespan)
+app_api = FastAPI(title="AI Agent Mexon Enterprise API Bridge", version="16.0", lifespan=fastapi_lifespan)
 
 @app_api.get("/health")
 async def health_check():
-    return {"status": "ok", "uptime_sec": int(time.time() - APP_START_TIME), "offline_queue": get_offline_queue_count()}
+    return {"status": "ok", "brand": get_brand_name(), "uptime_sec": int(time.time() - APP_START_TIME), "offline_queue": get_offline_queue_count()}
 
 @app_api.post("/telegram-webhook")
 async def telegram_webhook_endpoint(request: Request, x_telegram_bot_api_secret_token: str = Header(None)):
@@ -1505,6 +1836,20 @@ async def telegram_webhook_endpoint(request: Request, x_telegram_bot_api_secret_
     except Exception as e:
         logger.error(f"Webhook error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+@app_api.post("/api/v1/qris-webhook")
+def qris_payment_webhook(data: dict, x_api_key: str = Header(None)):
+    if not ERP_API_KEY or not hmac.compare_digest(x_api_key or "", ERP_API_KEY):
+        raise HTTPException(status_code=403, detail="Unauthorized QRIS Webhook Key")
+    order_id = data.get("order_id")
+    tx_status = str(data.get("transaction_status", "")).lower()
+    if not order_id or tx_status not in ("settlement", "capture", "paid", "success"):
+        return {"status": "ignored", "message": "Status belum settlement/paid"}
+    ok, msg = settle_qris_order(order_id, actor_id=0)
+    if ok:
+        push_realtime_alert_to_owners(f"💳 **NOTIFIKASI QRIS LUNAS**\n{msg}")
+        return {"status": "success", "message": msg}
+    raise HTTPException(status_code=400, detail=msg)
 
 @app_api.post("/api/v1/sync-transaction")
 def sync_external_pos_transaction(data: dict, x_api_key: str = Header(None)):
@@ -1547,9 +1892,10 @@ async def scheduled_background_tasks(app_context):
         release_db_connection(conn)
 
     if not df_due.empty:
-        due_msg = "⏰ **PENGINGAT PIUTANG B2B JATUH TEMPO (H-3)**\n\n"
+        due_msg = f"⏰ **PENGINGAT PIUTANG B2B JATUH TEMPO ({get_brand_name()})**\n\n"
         for _, r in df_due.iterrows():
             due_msg += f"• **{r['customer_name']}**: Sisa `Rp {float(r['sisa']):,.0f}` (Due: {r['due_date']})\n"
+        due_msg += "\n💡 *Ketik `wa tagih [Nama] [NoHP]` untuk mengirim tagihan WA.*"
         for admin_id in ADMIN_IDS:
             try: await app_context.bot.send_message(chat_id=admin_id, text=due_msg[:4000], parse_mode="Markdown")
             except: pass
@@ -1559,7 +1905,7 @@ async def scheduled_background_tasks(app_context):
             try:
                 path = await asyncio.to_thread(db_export_excel, 1)
                 with open(path, 'rb') as doc:
-                    await app_context.bot.send_document(chat_id=admin_id, document=InputFile(doc, filename=f"Weekly_Backup_{datetime.now().strftime('%Y-%m-%d')}.xlsx"), caption="📦 **AUTOMATED WEEKLY BACKUP**")
+                    await app_context.bot.send_document(chat_id=admin_id, document=InputFile(doc, filename=f"Weekly_Backup_{datetime.now().strftime('%Y-%m-%d')}.xlsx"), caption=f"📦 **AUTOMATED WEEKLY BACKUP ({get_brand_name()})**")
                 os.remove(path)
             except Exception as e:
                 logger.error(f"Gagal backup mingguan: {e}")
@@ -1574,7 +1920,7 @@ async def scheduled_background_tasks(app_context):
                 release_db_connection(conn)
             total_omset = float(df_sales['omset'].iloc[0]) if not df_sales.empty and pd.notna(df_sales['omset'].iloc[0]) else 0
             total_exp = float(df_exp['exp'].iloc[0]) if not df_exp.empty and pd.notna(df_exp['exp'].iloc[0]) else 0
-            digest_msg = f"🌙 **DAILY DIGEST & FRAUD MONITOR**\n• Omset: `Rp {total_omset:,.0f}`\n• Pengeluaran: `Rp {total_exp:,.0f}`\n• **Net: Rp {total_omset - total_exp:,.0f}**\n\n"
+            digest_msg = f"🌙 **DAILY DIGEST & FRAUD MONITOR ({get_brand_name()})**\n• Omset: `Rp {total_omset:,.0f}`\n• Pengeluaran: `Rp {total_exp:,.0f}`\n• **Net: Rp {total_omset - total_exp:,.0f}**\n\n"
             for b_id in BRANCH_CACHE.keys():
                 alerts = check_and_alert_fraud(b_id, app_context)
                 if alerts: digest_msg += "\n".join(alerts) + "\n"
@@ -1590,34 +1936,43 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(unauthorized_msg(user_id), parse_mode="Markdown")
         return
 
+    brand = get_brand_name()
     if role == 'owner':
         keyboard = [
             [InlineKeyboardButton("📊 Laporan Keuangan", callback_data="menu_analytics"), InlineKeyboardButton("📦 Cek Stok", callback_data="menu_stock")],
             [InlineKeyboardButton("📁 Unduh Excel Pro", callback_data="menu_excel"), InlineKeyboardButton("🔮 Prediksi Cash Flow", callback_data="menu_cashflow")],
-            [InlineKeyboardButton("🎙️ Voice Briefing", callback_data="menu_voice"), InlineKeyboardButton("🏆 Rapor Kasir", callback_data="menu_scorecard")],
-            [InlineKeyboardButton("📑 Cek Pajak PPN", callback_data="menu_tax"), InlineKeyboardButton("⚖️ Balancing Stok", callback_data="menu_balancing")],
-            [InlineKeyboardButton("🏷️ Dead-Stock & Bundling", callback_data="menu_deadstock"), InlineKeyboardButton("🩺 System Health", callback_data="menu_health")],
-            [InlineKeyboardButton("📒 Cek Piutang B2B", callback_data="menu_credit"), InlineKeyboardButton("👑 Master Konsolidasi", callback_data="menu_master")]
+            [InlineKeyboardButton("🌅 Morning CEO Briefing", callback_data="menu_morning"), InlineKeyboardButton("🎙️ Voice Briefing", callback_data="menu_voice")],
+            [InlineKeyboardButton("🏆 Rapor Kasir", callback_data="menu_scorecard"), InlineKeyboardButton("📑 Cek Pajak PPN", callback_data="menu_tax")],
+            [InlineKeyboardButton("⚖️ Balancing Stok", callback_data="menu_balancing"), InlineKeyboardButton("🏷️ Dead-Stock & Bundling", callback_data="menu_deadstock")],
+            [InlineKeyboardButton("📒 Cek Piutang B2B", callback_data="menu_credit"), InlineKeyboardButton("🩺 System Health", callback_data="menu_health")],
+            [InlineKeyboardButton("👑 Master Konsolidasi", callback_data="menu_master")]
         ]
-        access_info = "👑 **OWNER FULL ACCESS (v15.1 Security Hardened):** Text-to-SQL, Dead-Stock Bundling, PDF PO/Invoice, Transfer Stok, Konversi Kurs, Vendor Matching & Real-Time Fraud Push."
+        access_info = (
+            f"👑 **OWNER FULL ACCESS (v16.0 White-Label):**\n"
+            f"• `simulasi ...` (AI What-If CFO Simulator)\n"
+            f"• `set brand [Nama]` (Ganti Nama Brand Instan)\n"
+            f"• `checkout qris` | `wa tagih [Nama] [NoHP]`\n"
+            f"• Foto + caption `laci` / `rak` (Visual Audit AI)\n"
+            f"• Text-to-SQL, PDF PO/Invoice, Transfer Stok & Forensics."
+        )
     elif role == 'manager':
         keyboard = [
             [InlineKeyboardButton("📊 Laporan Keuangan", callback_data="menu_analytics"), InlineKeyboardButton("📦 Cek Stok", callback_data="menu_stock")],
             [InlineKeyboardButton("📁 Unduh Excel Pro", callback_data="menu_excel"), InlineKeyboardButton("🔮 Prediksi Cash Flow", callback_data="menu_cashflow")],
             [InlineKeyboardButton("🏷️ Dead-Stock & Bundling", callback_data="menu_deadstock"), InlineKeyboardButton("📒 Cek Piutang B2B", callback_data="menu_credit")]
         ]
-        access_info = "👔 **MANAGER ACCESS:** Analitik cabang, retur, piutang B2B, loyalty, vendor invoice & shift PIN."
+        access_info = "👔 **MANAGER ACCESS:** Analitik cabang, simulasi What-If, QRIS, WA tagih, retur, piutang B2B, loyalty, vendor invoice & Visual Audit."
     elif role == 'staff_gudang':
         keyboard = [
             [InlineKeyboardButton("📦 Cek Stok", callback_data="menu_stock"), InlineKeyboardButton("⚖️ Balancing Stok", callback_data="menu_balancing")]
         ]
-        access_info = "📦 **STAFF GUDANG ACCESS:** Cek stok real-time, `terima transfer [id]`, smart forecasting & PO."
+        access_info = "📦 **STAFF GUDANG ACCESS:** Cek stok real-time, `terima transfer [id]`, smart forecasting, PO & Foto rak (caption `rak`)."
     else:
         keyboard = [[InlineKeyboardButton("📦 Cek Stok", callback_data="menu_stock")]]
-        access_info = "🛒 **KASIR ACCESS:** Keranjang & Checkout (Offline-First), Loyalty, Shift PIN + Share Location, Retur, & Pengajuan Void."
+        access_info = "🛒 **KASIR ACCESS:** Keranjang & `checkout` / `checkout qris`, Loyalty, Shift PIN + Share Location, Foto Laci (caption `laci`), Retur & Pengajuan Void."
 
     await update.message.reply_text(
-        f"🤖 **AZ.KO Enterprise Suite (v15.1 Security Hardened)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\n{access_info}\n\nPilih menu atau ketik perintah bebas:",
+        f"🤖 **{brand} (v16.0 Ultimate Enterprise)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\n{access_info}\n\nPilih menu atau ketik perintah bebas:",
         reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown"
     )
 
@@ -1672,6 +2027,19 @@ async def test_restock_command(update: Update, context: ContextTypes.DEFAULT_TYP
     check_and_trigger_autonomous_restock(context)
     await update.message.reply_text("🤖 Cek autonomous restock dijalankan.")
 
+async def test_briefing_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    role, _ = get_user_context(user_id)
+    if role != 'owner':
+        await update.message.reply_text("⛔ Khusus Owner.")
+        return
+    await update.message.reply_text("🌅 Menyiapkan Proactive Morning CEO Briefing...")
+    audio_path, script = await asyncio.to_thread(generate_morning_ceo_briefing)
+    if os.path.exists(audio_path):
+        with open(audio_path, 'rb') as voice:
+            await update.message.reply_voice(voice=voice, caption=f"🌅 **MORNING CEO BRIEFING ({get_brand_name()})**\n\n{script[:900]}", parse_mode="Markdown")
+        os.remove(audio_path)
+
 async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -1708,6 +2076,13 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
         if role not in ('owner', 'manager'): return await query.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
         msg = await asyncio.to_thread(db_get_dead_stock_bundling, branch_id)
         await query.message.reply_text(msg[:4000], parse_mode="Markdown")
+    elif data == "menu_morning":
+        if role not in ('owner', 'manager'): return await query.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
+        audio_path, script = await asyncio.to_thread(generate_morning_ceo_briefing)
+        if os.path.exists(audio_path):
+            with open(audio_path, 'rb') as voice:
+                await query.message.reply_voice(voice=voice, caption=f"🌅 **MORNING CEO BRIEFING ({get_brand_name()})**\n\n{script[:900]}", parse_mode="Markdown")
+            os.remove(audio_path)
     elif data == "menu_health":
         if role != 'owner': return await query.message.reply_text("⛔ Khusus Owner.")
         await query.message.reply_text(get_system_health_report()[:4000], parse_mode="Markdown")
@@ -1718,7 +2093,7 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
         if role not in ('owner', 'manager'): return await query.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
         path = await asyncio.to_thread(db_export_excel, branch_id)
         with open(path, 'rb') as doc:
-            await query.message.reply_document(document=InputFile(doc, filename="Laporan_Enterprise_Pro.xlsx"), caption="📁 Excel Pro siap!")
+            await query.message.reply_document(document=InputFile(doc, filename=os.path.basename(path)), caption="📁 Excel Pro siap!")
         os.remove(path)
     elif data == "menu_voice":
         if role not in ('owner', 'manager'): return await query.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
@@ -1780,15 +2155,33 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not role:
         await update.message.reply_text(unauthorized_msg(user_id), parse_mode="Markdown")
         return
+
+    caption = (update.message.caption or "").lower()
+    photo_file = await update.message.photo[-1].get_file()
+    photo_bytes = bytes(await photo_file.download_as_bytearray())
+
+    # MODE 1: VISUAL AUDIT LACI KASIR / SETORAN
+    if any(w in caption for w in ["laci", "kas", "setor", "shift"]):
+        await update.message.reply_text("👁️ **Visual Audit AI**: Memeriksa foto laci kasir / setoran...")
+        msg = await asyncio.to_thread(process_visual_audit, user_id, branch_id, "CASH_DRAWER", photo_bytes)
+        await update.message.reply_text(msg[:4000], parse_mode="Markdown")
+        return
+
+    # MODE 2: VISUAL AUDIT RAK & STOK GUDANG
+    if any(w in caption for w in ["rak", "gudang", "stok"]):
+        await update.message.reply_text("👁️ **Visual Audit AI**: Memeriksa kondisi rak & stok gudang...")
+        msg = await asyncio.to_thread(process_visual_audit, user_id, branch_id, "WAREHOUSE_SHELF", photo_bytes)
+        await update.message.reply_text(msg[:4000], parse_mode="Markdown")
+        return
+
+    # MODE 3 (DEFAULT): OCR NOTA MULTI-ITEM
     if role == 'staff_gudang':
-        await update.message.reply_text("⛔ Staff Gudang tidak diizinkan scan nota.")
+        await update.message.reply_text("⛔ Staff Gudang tidak diizinkan scan nota (tambahkan caption `rak` untuk Visual Audit gudang).", parse_mode="Markdown")
         return
     await update.message.reply_text("📸 **OCR Vision Multi-Item Scanner**: Menganalisa nota...")
     try:
-        photo_file = await update.message.photo[-1].get_file()
-        photo_bytes = await photo_file.download_as_bytearray()
         prompt = 'Analisis gambar nota ini. Balas HANYA JSON valid: {"invoice_no": "nomor", "description": "nama toko", "amount": angka_total, "items": [{"name": "nama barang", "qty": 1, "unit_price": 10000}]}'
-        res = await asyncio.to_thread(call_gemini_ai, prompt, "gemini-3.5-flash-lite", bytes(photo_bytes))
+        res = await asyncio.to_thread(call_gemini_ai, prompt, "gemini-3.5-flash-lite", photo_bytes)
         match = re.search(r'```(?:json)?(.*?)```', res.text, re.DOTALL)
         data = json.loads(match.group(1).strip() if match else res.text.strip())
         msg = db_process_ocr_expense(user_id, branch_id, str(data.get("invoice_no", "-")), data.get("description", "Nota"), float(data.get("amount", 0)), data.get("items", []))
@@ -1808,6 +2201,57 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
     add_to_memory(user_id, "User", full_text)
     user_text = full_text.lower()
 
+    # NEW v16.0: WHITE-LABEL SET BRAND
+    if user_text.startswith("set brand"):
+        if role != 'owner':
+            return await update.message.reply_text("⛔ Hanya Owner yang dapat mengubah nama brand White-Label.")
+        new_brand = full_text[len("set brand"):].strip()
+        msg = db_set_brand_name(user_id, new_brand, branch_id)
+        return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
+
+    # NEW v16.0: WHATSAPP BRIDGE (TAGIH PIUTANG / KIRIM PESAN)
+    if user_text.startswith("wa tagih"):
+        if role not in ('owner', 'manager'):
+            return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
+        m_phone = re.search(r'([0-9+]{9,})', full_text)
+        if not m_phone:
+            return await update.message.reply_text("⚠️ Format: `wa tagih [Nama Pelanggan] [NoHP]`\nContoh: `wa tagih PT Maju Jaya 08123456789`", parse_mode="Markdown")
+        phone = m_phone.group(1)
+        cust_name = re.sub(r'wa tagih|' + re.escape(phone), '', full_text, flags=re.IGNORECASE).strip()
+        conn = get_db_connection()
+        cur = conn.cursor()
+        try:
+            cur.execute("SELECT customer_name, (total_credit - paid_amount), due_date FROM credit_ledger WHERE LOWER(customer_name) LIKE LOWER(%s) AND status = 'UNPAID' AND branch_id = %s LIMIT 1;", (f"%{cust_name}%", branch_id))
+            row = cur.fetchone()
+        finally:
+            cur.close()
+            release_db_connection(conn)
+        if not row:
+            return await update.message.reply_text(f"⚠️ Piutang aktif untuk '{cust_name}' tidak ditemukan.")
+        c_name, sisa, due = row
+        wa_text = f"Halo {c_name}, ini pengingat tagihan dari {get_brand_name()}. Sisa tagihan Anda sebesar Rp {float(sisa):,.0f} jatuh tempo pada {due}. Mohon konfirmasi jika sudah melakukan pembayaran. Terima kasih."
+        res_wa = await asyncio.to_thread(send_whatsapp_message, phone, wa_text)
+        return await update.message.reply_text(res_wa[:4000], parse_mode="Markdown", disable_web_page_preview=True)
+
+    if user_text.startswith("wa kirim"):
+        if role not in ('owner', 'manager'):
+            return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
+        match = re.search(r'wa kirim\s+([0-9+]+)\s+(.+)', full_text, flags=re.IGNORECASE)
+        if match:
+            res_wa = await asyncio.to_thread(send_whatsapp_message, match.group(1), match.group(2))
+            return await update.message.reply_text(res_wa[:4000], parse_mode="Markdown", disable_web_page_preview=True)
+        return await update.message.reply_text("⚠️ Format: `wa kirim [NoHP] [Pesan]`", parse_mode="Markdown")
+
+    # NEW v16.0: KONFIRMASI QRIS (DEMO / OWNER VERIFICATION)
+    if user_text.startswith("konfirmasi qris"):
+        if role not in ('owner', 'manager'):
+            return await update.message.reply_text("⛔ Hanya Owner/Manager yang bisa verifikasi QRIS manual.")
+        parts = full_text.split()
+        if len(parts) >= 3:
+            _, msg = settle_qris_order(parts[2].strip(), actor_id=user_id)
+            return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
+        return await update.message.reply_text("⚠️ Format: `konfirmasi qris [ORDER_ID]`", parse_mode="Markdown")
+
     # PDF PO & INVOICE COMMANDS (RBAC LOCKED)
     if user_text.startswith("pdf po"):
         if role not in ('owner', 'manager', 'staff_gudang'):
@@ -1818,7 +2262,7 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
                 supp, prod, qty, cost = parts[2], parts[3], int(parts[4]), float(parts[5].replace('.', '').replace(',', ''))
                 pdf_path = await asyncio.to_thread(generate_po_pdf, supp, prod, qty, cost, branch_id)
                 with open(pdf_path, 'rb') as doc:
-                    await update.message.reply_document(document=InputFile(doc, filename=pdf_path), caption="📄 **PDF Purchase Order Siap!**", parse_mode="Markdown")
+                    await update.message.reply_document(document=InputFile(doc, filename=pdf_path), caption=f"📄 **PDF Purchase Order ({get_brand_name()}) Siap!**", parse_mode="Markdown")
                 os.remove(pdf_path)
                 return
         except: pass
@@ -1834,7 +2278,7 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
             cust = re.sub(r'pdf invoice|\b\d+\b', '', full_text, flags=re.IGNORECASE).strip() or "Pelanggan B2B"
             pdf_path = await asyncio.to_thread(generate_invoice_pdf, cust, amt, branch_id)
             with open(pdf_path, 'rb') as doc:
-                await update.message.reply_document(document=InputFile(doc, filename=pdf_path), caption="📄 **PDF Invoice B2B Siap!**", parse_mode="Markdown")
+                await update.message.reply_document(document=InputFile(doc, filename=pdf_path), caption=f"📄 **PDF Invoice B2B ({get_brand_name()}) Siap!**", parse_mode="Markdown")
             os.remove(pdf_path)
             return
         except: pass
@@ -1964,7 +2408,6 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         await update.message.reply_text("⛔ Akses ditolak.")
         return
 
-    # VOID HARDENED: Kasir wajib approval Owner, Owner/Manager bisa langsung
     if "batalkan" in user_text or "void" in user_text:
         if role == 'cashier':
             aid, detail = request_approval_for_void(user_id, branch_id)
@@ -2007,6 +2450,19 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         if msgs:
             await update.message.reply_text("\n".join(msgs)[:4000], parse_mode="Markdown")
             return
+
+    # NEW v16.0: DYNAMIC QRIS CHECKOUT
+    if "checkout qris" in user_text or "bayar qris" in user_text:
+        use_tax = "pajak" in user_text or "ppn" in user_text
+        order_id, caption, qr_url = cart_checkout_qris(user_id, branch_id, use_tax=use_tax)
+        if qr_url:
+            try:
+                await update.message.reply_photo(photo=qr_url, caption=caption[:1024], parse_mode="Markdown")
+            except Exception:
+                await update.message.reply_text(caption[:4000], parse_mode="Markdown")
+        else:
+            await update.message.reply_text(caption[:4000], parse_mode="Markdown")
+        return
 
     if "checkout" in user_text or "bayar keranjang" in user_text:
         await update.message.reply_text(cart_checkout(user_id, branch_id, use_tax=("pajak" in user_text or "ppn" in user_text))[:4000], parse_mode="Markdown")
@@ -2055,6 +2511,18 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
     intent = nlu_res.get("intent", "OTHER")
     target_b_id = extract_branch_id_from_hint(nlu_res.get("branch_hint"), branch_id) if role == 'owner' else branch_id
 
+    if intent == "WHAT_IF":
+        if role not in ('owner', 'manager'): return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
+        sim_res = await asyncio.to_thread(run_ai_what_if_simulator, full_text, target_b_id)
+        return await update.message.reply_text(sim_res[:4000])
+    if intent == "MORNING_BRIEFING":
+        if role not in ('owner', 'manager'): return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
+        audio_path, script = await asyncio.to_thread(generate_morning_ceo_briefing)
+        if os.path.exists(audio_path):
+            with open(audio_path, 'rb') as voice:
+                await update.message.reply_voice(voice=voice, caption=f"🌅 **MORNING CEO BRIEFING ({get_brand_name()})**\n\n{script[:900]}", parse_mode="Markdown")
+            os.remove(audio_path)
+        return
     if intent == "CHECK_STOCK":
         return await update.message.reply_text(db_get_branch_stock_report(target_b_id)[:4000], parse_mode="Markdown")
     if intent == "FORECAST":
@@ -2077,7 +2545,7 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         if role not in ('owner', 'manager'): return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
         excel_path = await asyncio.to_thread(db_export_excel, target_b_id)
         with open(excel_path, 'rb') as doc:
-            await update.message.reply_document(document=InputFile(doc, filename=f"Laporan_Enterprise_{target_b_id}.xlsx"), caption="📁 **Excel Pro siap!**", parse_mode="Markdown")
+            await update.message.reply_document(document=InputFile(doc, filename=os.path.basename(excel_path)), caption="📁 **Excel Pro siap!**", parse_mode="Markdown")
         os.remove(excel_path)
         return
     if intent == "PURCHASE_ORDER":
@@ -2105,7 +2573,7 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         return await update.message.reply_text(reply[:4000])
 
     try:
-        res = await asyncio.to_thread(call_gemini_ai, f"Kamu adalah AZ.KO CFO Enterprise. Riwayat:\n{get_memory_context(user_id)}\nUser: {full_text}\nJawab ringkas & profesional.")
+        res = await asyncio.to_thread(call_gemini_ai, f"Kamu adalah {get_brand_name()} CFO Enterprise. Riwayat:\n{get_memory_context(user_id)}\nUser: {full_text}\nJawab ringkas & profesional.")
         add_to_memory(user_id, "AI", res.text)
         await update.message.reply_text(res.text[:4000])
     except Exception as e:
@@ -2148,14 +2616,16 @@ def main():
     telegram_app = Application.builder().token(TELEGRAM_TOKEN).build()
 
     scheduler = BackgroundScheduler()
-    scheduler.add_job(lambda: telegram_app.job_queue.run_once(scheduled_background_tasks, 0), 'cron', hour=21, minute=0)
+    scheduler.add_job(lambda: telegram_app.job_queue.run_once(send_morning_ceo_briefing_job, 0), 'cron', hour=7, minute=0)
     scheduler.add_job(lambda: telegram_app.job_queue.run_once(check_and_trigger_autonomous_restock, 0), 'cron', hour=9, minute=0)
+    scheduler.add_job(lambda: telegram_app.job_queue.run_once(scheduled_background_tasks, 0), 'cron', hour=21, minute=0)
     scheduler.start()
 
     telegram_app.add_handler(CommandHandler("start", start_command))
     telegram_app.add_handler(CommandHandler("test_role", test_role_command))
     telegram_app.add_handler(CommandHandler("test_fraud", test_fraud_command))
     telegram_app.add_handler(CommandHandler("test_restock", test_restock_command))
+    telegram_app.add_handler(CommandHandler("test_briefing", test_briefing_command))
     telegram_app.add_handler(CallbackQueryHandler(menu_callback_handler, pattern="^menu_"))
     telegram_app.add_handler(CallbackQueryHandler(button_callback_handler, pattern="^(app|rej)_"))
     telegram_app.add_handler(MessageHandler(filters.LOCATION, handle_location))
@@ -2164,11 +2634,11 @@ def main():
     telegram_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
     if WEBHOOK_URL:
-        logger.info("🚀 Menjalankan FastAPI + Telegram Webhook (Secret Verified) dalam 1 Port...")
+        logger.info(f"🚀 Menjalankan {get_brand_name()} FastAPI + Telegram Webhook (Secret Verified)...")
         run_fastapi_server()
     else:
         threading.Thread(target=run_fastapi_server, daemon=True).start()
-        logger.info("✅ Bot AZ.KO Enterprise v15.1 Security Hardened Berjalan (Polling + FastAPI)!")
+        logger.info(f"✅ {get_brand_name()} v16.0 Berjalan (Polling + FastAPI)!")
         telegram_app.run_polling()
 
 if __name__ == "__main__":
