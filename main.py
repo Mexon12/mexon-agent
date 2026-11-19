@@ -2938,45 +2938,58 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <style>
-    body {{ font-family: 'Inter', sans-serif; background-color: #070b14; color: #e2e8f0; }}
-    .glass-card {{ background: rgba(15, 23, 42, 0.78); backdrop-filter: blur(14px); border: 1px solid rgba(148, 163, 184, 0.14); }}
-    .gold-border {{ border-color: rgba(245, 158, 11, 0.35); }}
+    body {{
+      font-family: 'Inter', sans-serif;
+      background: radial-gradient(circle at 15% 10%, rgba(20, 184, 166, 0.10), transparent 38%),
+                  radial-gradient(circle at 85% 0%, rgba(245, 158, 11, 0.12), transparent 42%),
+                  #060911;
+      color: #e2e8f0;
+    }}
+    .glass-card {{
+      background: linear-gradient(145deg, rgba(15, 23, 42, 0.86) 0%, rgba(9, 14, 26, 0.90) 100%);
+      backdrop-filter: blur(16px);
+      border: 1px solid rgba(148, 163, 184, 0.14);
+      box-shadow: 0 12px 32px -12px rgba(0, 0, 0, 0.65);
+    }}
+    .gold-border {{
+      border-color: rgba(245, 158, 11, 0.32);
+    }}
   </style>
 </head>
 <body class="min-h-screen antialiased selection:bg-amber-500/30 selection:text-amber-200">
 
-  <!-- LOGIN OVERLAY -->
-  <div id="loginScreen" class="min-h-screen flex items-center justify-center p-4 bg-[radial-gradient(circle_at_top,#1e293b_0%,#070b14_65%)]">
-    <div class="w-full max-w-md glass-card rounded-2xl p-8 shadow-2xl gold-border">
-      <div class="flex items-center gap-3 mb-6">
-        <div class="w-11 h-11 rounded-xl bg-gradient-to-br from-amber-400 to-amber-600 text-slate-950 font-extrabold flex items-center justify-center text-lg shadow-lg">
+  <!-- LOGIN OVERLAY (COMPACT & EXCLUSIVE) -->
+  <div id="loginScreen" class="min-h-screen flex items-center justify-center p-4">
+    <div class="w-full max-w-sm glass-card rounded-2xl p-6 gold-border">
+      <div class="flex items-center gap-2.5 mb-4">
+        <div class="w-9 h-9 rounded-lg bg-gradient-to-br from-amber-400 via-amber-500 to-teal-400 text-slate-950 font-extrabold flex items-center justify-center text-sm">
           MX
         </div>
-        <div>
-          <p class="text-xs uppercase tracking-widest text-amber-400 font-semibold">Enterprise Portal</p>
-          <h1 id="loginBrandTitle" class="text-xl font-bold text-white">{safe_b}</h1>
+        <div class="min-w-0">
+          <p class="text-[10px] uppercase tracking-widest text-amber-400/90 font-semibold">Workspace Sign In</p>
+          <h1 id="loginBrandTitle" class="text-base font-bold text-white truncate">{safe_b}</h1>
         </div>
       </div>
 
-      <p class="text-sm text-slate-400 mb-6">
-        Masuk menggunakan <span class="text-slate-200 font-medium">Nama</span> dan <span class="text-slate-200 font-medium">PIN</span> Anda yang terdaftar di sistem. PIN awal user/karyawan baru adalah <code class="text-amber-400">0000</code>.
+      <p class="text-xs text-slate-400 mb-4 leading-relaxed">
+        Masuk dengan <span class="text-slate-200 font-medium">Nama</span> &amp; <span class="text-slate-200 font-medium">PIN</span> (awal: <code class="text-amber-300">0000</code>).
       </p>
 
-      <form id="loginForm" class="space-y-4">
+      <form id="loginForm" class="space-y-3">
         <div>
-          <label class="block text-xs font-medium text-slate-300 mb-1.5">Nama Pengguna / Karyawan</label>
+          <label class="block text-[11px] font-medium text-slate-300 mb-1">Nama</label>
           <input id="loginName" type="text" required placeholder="Contoh: Owner_... atau Andi"
-            class="w-full px-4 py-2.5 rounded-xl bg-slate-900/90 border border-slate-700/80 text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 transition" />
+            class="w-full px-3.5 py-2 rounded-xl bg-slate-900/90 border border-slate-700/80 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 transition" />
         </div>
         <div>
-          <label class="block text-xs font-medium text-slate-300 mb-1.5">PIN Keamanan</label>
-          <input id="loginPin" type="password" inputmode="numeric" required placeholder="Masukkan PIN (default: 0000)"
-            class="w-full px-4 py-2.5 rounded-xl bg-slate-900/90 border border-slate-700/80 text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 transition" />
+          <label class="block text-[11px] font-medium text-slate-300 mb-1">PIN</label>
+          <input id="loginPin" type="password" inputmode="numeric" required placeholder="PIN (default: 0000)"
+            class="w-full px-3.5 py-2 rounded-xl bg-slate-900/90 border border-slate-700/80 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 transition" />
         </div>
-        <div id="loginError" class="hidden text-xs text-rose-400 bg-rose-950/50 border border-rose-800/60 rounded-xl px-3.5 py-2.5"></div>
+        <div id="loginError" class="hidden text-[11px] text-rose-300 bg-rose-950/60 border border-rose-800/60 rounded-xl px-3 py-2"></div>
         <button type="submit" id="loginBtn"
-          class="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-bold text-sm shadow-lg shadow-amber-500/20 transition cursor-pointer">
-          Masuk ke Command Center
+          class="w-full py-2 px-4 rounded-xl bg-gradient-to-r from-amber-400 to-amber-500 hover:from-amber-300 hover:to-amber-400 text-slate-950 font-bold text-xs shadow-md shadow-amber-500/20 transition cursor-pointer">
+          Masuk
         </button>
       </form>
     </div>
@@ -2988,12 +3001,12 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
     <aside class="w-full lg:w-64 glass-card border-b lg:border-b-0 lg:border-r border-slate-800/80 p-5 flex flex-col justify-between">
       <div>
         <div class="flex items-center gap-3 pb-5 border-b border-slate-800/80">
-          <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-amber-400 to-amber-600 text-slate-950 font-extrabold flex items-center justify-center">
+          <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-amber-400 via-amber-500 to-teal-400 text-slate-950 font-extrabold flex items-center justify-center shadow-md shadow-amber-500/15">
             MX
           </div>
           <div>
             <div id="sideBrandName" class="font-bold text-white text-sm leading-tight">{safe_b}</div>
-            <div id="sideRoleBadge" class="inline-block mt-1 text-[10px] uppercase tracking-wider font-bold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30">
+            <div id="sideRoleBadge" class="inline-block mt-1 text-[10px] uppercase tracking-wider font-bold px-2 py-0.5 rounded-full bg-teal-500/15 text-teal-300 border border-teal-500/30">
               ROLE
             </div>
           </div>
@@ -3221,7 +3234,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         emerald: "text-emerald-400 border-emerald-500/20",
         amber: "text-amber-400 border-amber-500/20",
         rose: "text-rose-400 border-rose-500/20",
-        slate: "text-sky-300 border-slate-700/60"
+        slate: "text-teal-300 border-slate-700/60"
       }};
       grid.innerHTML = (dashData.kpis || []).map(k => {{
         const cls = toneMap[k.tone] || toneMap.slate;
@@ -3298,12 +3311,12 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
           <div class="glass-card rounded-2xl p-6 space-y-4">
             <div class="flex items-center justify-between">
               <h3 class="text-sm font-bold text-white">Chat Langsung dengan AI Agent (${{dashData.brand}})</h3>
-              <span class="text-[11px] text-slate-400">Role: ${{dashData.user.role.toUpperCase()}}</span>
+              <span class="text-[11px] text-teal-300 font-medium">Role: ${{dashData.user.role.toUpperCase()}}</span>
             </div>
             <div id="webChatMessages" class="h-80 overflow-y-auto p-4 rounded-xl bg-slate-950/60 border border-slate-800 space-y-3 text-xs">
               <div class="text-slate-400">Memuat riwayat chat...</div>
             </div>
-            <form onsubmit="requestConfirmChatSend(event)" class="flex gap-2">
+            <form onsubmit="sendWebChatDirect(event)" class="flex gap-2">
               <input id="webChatInput" required placeholder="Tanya strategi, simulasi, cek stok, atau ketik 'list user'..."
                 class="flex-1 px-4 py-2.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-amber-400" />
               <button type="submit" class="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer">Kirim Chat</button>
@@ -3666,32 +3679,26 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
       }}
     }}
 
-    function requestConfirmChatSend(ev) {{
+    async function sendWebChatDirect(ev) {{
       ev.preventDefault();
       const inp = document.getElementById("webChatInput");
       const msg = (inp ? inp.value : "").trim();
       if (!msg) return;
-      openConfirmModal(
-        "Konfirmasi Kirim Pesan AI",
-        "Kirim pesan ini ke AI Agent Mexon?",
-        async () => {{
-          const sel = document.getElementById("branchSelector");
-          const payload = {{ message: msg }};
-          if (sel && sel.value) payload.branch_id = Number(sel.value);
-          const res = await fetch("/api/web/chat", {{
-            method: "POST",
-            headers: {{ "Content-Type": "application/json", "X-Web-Token": authToken }},
-            body: JSON.stringify(payload)
-          }});
-          const j = await res.json();
-          if (res.ok) {{
-            inp.value = "";
-            renderChatBubbles(j.history || []);
-          }} else {{
-            renderChatBubbles([...(j.history || []), {{ sender: "ai", text: j.detail || "Gagal mengirim chat.", time: "" }}]);
-          }}
-        }}
-      );
+      const sel = document.getElementById("branchSelector");
+      const payload = {{ message: msg }};
+      if (sel && sel.value) payload.branch_id = Number(sel.value);
+      const res = await fetch("/api/web/chat", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json", "X-Web-Token": authToken }},
+        body: JSON.stringify(payload)
+      }});
+      const j = await res.json();
+      if (res.ok) {{
+        inp.value = "";
+        renderChatBubbles(j.history || []);
+      }} else {{
+        renderChatBubbles([...(j.history || []), {{ sender: "ai", text: j.detail || "Gagal mengirim chat.", time: "" }}]);
+      }}
     }}
 
     function requestConfirmAction(ev, actionName, title, message) {{
