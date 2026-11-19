@@ -2043,10 +2043,17 @@ def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False):
             tax_amount = base_rev * 0.11 if use_tax else 0.0
             total_rev = base_rev + tax_amount
             cur.execute("UPDATE products_enterprise SET stok = stok - %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s RETURNING stok;", (qty, p_name, branch_id))
-            cur.execute("SELECT material_name, qty_per_unit FROM bom_recipes WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (p_name, branch_id))
-            for m_name, q_per in cur.fetchall():
-                used_mat = float(q_per) * qty
-                cur.execute("UPDATE raw_materials SET stock_qty = GREATEST(stock_qty - %s, 0) WHERE LOWER(material_name) = LOWER(%s);", (used_mat, m_name))
+            cur.execute("SELECT product_name, material_name, qty_per_unit FROM bom_recipes WHERE branch_id = %s;", (branch_id,))
+            bom_rows = cur.fetchall()
+            for b_prod, m_name, q_per in bom_rows:
+                b_low = (b_prod or "").strip().lower()
+                p_low = (p_name or "").strip().lower()
+                if b_low and (b_low == p_low or b_low in p_low or p_low in b_low):
+                    used_mat = float(q_per) * qty
+                    cur.execute(
+                        "UPDATE raw_materials SET stock_qty = GREATEST(stock_qty - %s, 0) WHERE LOWER(material_name) = LOWER(%s);",
+                        (used_mat, m_name)
+                    )
             stok_row = cur.fetchone()
             sisa_stok = stok_row[0] if stok_row else 0
             if sisa_stok <= 5:
