@@ -1,4 +1,5 @@
 import os
+import hmac
 import logging
 import sqlite3
 import psycopg2
@@ -39,11 +40,14 @@ from telegram.ext import (
 )
 import google.generativeai as genai
 
-# --- 1. KONFIGURASI API & LOGGING ---
+# --- 1. KONFIGURASI API & LOGGING (ANTI-TOKEN LEAK) ---
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO
 )
+# Bungkam log httpx/httpcore agar TELEGRAM_TOKEN tidak pernah tercetak di Logs Railway
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
@@ -51,6 +55,10 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 DATABASE_URL = os.getenv("DATABASE_URL")
 ERP_API_KEY = os.getenv("ERP_API_KEY")
 WEBHOOK_URL = os.getenv("WEBHOOK_URL")
+
+# Secret token untuk verifikasi Webhook Telegram (fallback ke ERP_API_KEY jika WEBHOOK_SECRET kosong)
+_raw_secret = os.getenv("WEBHOOK_SECRET") or ERP_API_KEY or "azko_secret_token"
+WEBHOOK_SECRET = re.sub(r'[^A-Za-z0-9_-]', '', _raw_secret)[:256] or "azko_secret_token"
 
 if not ERP_API_KEY:
     logger.error("❌ CRITICAL: ERP_API_KEY belum disetel di environment variables!")
@@ -376,7 +384,7 @@ def log_audit_action(telegram_id: int, action: str, details: str, branch_id: int
         cur.execute("INSERT INTO audit_logs (telegram_id, action, details, branch_id) VALUES (%s, %s, %s, %s);",
                     (telegram_id, action, details, branch_id))
         risk = 10
-        if any(k in action for k in ["VOID", "DISCREPANCY", "DELETE", "REMOVE"]):
+        if any(k in action for k in ["VOID", "DISCREPANCY", "DELETE", "REMOVE", "UNAUTHORIZED"]):
             risk = 85
         elif "PRICE" in action:
             risk = 50
@@ -466,7 +474,7 @@ def db_get_stock_forecasting(branch_id: int):
         )
     return res
 
-# --- 8B. NEW: AI DEAD-STOCK & SMART BUNDLING ---
+# --- 8B. AI DEAD-STOCK & SMART BUNDLING ---
 def db_get_dead_stock_bundling(branch_id: int):
     conn = get_db_connection()
     try:
@@ -502,8 +510,8 @@ def db_get_dead_stock_bundling(branch_id: int):
     except Exception as e:
         return f"❌ Gagal membuat rekomendasi bundling: {e}"
 
-# --- 8C. TEXT-TO-SQL DATA ANALYST (FIXED ENUM & ILIKE) ---
-def ask_ai_text_to_sql(user_query: str, branch_id: int):
+# --- 8C. TEXT-TO-SQL DATA ANALYST (SECURITY HARDENED: ALLOWLIST + TIMEOUT + LIMIT) ---
+def ask_ai_text_to_sql(user_query: str, branch_id: int, role: str = "owner"):
     schema = """
     Tables (PostgreSQL):
     - branches(id, name) -> id=1 adalah 'Cabang Pusat', id=2 adalah 'Cabang Lahat'
@@ -514,30 +522,50 @@ def ask_ai_text_to_sql(user_query: str, branch_id: int):
     - credit_ledger(id, customer_name, total_credit, paid_amount, due_date, status, branch_id) -> status: 'UNPAID' atau 'PAID'
     - customer_loyalty(id, customer_phone, customer_name, points, tier, total_spend)
     """
+    branch_rule = (
+        f"- Cabang Pusat = branch_id = 1, Cabang Lahat = branch_id = 2. Selalu filter pakai branch_id (default: {branch_id})."
+        if role == "owner"
+        else f"- WAJIB hanya query untuk branch_id = {branch_id} (dilarang mengakses cabang lain)."
+    )
     prompt = f"""
     Ubah pertanyaan bisnis ini menjadi 1 query PostgreSQL SELECT yang aman dan valid (read-only).
     ATURAN WAJIB:
     - Untuk transaksi penjualan sah, WAJIB gunakan: status = 'ACTIVE' (huruf kapital).
-    - Cabang Pusat = branch_id = 1, Cabang Lahat = branch_id = 2. Selalu filter pakai branch_id (jangan filter pakai teks nama cabang).
+    {branch_rule}
     - Jika memfilter teks lain (seperti product_name), WAJIB gunakan ILIKE.
-    - Default branch_id jika cabang tidak disebutkan: {branch_id}.
+    - DILARANG mengakses tabel users, audit_logs, immutable_forensics, shifts, atau pending_approvals.
     {schema}
     Pertanyaan: "{user_query}"
     Balas HANYA query SQL mentah tanpa markdown atau penjelasan.
     """
     try:
         sql = call_gemini_ai(prompt).text
-        sql = re.sub(r'```(?:sql)?|```', '', sql).strip()
+        sql = re.sub(r'```(?:sql)?|```', '', sql).strip().rstrip(';')
         logger.info(f"🔎 GENERATED SQL: {sql}")
         sql_upper = sql.upper()
-        forbidden = ["DROP", "DELETE", "UPDATE", "INSERT", "ALTER", "TRUNCATE", "GRANT", ";--"]
-        if not sql_upper.startswith("SELECT") or any(f in sql_upper for f in forbidden):
-            return "⛔ Query ditolak demi keamanan database (hanya operasi baca SELECT yang diizinkan)."
+
+        forbidden_ops = ["DROP", "DELETE", "UPDATE", "INSERT", "ALTER", "TRUNCATE", "GRANT", "REVOKE", "CREATE", "COPY", ";--", ";"]
+        forbidden_tables = ["USERS", "SHIFT_PIN", "AUDIT_LOGS", "IMMUTABLE_FORENSICS", "PENDING_APPROVALS", "SHIFTS", "PG_CATALOG", "INFORMATION_SCHEMA", "PG_"]
+
+        if not sql_upper.startswith("SELECT") or any(f in sql_upper for f in forbidden_ops):
+            return "⛔ Query ditolak demi keamanan database (hanya 1 operasi SELECT murni yang diizinkan)."
+        if any(t in sql_upper for t in forbidden_tables):
+            return "⛔ Akses ke tabel sensitif sistem diblokir demi keamanan data."
+
+        if "LIMIT" not in sql_upper:
+            sql += " LIMIT 50"
 
         conn = get_db_connection()
+        cur = conn.cursor()
         try:
+            cur.execute("SET statement_timeout = 5000;")
             df = pd.read_sql_query(sql, conn)
         finally:
+            try:
+                cur.execute("SET statement_timeout = 0;")
+            except Exception:
+                pass
+            cur.close()
             release_db_connection(conn)
 
         if df.empty:
@@ -550,7 +578,7 @@ def ask_ai_text_to_sql(user_query: str, branch_id: int):
         logger.error(f"SQL ERROR: {e}")
         return f"❌ Gagal menganalisis data SQL: {e}"
 
-# --- 8D. NEW: PDF GENERATOR (PO & INVOICE B2B) ---
+# --- 8D. PDF GENERATOR (PO & INVOICE B2B) ---
 def generate_po_pdf(supplier: str, product: str, qty: int, total_cost: float, branch_id: int) -> str:
     pdf = FPDF()
     pdf.add_page()
@@ -600,7 +628,7 @@ def generate_invoice_pdf(customer_name: str, amount: float, branch_id: int) -> s
     pdf.output(filename)
     return filename
 
-# --- 8E. NEW: SYSTEM HEALTH MONITOR ---
+# --- 8E. SYSTEM HEALTH MONITOR ---
 def get_system_health_report() -> str:
     uptime_min = int((time.time() - APP_START_TIME) / 60)
     offline_q = get_offline_queue_count()
@@ -619,7 +647,8 @@ def get_system_health_report() -> str:
         f"• Status Database PostgreSQL: {db_status}\n"
         f"• Antrean Offline SQLite: `{offline_q} pending`\n"
         f"• Uptime Server: `{uptime_min} menit`\n"
-        f"• Mode Telegram: `{'Webhook' if WEBHOOK_URL else 'Polling'}`\n"
+        f"• Mode Telegram: `{'Webhook (Secret Verified)' if WEBHOOK_URL else 'Polling'}`\n"
+        f"• Security Mode: `Strict Whitelist & RBAC Hardened (v15.1)`\n"
         f"• Cache Cabang: `{len(BRANCH_CACHE)} cabang termuat`"
     )
 
@@ -872,7 +901,7 @@ def ask_ai_strategic_consultant(user_query: str, branch_id: int, user_id: int = 
     except Exception as e:
         return f"❌ Gagal memproses konsultasi AI: {e}"
 
-# --- 11. KONTROL AKSES & RBAC ---
+# --- 11. KONTROL AKSES & RBAC (STRICT WHITELIST) ---
 def get_user_context(telegram_id):
     conn = get_db_connection()
     cur = conn.cursor()
@@ -882,7 +911,18 @@ def get_user_context(telegram_id):
     finally:
         cur.close()
         release_db_connection(conn)
-    return (row[0].lower(), row[1]) if row else ('cashier', 1)
+    if row:
+        return row[0].lower(), row[1]
+    if telegram_id in ADMIN_IDS:
+        return 'owner', 1
+    return None, None
+
+def unauthorized_msg(user_id: int) -> str:
+    return (
+        f"⛔ **AKSES DITOLAK (UNAUTHORIZED)**\n\n"
+        f"ID Telegram Anda (`{user_id}`) belum terdaftar aktif di sistem **AZ.KO Enterprise**.\n"
+        f"Silakan kirim ID tersebut ke Owner untuk diaktifkan melalui perintah `set role`."
+    )
 
 def verify_user_shift_pin(telegram_id: int, pin: str) -> bool:
     conn = get_db_connection()
@@ -890,7 +930,7 @@ def verify_user_shift_pin(telegram_id: int, pin: str) -> bool:
     try:
         cur.execute("SELECT shift_pin FROM users WHERE telegram_id = %s AND status = 'ACTIVE';", (telegram_id,))
         row = cur.fetchone()
-        if not row: return pin == '1234'
+        if not row: return False
         db_pin = str(row[0])
         if db_pin == '1234' and pin == '1234': return True
         try: return pwd_context.verify(pin, db_pin)
@@ -994,6 +1034,25 @@ def db_void_last_sale_direct(telegram_id: int, branch_id: int):
         return f"✅ **TRANSAKSI DI-VOID**\n• Produk: {qty}x {product_name}"
     except Exception as e:
         return f"❌ Gagal Void: {e}"
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+def request_approval_for_void(telegram_id: int, branch_id: int):
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT id, product_name, qty, total_revenue FROM sales_transactions WHERE branch_id = %s AND status = 'ACTIVE' ORDER BY created_at DESC LIMIT 1;", (branch_id,))
+        row = cur.fetchone()
+        if not row:
+            return None, "⚠️ Tidak ada transaksi aktif untuk di-void."
+        sale_id, prod_name, qty, total_rev = row
+        action_data = json.dumps({"sale_id": sale_id, "product_name": prod_name, "qty": qty, "total_revenue": float(total_rev), "telegram_id": telegram_id})
+        cur.execute("INSERT INTO pending_approvals (requester_id, branch_id, action_type, action_data) VALUES (%s, %s, 'VOID_SALE', %s) RETURNING id;",
+                    (telegram_id, branch_id, action_data))
+        approval_id = cur.fetchone()[0]
+        conn.commit()
+        return approval_id, f"{qty}x {prod_name} (Rp {float(total_rev):,.0f})"
     finally:
         cur.close()
         release_db_connection(conn)
@@ -1241,10 +1300,17 @@ def execute_approved_expense(approval_id: int):
     conn = get_db_connection()
     cur = conn.cursor()
     try:
-        cur.execute("SELECT action_data, branch_id, action_type FROM pending_approvals WHERE id = %s AND status = 'PENDING';", (approval_id,))
+        cur.execute("SELECT action_data, branch_id, action_type, requester_id FROM pending_approvals WHERE id = %s AND status = 'PENDING';", (approval_id,))
         row = cur.fetchone()
         if not row: return False, "Permintaan tidak ditemukan."
-        data, branch_id, action_type = json.loads(row[0]), row[1], row[2]
+        data, branch_id, action_type, req_id = json.loads(row[0]), row[1], row[2], row[3]
+
+        if action_type == 'VOID_SALE':
+            cur.execute("UPDATE pending_approvals SET status = 'APPROVED' WHERE id = %s;", (approval_id,))
+            conn.commit()
+            void_res = db_void_last_sale_direct(req_id, branch_id)
+            return True, f"Void disetujui Owner.\n{void_res}"
+
         if action_type == 'AUTO_PO':
             supp, prod = data.get("supplier_name", "Supplier Utama"), data.get("product_name", "Barang")
             qty, cost = int(data.get("qty", 20)), float(data.get("total_cost", 300000))
@@ -1253,6 +1319,7 @@ def execute_approved_expense(approval_id: int):
             cur.execute("UPDATE pending_approvals SET status = 'APPROVED' WHERE id = %s;", (approval_id,))
             conn.commit()
             return True, f"Auto-PO '{prod}' ({qty} unit) disetujui & masuk stok."
+
         desc, amount, tg_id = data["description"], data["amount"], data.get("telegram_id")
         try:
             cur.execute("INSERT INTO expenses (telegram_id, invoice_no, description, amount, branch_id) VALUES (%s, '-', %s, %s, %s);", (tg_id, desc, amount, branch_id))
@@ -1403,29 +1470,31 @@ def db_process_ocr_expense(telegram_id: int, branch_id: int, invoice_no: str, de
         cur.close()
         release_db_connection(conn)
 
-# --- 14. FASTAPI ERP, POS WEBHOOK & TELEGRAM WEBHOOK BRIDGE (PORT CONFLICT FIXED) ---
+# --- 14. FASTAPI ERP, POS WEBHOOK & TELEGRAM WEBHOOK BRIDGE (SECRET TOKEN VERIFIED) ---
 @asynccontextmanager
 async def fastapi_lifespan(app: FastAPI):
     if WEBHOOK_URL and telegram_app:
         await telegram_app.initialize()
         await telegram_app.start()
         webhook_endpoint = f"{WEBHOOK_URL.rstrip('/')}/telegram-webhook"
-        await telegram_app.bot.set_webhook(url=webhook_endpoint)
-        logger.info(f"✅ Telegram Webhook Aktif di FastAPI: {webhook_endpoint}")
+        await telegram_app.bot.set_webhook(url=webhook_endpoint, secret_token=WEBHOOK_SECRET)
+        logger.info(f"✅ Telegram Webhook Aktif (Secret Verified) di FastAPI: {webhook_endpoint}")
     yield
     if WEBHOOK_URL and telegram_app:
         await telegram_app.stop()
         await telegram_app.shutdown()
 
-app_api = FastAPI(title="AZ.KO Enterprise API Bridge", version="15.0", lifespan=fastapi_lifespan)
+app_api = FastAPI(title="AZ.KO Enterprise API Bridge", version="15.1", lifespan=fastapi_lifespan)
 
 @app_api.get("/health")
 async def health_check():
     return {"status": "ok", "uptime_sec": int(time.time() - APP_START_TIME), "offline_queue": get_offline_queue_count()}
 
 @app_api.post("/telegram-webhook")
-async def telegram_webhook_endpoint(request: Request):
+async def telegram_webhook_endpoint(request: Request, x_telegram_bot_api_secret_token: str = Header(None)):
     global telegram_app
+    if not hmac.compare_digest(x_telegram_bot_api_secret_token or "", WEBHOOK_SECRET):
+        raise HTTPException(status_code=403, detail="Invalid Telegram Webhook Secret Token")
     if not telegram_app:
         raise HTTPException(status_code=503, detail="Telegram application not initialized")
     try:
@@ -1439,7 +1508,7 @@ async def telegram_webhook_endpoint(request: Request):
 
 @app_api.post("/api/v1/sync-transaction")
 def sync_external_pos_transaction(data: dict, x_api_key: str = Header(None)):
-    if x_api_key != ERP_API_KEY:
+    if not ERP_API_KEY or not hmac.compare_digest(x_api_key or "", ERP_API_KEY):
         raise HTTPException(status_code=403, detail="Unauthorized ERP API Key")
     branch_id = int(data.get("branch_id") or 1)
     product_name = data.get("product_name")
@@ -1467,7 +1536,6 @@ def run_fastapi_server():
 async def scheduled_background_tasks(app_context):
     sync_offline_queue_to_cloud()
 
-    # Pengingat Piutang B2B H-3
     conn = get_db_connection()
     try:
         df_due = pd.read_sql_query("""
@@ -1514,10 +1582,13 @@ async def scheduled_background_tasks(app_context):
         except Exception as e:
             logger.error(f"Gagal daily digest: {e}")
 
-# --- 16. HANDLERS TELEGRAM ---
+# --- 16. HANDLERS TELEGRAM (STRICT WHITELIST & RBAC) ---
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     role, branch_id = get_user_context(user_id)
+    if not role:
+        await update.message.reply_text(unauthorized_msg(user_id), parse_mode="Markdown")
+        return
 
     if role == 'owner':
         keyboard = [
@@ -1528,7 +1599,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("🏷️ Dead-Stock & Bundling", callback_data="menu_deadstock"), InlineKeyboardButton("🩺 System Health", callback_data="menu_health")],
             [InlineKeyboardButton("📒 Cek Piutang B2B", callback_data="menu_credit"), InlineKeyboardButton("👑 Master Konsolidasi", callback_data="menu_master")]
         ]
-        access_info = "👑 **OWNER FULL ACCESS (v15.0):** Text-to-SQL, Dead-Stock Bundling, PDF PO/Invoice (`pdf po ...` / `pdf invoice ...`), Transfer Stok, Konversi Kurs, Vendor Matching & Real-Time Fraud Push."
+        access_info = "👑 **OWNER FULL ACCESS (v15.1 Security Hardened):** Text-to-SQL, Dead-Stock Bundling, PDF PO/Invoice, Transfer Stok, Konversi Kurs, Vendor Matching & Real-Time Fraud Push."
     elif role == 'manager':
         keyboard = [
             [InlineKeyboardButton("📊 Laporan Keuangan", callback_data="menu_analytics"), InlineKeyboardButton("📦 Cek Stok", callback_data="menu_stock")],
@@ -1542,16 +1613,20 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ]
         access_info = "📦 **STAFF GUDANG ACCESS:** Cek stok real-time, `terima transfer [id]`, smart forecasting & PO."
     else:
-        keyboard = [[InlineKeyboardButton("📊 Laporan Keuangan", callback_data="menu_analytics"), InlineKeyboardButton("📦 Cek Stok", callback_data="menu_stock")]]
-        access_info = "🛒 **KASIR ACCESS:** Keranjang & Checkout (Offline-First), Loyalty, Shift PIN + Share Location, Retur."
+        keyboard = [[InlineKeyboardButton("📦 Cek Stok", callback_data="menu_stock")]]
+        access_info = "🛒 **KASIR ACCESS:** Keranjang & Checkout (Offline-First), Loyalty, Shift PIN + Share Location, Retur, & Pengajuan Void."
 
     await update.message.reply_text(
-        f"🤖 **AZ.KO Enterprise Suite (v15.0 Full Agentic)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\n{access_info}\n\nPilih menu atau ketik perintah bebas:",
+        f"🤖 **AZ.KO Enterprise Suite (v15.1 Security Hardened)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\n{access_info}\n\nPilih menu atau ketik perintah bebas:",
         reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown"
     )
 
 async def test_role_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
+    if user_id not in ADMIN_IDS:
+        log_audit_action(user_id, "UNAUTHORIZED_ROLE_ESCALATION", "Percobaan ilegal menjalankan /test_role", 1)
+        await update.message.reply_text("⛔ Akses ditolak. Perintah `/test_role` hanya untuk Owner utama (ADMIN_IDS).", parse_mode="Markdown")
+        return
     args = context.args
     if not args:
         await update.message.reply_text("⚠️ Format: `/test_role staff_gudang 2` atau `/test_role owner 1`", parse_mode="Markdown")
@@ -1600,11 +1675,14 @@ async def test_restock_command(update: Update, context: ContextTypes.DEFAULT_TYP
 async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    role, branch_id = get_user_context(update.effective_user.id)
+    user_id = update.effective_user.id
+    role, branch_id = get_user_context(user_id)
+    if not role:
+        return await query.message.reply_text(unauthorized_msg(user_id), parse_mode="Markdown")
     data = query.data
 
     if data == "menu_analytics":
-        if role == 'staff_gudang': return await query.message.reply_text("⛔ Akses ditolak.")
+        if role not in ('owner', 'manager'): return await query.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
         msg, chart_path = await asyncio.to_thread(db_get_sales_analytics, branch_id)
         if chart_path and os.path.exists(chart_path):
             with open(chart_path, 'rb') as photo:
@@ -1615,30 +1693,35 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
     elif data == "menu_stock":
         await query.message.reply_text(db_get_branch_stock_report(branch_id)[:4000], parse_mode="Markdown")
     elif data == "menu_cashflow":
+        if role not in ('owner', 'manager'): return await query.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
         await query.message.reply_text(db_get_predictive_cashflow(branch_id)[:4000], parse_mode="Markdown")
     elif data == "menu_scorecard":
-        if role == 'staff_gudang': return await query.message.reply_text("⛔ Akses ditolak.")
+        if role not in ('owner', 'manager'): return await query.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
         await query.message.reply_text(db_get_staff_scorecard(branch_id)[:4000], parse_mode="Markdown")
     elif data == "menu_tax":
-        if role == 'staff_gudang': return await query.message.reply_text("⛔ Akses ditolak.")
+        if role not in ('owner', 'manager'): return await query.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
         await query.message.reply_text(db_get_tax_compliance_report(branch_id)[:4000], parse_mode="Markdown")
     elif data == "menu_balancing":
+        if role not in ('owner', 'manager', 'staff_gudang'): return await query.message.reply_text("⛔ Akses ditolak.")
         await query.message.reply_text(db_get_stock_balancing_recommendation()[:4000], parse_mode="Markdown")
     elif data == "menu_deadstock":
+        if role not in ('owner', 'manager'): return await query.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
         msg = await asyncio.to_thread(db_get_dead_stock_bundling, branch_id)
         await query.message.reply_text(msg[:4000], parse_mode="Markdown")
     elif data == "menu_health":
+        if role != 'owner': return await query.message.reply_text("⛔ Khusus Owner.")
         await query.message.reply_text(get_system_health_report()[:4000], parse_mode="Markdown")
     elif data == "menu_credit":
+        if role not in ('owner', 'manager'): return await query.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
         await query.message.reply_text(db_manage_credit_ledger("LIST", branch_id, "", 0)[:4000], parse_mode="Markdown")
     elif data == "menu_excel":
-        if role == 'staff_gudang': return await query.message.reply_text("⛔ Akses ditolak.")
+        if role not in ('owner', 'manager'): return await query.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
         path = await asyncio.to_thread(db_export_excel, branch_id)
         with open(path, 'rb') as doc:
             await query.message.reply_document(document=InputFile(doc, filename="Laporan_Enterprise_Pro.xlsx"), caption="📁 Excel Pro siap!")
         os.remove(path)
     elif data == "menu_voice":
-        if role == 'staff_gudang': return await query.message.reply_text("⛔ Akses ditolak.")
+        if role not in ('owner', 'manager'): return await query.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
         audio, text = await asyncio.to_thread(db_generate_gtts_audio, branch_id)
         if os.path.exists(audio):
             with open(audio, 'rb') as voice:
@@ -1673,7 +1756,10 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
 
 async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
-    _, branch_id = get_user_context(user_id)
+    role, branch_id = get_user_context(user_id)
+    if not role:
+        await update.message.reply_text(unauthorized_msg(user_id), parse_mode="Markdown")
+        return
     loc = update.message.location
     conn = get_db_connection()
     cur = conn.cursor()
@@ -1691,6 +1777,9 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     if not check_rate_limit(user_id) or update.message.sticker: return
     role, branch_id = get_user_context(user_id)
+    if not role:
+        await update.message.reply_text(unauthorized_msg(user_id), parse_mode="Markdown")
+        return
     if role == 'staff_gudang':
         await update.message.reply_text("⛔ Staff Gudang tidak diizinkan scan nota.")
         return
@@ -1711,12 +1800,18 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYPE, full_text: str):
     user_id = update.effective_user.id
     if not check_rate_limit(user_id): return
+    role, branch_id = get_user_context(user_id)
+    if not role:
+        await update.message.reply_text(unauthorized_msg(user_id), parse_mode="Markdown")
+        return
+
     add_to_memory(user_id, "User", full_text)
     user_text = full_text.lower()
-    role, branch_id = get_user_context(user_id)
 
-    # NEW: PDF PO & INVOICE COMMANDS
+    # PDF PO & INVOICE COMMANDS (RBAC LOCKED)
     if user_text.startswith("pdf po"):
+        if role not in ('owner', 'manager', 'staff_gudang'):
+            return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager/Gudang).")
         try:
             parts = full_text.split()
             if len(parts) >= 6:
@@ -1731,6 +1826,8 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     if user_text.startswith("pdf invoice"):
+        if role not in ('owner', 'manager'):
+            return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
         try:
             nums = re.findall(r'\d+', user_text.replace('.', '').replace(',', ''))
             amt = float(nums[-1]) if nums else 0
@@ -1745,6 +1842,8 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     if user_text.startswith("transfer stok"):
+        if role not in ('owner', 'manager', 'staff_gudang'):
+            return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager/Gudang).")
         match = re.search(r'transfer stok\s+(.*?)\s+(\d+)\s+dari\s+(.*?)\s+ke\s+(.*)', user_text)
         if match:
             msg = db_initiate_inter_branch_transfer(match.group(1).strip(), int(match.group(2)), extract_branch_id_from_hint(match.group(3), 1), extract_branch_id_from_hint(match.group(4), 2))
@@ -1754,6 +1853,8 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     if user_text.startswith("terima transfer"):
+        if role not in ('owner', 'manager', 'staff_gudang'):
+            return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager/Gudang).")
         nums = re.findall(r'\d+', user_text)
         if nums:
             _, msg = db_confirm_inter_branch_transfer(int(nums[0]), branch_id)
@@ -1763,6 +1864,8 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     if user_text.startswith("konversi"):
+        if role not in ('owner', 'manager'):
+            return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
         match = re.search(r'konversi\s+(\d+(?:[.,]\d+)?)\s+([a-z]+)', user_text)
         if match:
             await update.message.reply_text(db_convert_currency(float(match.group(1).replace(',', '.')), match.group(2))[:4000], parse_mode="Markdown")
@@ -1771,6 +1874,8 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     if user_text.startswith("match vendor"):
+        if role not in ('owner', 'manager'):
+            return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
         parts = full_text.split()
         if len(parts) >= 5:
             await update.message.reply_text(db_match_vendor_invoice(parts[2], parts[3], float(parts[4].replace('.', '').replace(',', '')), branch_id)[:4000], parse_mode="Markdown")
@@ -1835,6 +1940,8 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     if user_text.startswith("piutang"):
+        if role not in ('owner', 'manager'):
+            return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
         if "list" in user_text:
             await update.message.reply_text(db_manage_credit_ledger("LIST", branch_id, "", 0)[:4000], parse_mode="Markdown")
             return
@@ -1857,7 +1964,16 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         await update.message.reply_text("⛔ Akses ditolak.")
         return
 
+    # VOID HARDENED: Kasir wajib approval Owner, Owner/Manager bisa langsung
     if "batalkan" in user_text or "void" in user_text:
+        if role == 'cashier':
+            aid, detail = request_approval_for_void(user_id, branch_id)
+            if not aid:
+                return await update.message.reply_text(detail)
+            kb = [[InlineKeyboardButton("✅ Setujui Void", callback_data=f"app_void_{aid}"), InlineKeyboardButton("❌ Tolak", callback_data=f"rej_void_{aid}")]]
+            for admin_id in ADMIN_IDS:
+                await context.bot.send_message(chat_id=admin_id, text=f"⚠️ **Persetujuan VOID Transaksi**\n• Kasir ID: `{user_id}` | Cabang {branch_id}\n• Transaksi: {detail}", reply_markup=InlineKeyboardMarkup(kb), parse_mode="Markdown")
+            return await update.message.reply_text("⏳ Permintaan VOID transaksi telah dikirim ke Owner untuk persetujuan.")
         await update.message.reply_text(db_void_last_sale_direct(user_id, branch_id)[:4000], parse_mode="Markdown")
         return
 
@@ -1897,6 +2013,8 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     if "pembelian" in user_text or "supplier" in user_text:
+        if role not in ('owner', 'manager', 'staff_gudang'):
+            return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager/Gudang).")
         try:
             nums = re.findall(r'\d+', user_text.replace('.', '').replace(',', ''))
             cost, qty = float(nums[-1]), (float(nums[-2]) if len(nums) >= 2 else 1)
@@ -1932,37 +2050,42 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
             await update.message.reply_text(f"✅ Pengeluaran dicatat: {desc} (Rp {amount:,.0f})", parse_mode="Markdown")
             return
 
-    # ASYNC NLU INTENT
+    # ASYNC NLU INTENT (RBAC & BRANCH ISOLATION HARDENED)
     nlu_res = await asyncio.to_thread(parse_intent_with_ai, full_text)
     intent = nlu_res.get("intent", "OTHER")
-    target_b_id = extract_branch_id_from_hint(nlu_res.get("branch_hint"), branch_id)
+    target_b_id = extract_branch_id_from_hint(nlu_res.get("branch_hint"), branch_id) if role == 'owner' else branch_id
 
     if intent == "CHECK_STOCK":
         return await update.message.reply_text(db_get_branch_stock_report(target_b_id)[:4000], parse_mode="Markdown")
     if intent == "FORECAST":
+        if role == 'cashier': return await update.message.reply_text("⛔ Akses ditolak.")
         return await update.message.reply_text(db_get_stock_forecasting(target_b_id)[:4000], parse_mode="Markdown")
     if intent == "DEAD_STOCK":
+        if role not in ('owner', 'manager'): return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
         msg = await asyncio.to_thread(db_get_dead_stock_bundling, target_b_id)
         return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
     if intent == "SYSTEM_HEALTH":
+        if role != 'owner': return await update.message.reply_text("⛔ Khusus Owner.")
         return await update.message.reply_text(get_system_health_report()[:4000], parse_mode="Markdown")
     if intent == "TAX_REPORT":
-        if role == 'staff_gudang': return await update.message.reply_text("⛔ Akses ditolak.")
+        if role not in ('owner', 'manager'): return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
         return await update.message.reply_text(db_get_tax_compliance_report(target_b_id)[:4000], parse_mode="Markdown")
     if intent == "STOCK_BALANCING":
+        if role not in ('owner', 'manager', 'staff_gudang'): return await update.message.reply_text("⛔ Akses ditolak.")
         return await update.message.reply_text(db_get_stock_balancing_recommendation()[:4000], parse_mode="Markdown")
     if intent == "DOWNLOAD_EXCEL":
-        if role == 'staff_gudang': return await update.message.reply_text("⛔ Akses ditolak.")
+        if role not in ('owner', 'manager'): return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
         excel_path = await asyncio.to_thread(db_export_excel, target_b_id)
         with open(excel_path, 'rb') as doc:
             await update.message.reply_document(document=InputFile(doc, filename=f"Laporan_Enterprise_{target_b_id}.xlsx"), caption="📁 **Excel Pro siap!**", parse_mode="Markdown")
         os.remove(excel_path)
         return
     if intent == "PURCHASE_ORDER":
+        if role not in ('owner', 'manager', 'staff_gudang'): return await update.message.reply_text("⛔ Akses ditolak.")
         qty = int(nlu_res.get("qty") or 10)
         return await update.message.reply_text(db_add_purchase(user_id, target_b_id, nlu_res.get("supplier") or "Supplier Umum", nlu_res.get("product") or "Barang", qty, qty * 15000)[:4000], parse_mode="Markdown")
     if intent == "ANALYTICS":
-        if role == 'staff_gudang': return await update.message.reply_text("⛔ Akses ditolak.")
+        if role not in ('owner', 'manager'): return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
         msg, chart_path = await asyncio.to_thread(db_get_sales_analytics, target_b_id)
         if chart_path and os.path.exists(chart_path):
             with open(chart_path, 'rb') as photo:
@@ -1972,11 +2095,11 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
             await update.message.reply_text(msg[:4000])
         return
     if intent == "TEXT_TO_SQL":
-        if role == 'staff_gudang': return await update.message.reply_text("⛔ Akses ditolak.")
-        ans = await asyncio.to_thread(ask_ai_text_to_sql, full_text, target_b_id)
+        if role not in ('owner', 'manager'): return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
+        ans = await asyncio.to_thread(ask_ai_text_to_sql, full_text, target_b_id, role)
         return await update.message.reply_text(ans[:4000], parse_mode="Markdown")
     if intent == "CONSULTANT" or any(w in user_text for w in ["saran", "strategi", "evaluasi", "bagaimana", "pendapat", "konsul"]):
-        if role == 'staff_gudang': return await update.message.reply_text("⛔ Akses ditolak.")
+        if role not in ('owner', 'manager'): return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
         reply = await asyncio.to_thread(ask_ai_strategic_consultant, full_text, target_b_id, user_id)
         add_to_memory(user_id, "AI", reply)
         return await update.message.reply_text(reply[:4000])
@@ -1995,6 +2118,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     if not check_rate_limit(user_id): return
+    role, _ = get_user_context(user_id)
+    if not role:
+        await update.message.reply_text(unauthorized_msg(user_id), parse_mode="Markdown")
+        return
     await update.message.reply_text("🎙️ **Voice Intelligence**: Mendengarkan...")
     try:
         voice_file = await update.message.voice.get_file()
@@ -2037,11 +2164,11 @@ def main():
     telegram_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
     if WEBHOOK_URL:
-        logger.info("🚀 Menjalankan FastAPI + Telegram Webhook dalam 1 Port...")
+        logger.info("🚀 Menjalankan FastAPI + Telegram Webhook (Secret Verified) dalam 1 Port...")
         run_fastapi_server()
     else:
         threading.Thread(target=run_fastapi_server, daemon=True).start()
-        logger.info("✅ Bot AZ.KO Enterprise v15.0 Berjalan Menggunakan Polling + FastAPI Background!")
+        logger.info("✅ Bot AZ.KO Enterprise v15.1 Security Hardened Berjalan (Polling + FastAPI)!")
         telegram_app.run_polling()
 
 if __name__ == "__main__":
