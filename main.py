@@ -2702,36 +2702,63 @@ def _append_web_chat(key: str, sender: str, text: str):
 def _run_web_ai_reply(uid: int, role: str, b_id: int, prompt_text: str) -> str:
     add_to_memory(uid, "WebUser", prompt_text)
     low = prompt_text.strip().lower()
+
+    # Fast-path perintah langsung tanpa pemanggilan AI ganda
     if low in ("list user", "daftar akun", "list akun"):
         if role != "owner":
             return "⛔ Daftar akun aktif hanya tersedia untuk Owner."
         return db_list_active_users()
-    if low in ("cek stok", "stok"):
+    if low in ("cek stok", "stok", "lihat stok"):
         return db_get_branch_stock_report(b_id)
+    if low in ("forecast", "prediksi stok", "ramal stok"):
+        if role == "cashier":
+            return "⛔ Akses ditolak."
+        return db_get_stock_forecasting(b_id)
+    if low in ("pajak", "ppn", "cek pajak"):
+        if role not in ("owner", "manager"):
+            return "⛔ Akses ditolak (Khusus Owner/Manager)."
+        return db_get_tax_compliance_report(b_id)
+    if low in ("balancing", "balancing stok"):
+        if role not in ("owner", "manager", "staff_gudang"):
+            return "⛔ Akses ditolak."
+        return db_get_stock_balancing_recommendation()
+    if low in ("hutang list", "daftar hutang"):
+        if role not in ("owner", "manager"):
+            return "⛔ Akses ditolak (Khusus Owner/Manager)."
+        return db_manage_supplier_payable("LIST", b_id, "", 0)
+    if low in ("piutang list", "daftar piutang"):
+        if role not in ("owner", "manager"):
+            return "⛔ Akses ditolak (Khusus Owner/Manager)."
+        return db_manage_credit_ledger("LIST", b_id, "", 0)
+    if low in ("bom list", "bahan list", "daftar bom"):
+        if role not in ("owner", "manager", "staff_gudang"):
+            return "⛔ Akses ditolak."
+        return db_manage_bom_and_materials("LIST", b_id, "")
+    if low in ("hr slip", "rekap gaji", "slip gaji"):
+        if role not in ("owner", "manager"):
+            return "⛔ Akses ditolak (Khusus Owner/Manager)."
+        return db_hr_manage("SLIP", b_id, "", uid)
     if low.startswith("simulasi ") or low.startswith("what if ") or low.startswith("what-if "):
         if role not in ("owner", "manager"):
             return "⛔ Simulasi What-If khusus Owner/Manager."
-        return run_ai_what_if_simulator(prompt_text, b_id)
-    nlu = parse_intent_with_ai(prompt_text)
-    intent = nlu.get("intent", "OTHER")
-    if intent == "CHECK_STOCK":
-        return db_get_branch_stock_report(b_id)
-    if intent == "FORECAST" and role != "cashier":
-        return db_get_stock_forecasting(b_id)
-    if intent == "DEAD_STOCK" and role in ("owner", "manager"):
-        return db_get_dead_stock_bundling(b_id)
-    if intent == "TAX_REPORT" and role in ("owner", "manager"):
-        return db_get_tax_compliance_report(b_id)
-    if intent == "STOCK_BALANCING" and role in ("owner", "manager", "staff_gudang"):
-        return db_get_stock_balancing_recommendation()
-    if intent == "TEXT_TO_SQL" and role in ("owner", "manager"):
-        return ask_ai_text_to_sql(prompt_text, b_id, role)
-    if role in ("owner", "manager") and (intent == "CONSULTANT" or any(w in low for w in ["saran", "strategi", "evaluasi", "bagaimana", "pendapat", "konsul", "laba", "omset"])):
+        ans = run_ai_what_if_simulator(prompt_text, b_id)
+        add_to_memory(uid, "WebAI", ans)
+        return ans
+    if any(k in low for k in ["dead stock", "dead-stock", "bundling"]):
+        if role not in ("owner", "manager"):
+            return "⛔ Akses ditolak (Khusus Owner/Manager)."
+        ans = db_get_dead_stock_bundling(b_id)
+        add_to_memory(uid, "WebAI", ans)
+        return ans
+
+    # Panggilan tunggal ke Gemini agar respon chat web cepat (hindari double-call intent + jawaban)
+    if role in ("owner", "manager") and any(w in low for w in ["saran", "strategi", "evaluasi", "bagaimana", "pendapat", "konsul", "laba", "omset", "margin", "performa"]):
         reply = ask_ai_strategic_consultant(prompt_text, b_id, uid)
         add_to_memory(uid, "WebAI", reply)
         return reply
+
     res = call_gemini_ai(
-        f"Kamu adalah asisten {get_brand_name()} (Role user: {role}, Cabang ID: {b_id}). Riwayat:\n{get_memory_context(uid)}\nPesan user: {prompt_text}\nJawab ringkas, jelas, dan membantu dalam Bahasa Indonesia."
+        f"Kamu adalah asisten {get_brand_name()} (Role user: {role}, Cabang ID: {b_id}). Riwayat:\n{get_memory_context(uid)}\nPesan user: {prompt_text}\nJawab ringkas, jelas, dan langsung pada inti dalam Bahasa Indonesia."
     )
     ans = (res.text or "").strip()
     add_to_memory(uid, "WebAI", ans)
@@ -3319,7 +3346,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
             <form onsubmit="sendWebChatDirect(event)" class="flex gap-2">
               <input id="webChatInput" required placeholder="Tanya strategi, simulasi, cek stok, atau ketik 'list user'..."
                 class="flex-1 px-4 py-2.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-amber-400" />
-              <button type="submit" class="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer">Kirim Chat</button>
+              <button id="webChatSubmitBtn" type="submit" class="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer transition">Kirim Chat</button>
             </form>
           </div>
         `;
@@ -3679,25 +3706,74 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
       }}
     }}
 
+    let isWebChatSending = false;
+
     async function sendWebChatDirect(ev) {{
       ev.preventDefault();
+      if (isWebChatSending) return;
       const inp = document.getElementById("webChatInput");
+      const btn = document.getElementById("webChatSubmitBtn");
       const msg = (inp ? inp.value : "").trim();
       if (!msg) return;
-      const sel = document.getElementById("branchSelector");
-      const payload = {{ message: msg }};
-      if (sel && sel.value) payload.branch_id = Number(sel.value);
-      const res = await fetch("/api/web/chat", {{
-        method: "POST",
-        headers: {{ "Content-Type": "application/json", "X-Web-Token": authToken }},
-        body: JSON.stringify(payload)
-      }});
-      const j = await res.json();
-      if (res.ok) {{
-        inp.value = "";
-        renderChatBubbles(j.history || []);
-      }} else {{
-        renderChatBubbles([...(j.history || []), {{ sender: "ai", text: j.detail || "Gagal mengirim chat.", time: "" }}]);
+
+      isWebChatSending = true;
+      if (inp) inp.disabled = true;
+      if (btn) {{ btn.disabled = true; btn.textContent = "Memproses..."; }}
+
+      const box = document.getElementById("webChatMessages");
+      const tempUserHtml = `
+        <div class="flex justify-end">
+          <div class="max-w-[82%] px-3.5 py-2.5 rounded-2xl whitespace-pre-line bg-amber-500/20 border border-amber-400/40 text-amber-100">
+            <div class="text-[10px] opacity-60 mb-1">Anda • Sekarang</div>
+            <div>${{msg}}</div>
+          </div>
+        </div>
+      `;
+      const tempLoadingHtml = `
+        <div id="webChatTypingBubble" class="flex justify-start">
+          <div class="max-w-[82%] px-3.5 py-2.5 rounded-2xl bg-slate-900 border border-teal-500/30 text-teal-300 animate-pulse">
+            AI Agent sedang menyusun jawaban...
+          </div>
+        </div>
+      `;
+      if (box) {{
+        if (box.textContent.includes("Mulai percakapan")) box.innerHTML = "";
+        box.insertAdjacentHTML("beforeend", tempUserHtml + tempLoadingHtml);
+        box.scrollTop = box.scrollHeight;
+      }}
+
+      try {{
+        const sel = document.getElementById("branchSelector");
+        const payload = {{ message: msg }};
+        if (sel && sel.value) payload.branch_id = Number(sel.value);
+        const res = await fetch("/api/web/chat", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json", "X-Web-Token": authToken }},
+          body: JSON.stringify(payload)
+        }});
+        const j = await res.json();
+        if (res.ok) {{
+          if (inp) inp.value = "";
+          renderChatBubbles(j.history || []);
+        }} else {{
+          const ty = document.getElementById("webChatTypingBubble");
+          if (ty) ty.remove();
+          if (box) {{
+            box.insertAdjacentHTML("beforeend", `<div class="text-rose-400">${{j.detail || "Gagal mengirim chat."}}</div>`);
+            box.scrollTop = box.scrollHeight;
+          }}
+        }}
+      }} catch (err) {{
+        const ty = document.getElementById("webChatTypingBubble");
+        if (ty) ty.remove();
+        if (box) {{
+          box.insertAdjacentHTML("beforeend", `<div class="text-rose-400">Koneksi terganggu saat menghubungi AI Agent.</div>`);
+          box.scrollTop = box.scrollHeight;
+        }}
+      }} finally {{
+        isWebChatSending = false;
+        if (inp) {{ inp.disabled = false; inp.focus(); }}
+        if (btn) {{ btn.disabled = false; btn.textContent = "Kirim Chat"; }}
       }}
     }}
 
