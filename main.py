@@ -21,11 +21,13 @@ from datetime import datetime, timedelta
 from gtts import gTTS
 import time
 import difflib
+import secrets
 from apscheduler.schedulers.background import BackgroundScheduler
 import threading
 import uvicorn
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Header, Request
+from fastapi.responses import HTMLResponse, JSONResponse
 
 # --- ENTERPRISE LIBRARIES ---
 from passlib.context import CryptContext
@@ -1111,7 +1113,7 @@ def get_system_health_report() -> str:
         f"• Dynamic QRIS Gateway: `🟢 Aktif ({QRIS_MERCHANT_ID})`" +
         f"\n• Uptime Server: `{uptime_min} menit`\n"
         f"• Mode Telegram: `{'Webhook (Secret Verified)' if WEBHOOK_URL else 'Polling'}`\n"
-        f"• Security Mode: `Strict Whitelist & RBAC Hardened (v18.0)`\n"
+        f"• Security Mode: `Strict Whitelist & RBAC Hardened (v19.0)`\n"
         f"• Cache Cabang: `{len(BRANCH_CACHE)} cabang termuat`"
     )
 
@@ -2509,7 +2511,863 @@ def db_process_ocr_expense(telegram_id: int, branch_id: int, invoice_no: str, de
         cur.close()
         release_db_connection(conn)
 
-# --- 14. FASTAPI ERP, POS, QRIS & TELEGRAM WEBHOOK BRIDGE ---
+# --- 13B. ENTERPRISE WEB DASHBOARD (NAME + PIN AUTH, ROLE-BASED VIEWS & LIVE API) ---
+WEB_SESSIONS = {}  # token -> {"telegram_id": int, "name": str, "role": str, "branch_id": int, "expires_at": float}
+WEB_SESSION_TTL = 60 * 60 * 12  # 12 jam
+
+def _create_web_session(user_row: dict) -> str:
+    token = secrets.token_urlsafe(32)
+    WEB_SESSIONS[token] = {
+        "telegram_id": int(user_row["telegram_id"]),
+        "name": user_row["name"],
+        "role": user_row["role"],
+        "branch_id": int(user_row["branch_id"]),
+        "expires_at": time.time() + WEB_SESSION_TTL,
+    }
+    return token
+
+def _get_web_session(token: str):
+    if not token:
+        return None
+    sess = WEB_SESSIONS.get(token)
+    if not sess:
+        return None
+    if time.time() > sess["expires_at"]:
+        WEB_SESSIONS.pop(token, None)
+        return None
+    return sess
+
+def authenticate_web_user(name_input: str, pin_input: str):
+    clean_name = (name_input or "").strip()
+    clean_pin = (pin_input or "").strip()
+    if not clean_name or not clean_pin:
+        return None, "Nama dan PIN wajib diisi."
+
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("""
+            SELECT telegram_id, COALESCE(NULLIF(TRIM(display_name), ''), 'User_' || telegram_id::text), role, branch_id, shift_pin
+            FROM users
+            WHERE status = 'ACTIVE'
+              AND (
+                  LOWER(TRIM(COALESCE(display_name, ''))) = LOWER(%s)
+                  OR ('user_' || telegram_id::text) = LOWER(%s)
+                  OR telegram_id::text = %s
+              )
+            ORDER BY CASE WHEN LOWER(TRIM(COALESCE(display_name, ''))) = LOWER(%s) THEN 0 ELSE 1 END
+            LIMIT 1;
+        """, (clean_name, clean_name, clean_name, clean_name))
+        row = cur.fetchone()
+
+        if not row:
+            cur.execute("""
+                SELECT u.telegram_id, e.name, u.role, u.branch_id, u.shift_pin
+                FROM employees e
+                JOIN users u ON (u.telegram_id = e.telegram_id OR (e.telegram_id IS NULL AND u.branch_id = e.branch_id))
+                WHERE u.status = 'ACTIVE' AND LOWER(TRIM(e.name)) = LOWER(%s)
+                LIMIT 1;
+            """, (clean_name,))
+            row = cur.fetchone()
+
+        if not row:
+            return None, "Akun tidak ditemukan atau tidak aktif. Pastikan nama sesuai dengan yang terdaftar di sistem."
+
+        tg_id, disp_name, role_val, b_id, db_pin = row
+        db_pin_str = str(db_pin or "").strip()
+
+        pin_valid = False
+        if db_pin_str == DEFAULT_INITIAL_PIN and clean_pin == DEFAULT_INITIAL_PIN:
+            pin_valid = True
+        elif db_pin_str in ("0000", "1234") and clean_pin == db_pin_str:
+            pin_valid = True
+        else:
+            try:
+                if pwd_context.verify(clean_pin, db_pin_str):
+                    pin_valid = True
+            except Exception:
+                pass
+            if not pin_valid and db_pin_str == clean_pin:
+                pin_valid = True
+
+        if not pin_valid:
+            log_audit_action(int(tg_id), "WEB_LOGIN_FAILED", f"Percobaan login web gagal untuk {disp_name}", int(b_id or 1))
+            return None, "PIN salah. Silakan coba lagi."
+
+        log_audit_action(int(tg_id), "WEB_LOGIN_SUCCESS", f"Login dashboard web oleh {disp_name} ({role_val})", int(b_id or 1))
+        return {
+            "telegram_id": int(tg_id),
+            "name": str(disp_name),
+            "role": str(role_val or "cashier").lower(),
+            "branch_id": int(b_id or 1),
+        }, None
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+def web_change_own_pin(telegram_id: int, new_pin: str, branch_id: int):
+    if not is_valid_pin_format(new_pin):
+        return False, "PIN harus terdiri dari 4–8 digit angka."
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("UPDATE users SET shift_pin = %s WHERE telegram_id = %s AND status = 'ACTIVE';", (pwd_context.hash(new_pin.strip()), telegram_id))
+        if cur.rowcount == 0:
+            return False, "Akun tidak ditemukan."
+        conn.commit()
+        log_audit_action(telegram_id, "WEB_SET_PIN", "Mengganti PIN pribadi via Dashboard Web", branch_id)
+        return True, "PIN pribadi berhasil diperbarui."
+    except Exception as e:
+        return False, f"Gagal mengubah PIN: {e}"
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+def build_role_dashboard_payload(session_info: dict, requested_branch: int = None) -> dict:
+    role = session_info["role"]
+    default_b = int(session_info["branch_id"])
+    active_b = int(requested_branch) if (role == "owner" and requested_branch) else default_b
+    brand = get_brand_name()
+    branches_list = [{"id": k, "name": v} for k, v in sorted(BRANCH_CACHE.items())] or [{"id": 1, "name": "Cabang Pusat"}, {"id": 2, "name": "Cabang Lahat"}]
+
+    conn = get_db_connection()
+    try:
+        df_sales = pd.read_sql_query(
+            "SELECT id, product_name, qty, total_revenue, total_hpp, tax, status, created_at FROM sales_transactions WHERE branch_id = %s ORDER BY id DESC LIMIT 25;",
+            conn, params=(active_b,)
+        )
+        df_sales_active = df_sales[df_sales["status"] == "ACTIVE"] if not df_sales.empty else pd.DataFrame()
+        df_exp = pd.read_sql_query(
+            "SELECT id, invoice_no, description, amount, created_at FROM expenses WHERE branch_id = %s ORDER BY id DESC LIMIT 20;",
+            conn, params=(active_b,)
+        )
+        df_prod = pd.read_sql_query(
+            "SELECT id, product_name, price, hpp, stok FROM products_enterprise WHERE branch_id = %s ORDER BY product_name;",
+            conn, params=(active_b,)
+        )
+        df_cred = pd.read_sql_query(
+            "SELECT id, customer_name, total_credit, paid_amount, due_date, status FROM credit_ledger WHERE branch_id = %s ORDER BY id DESC LIMIT 15;",
+            conn, params=(active_b,)
+        )
+        df_pay = pd.read_sql_query(
+            "SELECT id, supplier_name, total_payable, paid_amount, due_date, status FROM supplier_payables WHERE branch_id = %s ORDER BY id DESC LIMIT 15;",
+            conn, params=(active_b,)
+        )
+        df_bom = pd.read_sql_query(
+            "SELECT id, product_name, material_name, qty_per_unit FROM bom_recipes WHERE branch_id = %s ORDER BY product_name;",
+            conn, params=(active_b,)
+        )
+        df_raw = pd.read_sql_query(
+            "SELECT id, material_name, stock_qty, unit, min_stock FROM raw_materials ORDER BY material_name;",
+            conn
+        )
+        df_opname = pd.read_sql_query(
+            "SELECT id, product_name, system_qty, physical_qty, diff_qty, reason, created_at FROM stock_opname_logs WHERE branch_id = %s ORDER BY id DESC LIMIT 15;",
+            conn, params=(active_b,)
+        )
+        df_emp = pd.read_sql_query(
+            "SELECT id, name, role_title, base_salary, status FROM employees WHERE branch_id = %s AND status = 'ACTIVE' ORDER BY id;",
+            conn, params=(active_b,)
+        )
+        df_hr_rec = pd.read_sql_query(
+            "SELECT employee_id, record_type, COALESCE(SUM(amount),0) as tot_amt, COALESCE(SUM(hours_or_days),0) as tot_hrs FROM hr_records WHERE branch_id = %s GROUP BY employee_id, record_type;",
+            conn, params=(active_b,)
+        )
+        df_audit = pd.read_sql_query(
+            "SELECT id, telegram_id, action, details, created_at FROM audit_logs WHERE branch_id = %s ORDER BY id DESC LIMIT 20;",
+            conn, params=(active_b,)
+        ) if role == "owner" else pd.DataFrame()
+        df_approvals = pd.read_sql_query(
+            "SELECT id, requester_id, action_type, status, created_at FROM pending_approvals WHERE branch_id = %s ORDER BY id DESC LIMIT 15;",
+            conn, params=(active_b,)
+        ) if role in ("owner", "manager") else pd.DataFrame()
+        df_shifts = pd.read_sql_query(
+            "SELECT id, telegram_id, status, start_cash, end_cash, discrepancy, created_at FROM shifts WHERE branch_id = %s ORDER BY id DESC LIMIT 15;",
+            conn, params=(active_b,)
+        )
+    finally:
+        release_db_connection(conn)
+
+    omset = float(df_sales_active["total_revenue"].sum()) if not df_sales_active.empty else 0.0
+    hpp = float(df_sales_active["total_hpp"].sum()) if not df_sales_active.empty else 0.0
+    tax = float(df_sales_active["tax"].sum()) if not df_sales_active.empty else 0.0
+    exp_total = float(df_exp["amount"].sum()) if not df_exp.empty else 0.0
+    net_profit = (omset - hpp - tax) - exp_total
+    low_stock_count = int((df_prod["stok"] <= 5).sum()) if not df_prod.empty else 0
+    total_units_sold = int(df_sales_active["qty"].sum()) if not df_sales_active.empty else 0
+
+    payroll_rows = []
+    if not df_emp.empty:
+        for _, er in df_emp.iterrows():
+            eid = int(er["id"])
+            base = float(er["base_salary"])
+            sub = df_hr_rec[df_hr_rec["employee_id"] == eid] if not df_hr_rec.empty else pd.DataFrame()
+            kasbon = float(sub[sub["record_type"] == "KASBON"]["tot_amt"].sum()) if not sub.empty and "KASBON" in sub["record_type"].values else 0.0
+            lembur = float(sub[sub["record_type"] == "LEMBUR"]["tot_amt"].sum()) if not sub.empty and "LEMBUR" in sub["record_type"].values else 0.0
+            absen = float(sub[sub["record_type"] == "ABSEN"]["tot_hrs"].sum()) if not sub.empty and "ABSEN" in sub["record_type"].values else 0.0
+            payroll_rows.append({
+                "id": eid,
+                "name": str(er["name"]),
+                "role_title": str(er["role_title"]),
+                "base_salary": base,
+                "absen": absen,
+                "lembur": lembur,
+                "kasbon": kasbon,
+                "thp": max(base + lembur - kasbon, 0.0),
+            })
+
+    if role == "owner":
+        modules = ["overview", "inventory", "finance", "hr_ap", "audit"]
+        kpis = [
+            {"label": "Omset Aktif", "value": f"Rp {omset:,.0f}", "tone": "emerald"},
+            {"label": "Laba Bersih", "value": f"Rp {net_profit:,.0f}", "tone": "amber" if net_profit >= 0 else "rose"},
+            {"label": "Pengeluaran", "value": f"Rp {exp_total:,.0f}", "tone": "slate"},
+            {"label": "Stok Kritis (<=5)", "value": f"{low_stock_count} Item", "tone": "rose" if low_stock_count > 0 else "emerald"},
+        ]
+    elif role == "manager":
+        modules = ["overview", "inventory", "finance", "hr_ap"]
+        kpis = [
+            {"label": "Omset Cabang", "value": f"Rp {omset:,.0f}", "tone": "emerald"},
+            {"label": "Laba Kotor/Net", "value": f"Rp {net_profit:,.0f}", "tone": "amber"},
+            {"label": "Piutang Aktif", "value": f"{int((df_cred['status'] == 'UNPAID').sum()) if not df_cred.empty else 0} Akun", "tone": "slate"},
+            {"label": "Hutang Supplier", "value": f"{int((df_pay['status'] == 'UNPAID').sum()) if not df_pay.empty else 0} Tagihan", "tone": "rose"},
+        ]
+    elif role == "staff_gudang":
+        modules = ["inventory"]
+        kpis = [
+            {"label": "Total SKU Produk", "value": f"{len(df_prod)} SKU", "tone": "emerald"},
+            {"label": "Stok Kritis (<=5)", "value": f"{low_stock_count} Item", "tone": "rose" if low_stock_count > 0 else "emerald"},
+            {"label": "Jenis Bahan Baku", "value": f"{len(df_raw)} Bahan", "tone": "amber"},
+            {"label": "Opname Terbaru", "value": f"{len(df_opname)} Log", "tone": "slate"},
+        ]
+    else:
+        modules = ["cashier"]
+        kpis = [
+            {"label": "Unit Terjual", "value": f"{total_units_sold} pcs", "tone": "emerald"},
+            {"label": "Omset Tercatat", "value": f"Rp {omset:,.0f}", "tone": "amber"},
+            {"label": "Produk Tersedia", "value": f"{len(df_prod)} SKU", "tone": "slate"},
+            {"label": "Riwayat Shift", "value": f"{len(df_shifts)} Sesi", "tone": "emerald"},
+        ]
+
+    chart_labels = []
+    chart_qty = []
+    if not df_sales_active.empty:
+        grp = df_sales_active.groupby("product_name")["qty"].sum().sort_values(ascending=False).head(8)
+        chart_labels = [str(k) for k in grp.index]
+        chart_qty = [int(v) for v in grp.values]
+
+    return {
+        "brand": brand,
+        "user": {
+            "telegram_id": session_info["telegram_id"],
+            "name": session_info["name"],
+            "role": role,
+            "branch_id": active_b,
+            "branch_name": BRANCH_CACHE.get(active_b, f"Cabang {active_b}"),
+        },
+        "branches": branches_list,
+        "modules": modules,
+        "kpis": kpis,
+        "chart": {"labels": chart_labels, "qty": chart_qty},
+        "products": df_prod.to_dict(orient="records") if not df_prod.empty else [],
+        "raw_materials": df_raw.to_dict(orient="records") if not df_raw.empty else [],
+        "bom_recipes": df_bom.to_dict(orient="records") if not df_bom.empty else [],
+        "opname_logs": [
+            {**r, "created_at": str(r.get("created_at", ""))} for r in (df_opname.to_dict(orient="records") if not df_opname.empty else [])
+        ],
+        "sales": [
+            {**r, "created_at": str(r.get("created_at", ""))} for r in (df_sales.to_dict(orient="records") if not df_sales.empty else [])
+        ],
+        "expenses": [
+            {**r, "created_at": str(r.get("created_at", ""))} for r in (df_exp.to_dict(orient="records") if not df_exp.empty else [])
+        ],
+        "credits": [
+            {**r, "due_date": str(r.get("due_date", ""))} for r in (df_cred.to_dict(orient="records") if not df_cred.empty else [])
+        ],
+        "payables": [
+            {**r, "due_date": str(r.get("due_date", ""))} for r in (df_pay.to_dict(orient="records") if not df_pay.empty else [])
+        ],
+        "payroll": payroll_rows,
+        "shifts": [
+            {**r, "created_at": str(r.get("created_at", ""))} for r in (df_shifts.to_dict(orient="records") if not df_shifts.empty else [])
+        ],
+        "approvals": [
+            {**r, "created_at": str(r.get("created_at", ""))} for r in (df_approvals.to_dict(orient="records") if not df_approvals.empty else [])
+        ],
+        "audit_logs": [
+            {**r, "created_at": str(r.get("created_at", ""))} for r in (df_audit.to_dict(orient="records") if not df_audit.empty else [])
+        ],
+    }
+
+def render_enterprise_dashboard_html(brand_name: str) -> str:
+    safe_b = brand_name.replace("<", "&lt;").replace(">", "&gt;")
+    return f"""<!DOCTYPE html>
+<html lang="id" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{safe_b} — Enterprise Command Center</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <style>
+    body {{ font-family: 'Inter', sans-serif; background-color: #070b14; color: #e2e8f0; }}
+    .glass-card {{ background: rgba(15, 23, 42, 0.78); backdrop-filter: blur(14px); border: 1px solid rgba(148, 163, 184, 0.14); }}
+    .gold-border {{ border-color: rgba(245, 158, 11, 0.35); }}
+  </style>
+</head>
+<body class="min-h-screen antialiased selection:bg-amber-500/30 selection:text-amber-200">
+
+  <!-- LOGIN OVERLAY -->
+  <div id="loginScreen" class="min-h-screen flex items-center justify-center p-4 bg-[radial-gradient(circle_at_top,#1e293b_0%,#070b14_65%)]">
+    <div class="w-full max-w-md glass-card rounded-2xl p-8 shadow-2xl gold-border">
+      <div class="flex items-center gap-3 mb-6">
+        <div class="w-11 h-11 rounded-xl bg-gradient-to-br from-amber-400 to-amber-600 text-slate-950 font-extrabold flex items-center justify-center text-lg shadow-lg">
+          MX
+        </div>
+        <div>
+          <p class="text-xs uppercase tracking-widest text-amber-400 font-semibold">Enterprise Portal</p>
+          <h1 id="loginBrandTitle" class="text-xl font-bold text-white">{safe_b}</h1>
+        </div>
+      </div>
+
+      <p class="text-sm text-slate-400 mb-6">
+        Masuk menggunakan <span class="text-slate-200 font-medium">Nama</span> dan <span class="text-slate-200 font-medium">PIN</span> Anda yang terdaftar di sistem. PIN awal user/karyawan baru adalah <code class="text-amber-400">0000</code>.
+      </p>
+
+      <form id="loginForm" class="space-y-4">
+        <div>
+          <label class="block text-xs font-medium text-slate-300 mb-1.5">Nama Pengguna / Karyawan</label>
+          <input id="loginName" type="text" required placeholder="Contoh: Budi Santoso atau Owner_..."
+            class="w-full px-4 py-2.5 rounded-xl bg-slate-900/90 border border-slate-700/80 text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 transition" />
+        </div>
+        <div>
+          <label class="block text-xs font-medium text-slate-300 mb-1.5">PIN Keamanan</label>
+          <input id="loginPin" type="password" inputmode="numeric" required placeholder="Masukkan PIN (default: 0000)"
+            class="w-full px-4 py-2.5 rounded-xl bg-slate-900/90 border border-slate-700/80 text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 transition" />
+        </div>
+        <div id="loginError" class="hidden text-xs text-rose-400 bg-rose-950/50 border border-rose-800/60 rounded-xl px-3.5 py-2.5"></div>
+        <button type="submit" id="loginBtn"
+          class="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-bold text-sm shadow-lg shadow-amber-500/20 transition cursor-pointer">
+          Masuk ke Command Center
+        </button>
+      </form>
+    </div>
+  </div>
+
+  <!-- MAIN DASHBOARD -->
+  <div id="dashboardApp" class="hidden min-h-screen flex flex-col lg:flex-row">
+    <!-- SIDEBAR -->
+    <aside class="w-full lg:w-64 glass-card border-b lg:border-b-0 lg:border-r border-slate-800/80 p-5 flex flex-col justify-between">
+      <div>
+        <div class="flex items-center gap-3 pb-5 border-b border-slate-800/80">
+          <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-amber-400 to-amber-600 text-slate-950 font-extrabold flex items-center justify-center">
+            MX
+          </div>
+          <div>
+            <div id="sideBrandName" class="font-bold text-white text-sm leading-tight">{safe_b}</div>
+            <div id="sideRoleBadge" class="inline-block mt-1 text-[10px] uppercase tracking-wider font-bold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30">
+              ROLE
+            </div>
+          </div>
+        </div>
+
+        <nav id="navTabs" class="mt-5 space-y-1.5"></nav>
+      </div>
+
+      <div class="pt-5 border-t border-slate-800/80 space-y-3">
+        <div class="text-xs">
+          <div class="text-slate-400">Masuk sebagai</div>
+          <div id="sideUserName" class="font-semibold text-white truncate">-</div>
+          <div id="sideBranchLabel" class="text-slate-400 text-[11px]">-</div>
+        </div>
+        <div class="flex gap-2">
+          <button onclick="openPinModal()" class="flex-1 py-2 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 transition cursor-pointer">
+            Ganti PIN
+          </button>
+          <button onclick="logoutWeb()" class="py-2 px-3 rounded-lg bg-rose-950/60 hover:bg-rose-900/70 border border-rose-800/50 text-xs font-medium text-rose-300 transition cursor-pointer">
+            Keluar
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- CONTENT AREA -->
+    <main class="flex-1 p-5 lg:p-8 space-y-6 overflow-y-auto">
+      <header class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div>
+          <h2 id="pageHeading" class="text-2xl font-bold text-white tracking-tight">Executive Overview</h2>
+          <p id="pageSubheading" class="text-xs text-slate-400 mt-0.5">Data real-time terhubung dengan PostgreSQL & AI Agent Mexon</p>
+        </div>
+        <div class="flex items-center gap-3">
+          <select id="branchSelector" onchange="loadDashboardData()" class="hidden px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs font-medium text-white focus:outline-none focus:border-amber-400"></select>
+          <button onclick="loadDashboardData()" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-amber-300 transition cursor-pointer">
+            Refresh Data
+          </button>
+        </div>
+      </header>
+
+      <!-- KPI GRID -->
+      <section id="kpiGrid" class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4"></section>
+
+      <!-- DYNAMIC TAB PANELS -->
+      <section id="tabContent" class="space-y-6"></section>
+    </main>
+  </div>
+
+  <!-- MODAL GANTI PIN -->
+  <div id="pinModal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="w-full max-w-sm glass-card rounded-2xl p-6 gold-border">
+      <h3 class="text-base font-bold text-white mb-1">Ganti PIN Pribadi</h3>
+      <p class="text-xs text-slate-400 mb-4">Masukkan PIN baru (4–8 digit angka) untuk login web dan otorisasi shift.</p>
+      <input id="newPinInput" type="password" inputmode="numeric" maxlength="8" placeholder="Contoh: 4321"
+        class="w-full px-3.5 py-2.5 rounded-xl bg-slate-900 border border-slate-700 text-white text-sm mb-3 focus:outline-none focus:border-amber-400" />
+      <div id="pinModalMsg" class="hidden text-xs mb-3"></div>
+      <div class="flex justify-end gap-2">
+        <button onclick="closePinModal()" class="px-4 py-2 rounded-xl bg-slate-800 text-xs font-medium text-slate-300 cursor-pointer">Batal</button>
+        <button onclick="submitNewPin()" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer">Simpan PIN</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let authToken = localStorage.getItem("mexon_web_token") || "";
+    let dashData = null;
+    let currentTab = "";
+    let salesChartInstance = null;
+
+    const TAB_META = {{
+      overview: {{ label: "Ringkasan Eksekutif", title: "Executive Command Center" }},
+      inventory: {{ label: "Inventaris & BOM", title: "Inventory, Bahan Baku & Stock Opname" }},
+      finance: {{ label: "Keuangan & Piutang", title: "Keuangan, Pengeluaran & Piutang B2B" }},
+      hr_ap: {{ label: "HR Gaji & Hutang", title: "HR Payroll & Hutang Supplier" }},
+      audit: {{ label: "Audit & Forensics", title: "Audit Log, Approval & Kontrol Risiko" }},
+      cashier: {{ label: "Kasir & Shift", title: "Terminal Kasir, Stok & Riwayat Shift" }}
+    }};
+
+    function fmtRp(num) {{
+      return "Rp " + Number(num || 0).toLocaleString("id-ID", {{ maximumFractionDigits: 0 }});
+    }}
+
+    document.getElementById("loginForm").addEventListener("submit", async (e) => {{
+      e.preventDefault();
+      const errEl = document.getElementById("loginError");
+      errEl.classList.add("hidden");
+      const nameVal = document.getElementById("loginName").value.trim();
+      const pinVal = document.getElementById("loginPin").value.trim();
+
+      try {{
+        const res = await fetch("/api/web/login", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{ name: nameVal, pin: pinVal }})
+        }});
+        const json = await res.json();
+        if (!res.ok) {{
+          errEl.textContent = json.detail || "Login gagal.";
+          errEl.classList.remove("hidden");
+          return;
+        }}
+        authToken = json.token;
+        localStorage.setItem("mexon_web_token", authToken);
+        await loadDashboardData();
+      }} catch (err) {{
+        errEl.textContent = "Terjadi kesalahan koneksi ke server.";
+        errEl.classList.remove("hidden");
+      }}
+    }});
+
+    function logoutWeb() {{
+      authToken = "";
+      localStorage.removeItem("mexon_web_token");
+      document.getElementById("dashboardApp").classList.add("hidden");
+      document.getElementById("loginScreen").classList.remove("hidden");
+      document.getElementById("loginPin").value = "";
+    }}
+
+    function openPinModal() {{
+      document.getElementById("pinModalMsg").classList.add("hidden");
+      document.getElementById("newPinInput").value = "";
+      document.getElementById("pinModal").classList.remove("hidden");
+    }}
+
+    function closePinModal() {{
+      document.getElementById("pinModal").classList.add("hidden");
+    }}
+
+    async function submitNewPin() {{
+      const pin = document.getElementById("newPinInput").value.trim();
+      const msgEl = document.getElementById("pinModalMsg");
+      const res = await fetch("/api/web/change-pin", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json", "X-Web-Token": authToken }},
+        body: JSON.stringify({{ new_pin: pin }})
+      }});
+      const json = await res.json();
+      msgEl.textContent = json.message || json.detail;
+      msgEl.className = "text-xs mb-3 " + (res.ok ? "text-emerald-400" : "text-rose-400");
+      msgEl.classList.remove("hidden");
+      if (res.ok) {{
+        setTimeout(closePinModal, 900);
+      }}
+    }}
+
+    async function loadDashboardData() {{
+      if (!authToken) return;
+      const sel = document.getElementById("branchSelector");
+      const bParam = sel && sel.value ? `?branch_id=${{sel.value}}` : "";
+      const res = await fetch(`/api/web/dashboard${{bParam}}`, {{
+        headers: {{ "X-Web-Token": authToken }}
+      }});
+      if (res.status === 401) {{
+        logoutWeb();
+        return;
+      }}
+      dashData = await res.json();
+      document.getElementById("loginScreen").classList.add("hidden");
+      document.getElementById("dashboardApp").classList.remove("hidden");
+
+      document.getElementById("sideBrandName").textContent = dashData.brand;
+      document.getElementById("sideUserName").textContent = dashData.user.name;
+      document.getElementById("sideRoleBadge").textContent = dashData.user.role.toUpperCase();
+      document.getElementById("sideBranchLabel").textContent = `${{dashData.user.branch_name}} (ID: ${{dashData.user.branch_id}})`;
+
+      if (dashData.user.role === "owner" && dashData.branches.length > 0) {{
+        sel.classList.remove("hidden");
+        sel.innerHTML = dashData.branches.map(b => `<option value="${{b.id}}" ${{b.id === dashData.user.branch_id ? "selected" : ""}}>${{b.name}}</option>`).join("");
+      }} else {{
+        sel.classList.add("hidden");
+      }}
+
+      if (!dashData.modules.includes(currentTab)) {{
+        currentTab = dashData.modules[0];
+      }}
+
+      renderSidebarNav();
+      renderKpis();
+      renderActiveTab();
+    }}
+
+    function renderSidebarNav() {{
+      const nav = document.getElementById("navTabs");
+      nav.innerHTML = dashData.modules.map(m => {{
+        const active = m === currentTab;
+        const meta = TAB_META[m] || {{ label: m }};
+        return `
+          <button onclick="switchTab('${{m}}')"
+            class="w-full text-left px-3.5 py-2.5 rounded-xl text-xs font-semibold transition cursor-pointer flex items-center justify-between ${{
+              active
+                ? "bg-amber-500/15 text-amber-300 border border-amber-500/40"
+                : "text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent"
+            }}">
+            <span>${{meta.label}}</span>
+            ${{active ? '<span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>' : ''}}
+          </button>
+        `;
+      }}).join("");
+    }}
+
+    function switchTab(tabName) {{
+      currentTab = tabName;
+      renderSidebarNav();
+      renderActiveTab();
+    }}
+
+    function renderKpis() {{
+      const grid = document.getElementById("kpiGrid");
+      const toneMap = {{
+        emerald: "text-emerald-400 border-emerald-500/20",
+        amber: "text-amber-400 border-amber-500/20",
+        rose: "text-rose-400 border-rose-500/20",
+        slate: "text-sky-300 border-slate-700/60"
+      }};
+      grid.innerHTML = (dashData.kpis || []).map(k => {{
+        const cls = toneMap[k.tone] || toneMap.slate;
+        return `
+          <div class="glass-card rounded-2xl p-5 border ${{cls}}">
+            <div class="text-xs font-medium text-slate-400">${{k.label}}</div>
+            <div class="text-2xl font-extrabold mt-1.5 ${{cls.split(' ')[0]}}">${{k.value}}</div>
+          </div>
+        `;
+      }}).join("");
+    }}
+
+    function tableHtml(headers, rowsHtml) {{
+      return `
+        <div class="overflow-x-auto rounded-xl border border-slate-800/80">
+          <table class="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr class="bg-slate-900/90 text-slate-400 uppercase tracking-wider border-b border-slate-800">
+                ${{headers.map(h => `<th class="py-3 px-4 font-semibold">${{h}}</th>`).join("")}}
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-800/60 bg-slate-950/40">
+              ${{rowsHtml || `<tr><td colspan="${{headers.length}}" class="py-6 text-center text-slate-500">Belum ada data.</td></tr>`}}
+            </tbody>
+          </table>
+        </div>
+      `;
+    }}
+
+    function renderActiveTab() {{
+      const meta = TAB_META[currentTab] || {{ label: currentTab, title: currentTab }};
+      document.getElementById("pageHeading").textContent = meta.title;
+      const box = document.getElementById("tabContent");
+
+      if (currentTab === "overview") {{
+        const salesRows = (dashData.sales || []).slice(0, 8).map(s => `
+          <tr class="hover:bg-slate-800/30">
+            <td class="py-2.5 px-4 font-medium text-white">${{s.product_name}}</td>
+            <td class="py-2.5 px-4 text-slate-300">${{s.qty}} pcs</td>
+            <td class="py-2.5 px-4 text-emerald-400 font-semibold">${{fmtRp(s.total_revenue)}}</td>
+            <td class="py-2.5 px-4"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${{s.status === 'ACTIVE' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-rose-500/15 text-rose-300'}}">${{s.status}}</span></td>
+          </tr>
+        `).join("");
+
+        box.innerHTML = `
+          <div class="grid grid-cols-1 xl:grid-cols-3 gap-6">
+            <div class="xl:col-span-2 glass-card rounded-2xl p-6">
+              <h3 class="text-sm font-bold text-white mb-4">Volume Penjualan per Produk</h3>
+              <div class="h-64"><canvas id="salesBarChart"></canvas></div>
+            </div>
+            <div class="glass-card rounded-2xl p-6 space-y-3">
+              <h3 class="text-sm font-bold text-white">Ringkasan Stok Cabang</h3>
+              <div class="space-y-2 max-h-64 overflow-y-auto pr-1">
+                ${{(dashData.products || []).map(p => `
+                  <div class="flex items-center justify-between p-3 rounded-xl bg-slate-900/70 border border-slate-800/80">
+                    <div>
+                      <div class="text-xs font-semibold text-white">${{p.product_name}}</div>
+                      <div class="text-[11px] text-slate-400">${{fmtRp(p.price)}}</div>
+                    </div>
+                    <span class="text-xs font-bold px-2.5 py-1 rounded-lg ${{p.stok <= 5 ? 'bg-rose-500/15 text-rose-300' : 'bg-emerald-500/15 text-emerald-300'}}">${{p.stok}} unit</span>
+                  </div>
+                `).join("") || '<div class="text-xs text-slate-500">Belum ada produk.</div>'}}
+              </div>
+            </div>
+          </div>
+          <div class="glass-card rounded-2xl p-6">
+            <h3 class="text-sm font-bold text-white mb-4">Transaksi Penjualan Terakhir</h3>
+            ${{tableHtml(["Produk", "Qty", "Pendapatan", "Status"], salesRows)}}
+          </div>
+        `;
+        mountSalesChart();
+      }} else if (currentTab === "inventory") {{
+        const prodRows = (dashData.products || []).map(p => `
+          <tr>
+            <td class="py-2.5 px-4 font-medium text-white">${{p.product_name}}</td>
+            <td class="py-2.5 px-4 text-slate-300">${{fmtRp(p.hpp)}}</td>
+            <td class="py-2.5 px-4 text-amber-300 font-semibold">${{fmtRp(p.price)}}</td>
+            <td class="py-2.5 px-4 font-bold ${{p.stok <= 5 ? 'text-rose-400' : 'text-emerald-400'}}">${{p.stok}} unit</td>
+          </tr>
+        `).join("");
+        const rawRows = (dashData.raw_materials || []).map(m => `
+          <tr>
+            <td class="py-2.5 px-4 font-medium text-white">${{m.material_name}}</td>
+            <td class="py-2.5 px-4 text-emerald-300 font-semibold">${{Number(m.stock_qty).toLocaleString("id-ID")}} ${{m.unit}}</td>
+          </tr>
+        `).join("");
+        const bomRows = (dashData.bom_recipes || []).map(b => `
+          <tr>
+            <td class="py-2.5 px-4 font-medium text-white">${{b.product_name}}</td>
+            <td class="py-2.5 px-4 text-slate-300">${{b.material_name}}</td>
+            <td class="py-2.5 px-4 text-amber-300 font-semibold">${{b.qty_per_unit}} / unit</td>
+          </tr>
+        `).join("");
+        const opRows = (dashData.opname_logs || []).map(o => `
+          <tr>
+            <td class="py-2.5 px-4 font-medium text-white">${{o.product_name}}</td>
+            <td class="py-2.5 px-4 text-slate-400">${{o.system_qty}} → ${{o.physical_qty}}</td>
+            <td class="py-2.5 px-4 font-bold ${{o.diff_qty < 0 ? 'text-rose-400' : 'text-emerald-400'}}">${{o.diff_qty > 0 ? '+' : ''}}${{o.diff_qty}}</td>
+            <td class="py-2.5 px-4 text-slate-300">${{o.reason || '-'}}</td>
+          </tr>
+        `).join("");
+
+        box.innerHTML = `
+          <div class="glass-card rounded-2xl p-6">
+            <h3 class="text-sm font-bold text-white mb-4">Stok Produk Jadi</h3>
+            ${{tableHtml(["Produk", "HPP", "Harga Jual", "Stok"], prodRows)}}
+          </div>
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div class="glass-card rounded-2xl p-6">
+              <h3 class="text-sm font-bold text-white mb-4">Stok Bahan Baku (Raw Materials)</h3>
+              ${{tableHtml(["Bahan Baku", "Saldo"], rawRows)}}
+            </div>
+            <div class="glass-card rounded-2xl p-6">
+              <h3 class="text-sm font-bold text-white mb-4">Resep Produksi (BOM)</h3>
+              ${{tableHtml(["Produk", "Bahan", "Takaran"], bomRows)}}
+            </div>
+          </div>
+          <div class="glass-card rounded-2xl p-6">
+            <h3 class="text-sm font-bold text-white mb-4">Riwayat Stock Opname</h3>
+            ${{tableHtml(["Produk", "Sistem → Fisik", "Selisih", "Alasan"], opRows)}}
+          </div>
+        `;
+      }} else if (currentTab === "finance") {{
+        const expRows = (dashData.expenses || []).map(e => `
+          <tr>
+            <td class="py-2.5 px-4 text-slate-400">${{e.invoice_no || '-'}}</td>
+            <td class="py-2.5 px-4 font-medium text-white">${{e.description}}</td>
+            <td class="py-2.5 px-4 text-rose-400 font-semibold">${{fmtRp(e.amount)}}</td>
+          </tr>
+        `).join("");
+        const credRows = (dashData.credits || []).map(c => {{
+          const sisa = Number(c.total_credit || 0) - Number(c.paid_amount || 0);
+          return `
+            <tr>
+              <td class="py-2.5 px-4 font-medium text-white">${{c.customer_name}}</td>
+              <td class="py-2.5 px-4 text-slate-300">${{fmtRp(c.total_credit)}}</td>
+              <td class="py-2.5 px-4 text-amber-300 font-bold">${{fmtRp(sisa)}}</td>
+              <td class="py-2.5 px-4 text-slate-400">${{c.due_date || '-'}}</td>
+              <td class="py-2.5 px-4"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${{c.status === 'PAID' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-amber-500/15 text-amber-300'}}">${{c.status}}</span></td>
+            </tr>
+          `;
+        }}).join("");
+
+        box.innerHTML = `
+          <div class="glass-card rounded-2xl p-6">
+            <h3 class="text-sm font-bold text-white mb-4">Buku Piutang Pelanggan (Accounts Receivable)</h3>
+            ${{tableHtml(["Pelanggan", "Total Piutang", "Sisa Tagihan", "Jatuh Tempo", "Status"], credRows)}}
+          </div>
+          <div class="glass-card rounded-2xl p-6">
+            <h3 class="text-sm font-bold text-white mb-4">Catatan Pengeluaran Operasional</h3>
+            ${{tableHtml(["No. Nota", "Keterangan", "Nominal"], expRows)}}
+          </div>
+        `;
+      }} else if (currentTab === "hr_ap") {{
+        const payRows = (dashData.payroll || []).map(p => `
+          <tr>
+            <td class="py-2.5 px-4 font-medium text-white">#${{p.id}} ${{p.name}}</td>
+            <td class="py-2.5 px-4 text-slate-400">${{p.role_title}}</td>
+            <td class="py-2.5 px-4 text-slate-300">${{fmtRp(p.base_salary)}}</td>
+            <td class="py-2.5 px-4 text-emerald-400">+${{fmtRp(p.lembur)}}</td>
+            <td class="py-2.5 px-4 text-rose-400">-${{fmtRp(p.kasbon)}}</td>
+            <td class="py-2.5 px-4 text-amber-300 font-bold">${{fmtRp(p.thp)}}</td>
+          </tr>
+        `).join("");
+        const supRows = (dashData.payables || []).map(sp => {{
+          const sisa = Math.max(Number(sp.total_payable || 0) - Number(sp.paid_amount || 0), 0);
+          return `
+            <tr>
+              <td class="py-2.5 px-4 font-medium text-white">${{sp.supplier_name}}</td>
+              <td class="py-2.5 px-4 text-slate-300">${{fmtRp(sp.total_payable)}}</td>
+              <td class="py-2.5 px-4 text-rose-400 font-bold">${{fmtRp(sisa)}}</td>
+              <td class="py-2.5 px-4 text-slate-400">${{sp.due_date || '-'}}</td>
+              <td class="py-2.5 px-4"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${{sp.status === 'PAID' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-amber-500/15 text-amber-300'}}">${{sp.status}}</span></td>
+            </tr>
+          `;
+        }}).join("");
+
+        box.innerHTML = `
+          <div class="glass-card rounded-2xl p-6">
+            <h3 class="text-sm font-bold text-white mb-4">Rekap Gaji, Lembur & Kasbon Karyawan</h3>
+            ${{tableHtml(["Karyawan", "Jabatan", "Gaji Pokok", "Lembur", "Kasbon", "Take-Home Pay"], payRows)}}
+          </div>
+          <div class="glass-card rounded-2xl p-6">
+            <h3 class="text-sm font-bold text-white mb-4">Hutang Usaha ke Supplier (Accounts Payable)</h3>
+            ${{tableHtml(["Supplier", "Total Hutang", "Sisa Hutang", "Jatuh Tempo", "Status"], supRows)}}
+          </div>
+        `;
+      }} else if (currentTab === "audit") {{
+        const appRows = (dashData.approvals || []).map(a => `
+          <tr>
+            <td class="py-2.5 px-4 text-slate-400">#${{a.id}}</td>
+            <td class="py-2.5 px-4 font-semibold text-white">${{a.action_type}}</td>
+            <td class="py-2.5 px-4 text-slate-300">${{a.requester_id}}</td>
+            <td class="py-2.5 px-4"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${{a.status === 'APPROVED' ? 'bg-emerald-500/15 text-emerald-300' : (a.status === 'PENDING' ? 'bg-amber-500/15 text-amber-300' : 'bg-rose-500/15 text-rose-300')}}">${{a.status}}</span></td>
+          </tr>
+        `).join("");
+        const audRows = (dashData.audit_logs || []).map(l => `
+          <tr>
+            <td class="py-2.5 px-4 font-semibold text-amber-300">${{l.action}}</td>
+            <td class="py-2.5 px-4 text-slate-300">${{l.telegram_id}}</td>
+            <td class="py-2.5 px-4 text-slate-300">${{l.details}}</td>
+          </tr>
+        `).join("");
+
+        box.innerHTML = `
+          <div class="glass-card rounded-2xl p-6">
+            <h3 class="text-sm font-bold text-white mb-4">Riwayat & Status Approval</h3>
+            ${{tableHtml(["ID", "Aksi", "Pemohon", "Status"], appRows)}}
+          </div>
+          <div class="glass-card rounded-2xl p-6">
+            <h3 class="text-sm font-bold text-white mb-4">Jejak Aktivitas Audit (Audit Trail)</h3>
+            ${{tableHtml(["Aksi", "Aktor ID", "Detail"], audRows)}}
+          </div>
+        `;
+      }} else if (currentTab === "cashier") {{
+        const shiftRows = (dashData.shifts || []).map(sh => `
+          <tr>
+            <td class="py-2.5 px-4 text-slate-400">#${{sh.id}}</td>
+            <td class="py-2.5 px-4"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${{sh.status === 'OPEN' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-slate-700 text-slate-300'}}">${{sh.status}}</span></td>
+            <td class="py-2.5 px-4 text-slate-300">${{fmtRp(sh.start_cash)}}</td>
+            <td class="py-2.5 px-4 text-white font-semibold">${{fmtRp(sh.end_cash)}}</td>
+            <td class="py-2.5 px-4 font-bold ${{Number(sh.discrepancy || 0) === 0 ? 'text-emerald-400' : 'text-rose-400'}}">${{fmtRp(sh.discrepancy)}}</td>
+          </tr>
+        `).join("");
+        const salesRows = (dashData.sales || []).slice(0, 12).map(s => `
+          <tr>
+            <td class="py-2.5 px-4 font-medium text-white">${{s.product_name}}</td>
+            <td class="py-2.5 px-4 text-slate-300">${{s.qty}} pcs</td>
+            <td class="py-2.5 px-4 text-emerald-400 font-semibold">${{fmtRp(s.total_revenue)}}</td>
+            <td class="py-2.5 px-4 text-slate-400">${{s.status}}</td>
+          </tr>
+        `).join("");
+
+        box.innerHTML = `
+          <div class="glass-card rounded-2xl p-6">
+            <h3 class="text-sm font-bold text-white mb-4">Rekonsiliasi & Riwayat Shift Kasir</h3>
+            ${{tableHtml(["Shift", "Status", "Kas Awal", "Kas Akhir", "Selisih"], shiftRows)}}
+          </div>
+          <div class="glass-card rounded-2xl p-6">
+            <h3 class="text-sm font-bold text-white mb-4">Transaksi Kasir Terakhir</h3>
+            ${{tableHtml(["Produk", "Qty", "Total", "Status"], salesRows)}}
+          </div>
+        `;
+      }}
+    }}
+
+    function mountSalesChart() {{
+      const ctx = document.getElementById("salesBarChart");
+      if (!ctx) return;
+      if (salesChartInstance) {{
+        salesChartInstance.destroy();
+      }}
+      salesChartInstance = new Chart(ctx, {{
+        type: "bar",
+        data: {{
+          labels: dashData.chart.labels || [],
+          datasets: [{{
+            label: "Unit Terjual",
+            data: dashData.chart.qty || [],
+            backgroundColor: "rgba(245, 158, 11, 0.75)",
+            borderColor: "rgba(251, 191, 36, 1)",
+            borderWidth: 1,
+            borderRadius: 8
+          }}]
+        }},
+        options: {{
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: {{ legend: {{ display: false }} }},
+          scales: {{
+            x: {{ ticks: {{ color: "#94a3b8" }}, grid: {{ display: false }} }},
+            y: {{ ticks: {{ color: "#94a3b8" }}, grid: {{ color: "rgba(148, 163, 184, 0.1)" }} }}
+          }}
+        }}
+      }});
+    }}
+
+    if (authToken) {{
+      loadDashboardData();
+    }}
+  </script>
+</body>
+</html>
+"""
+
+# --- 14. FASTAPI ERP, POS, QRIS, WEB DASHBOARD & TELEGRAM WEBHOOK BRIDGE ---
 @asynccontextmanager
 async def fastapi_lifespan(app: FastAPI):
     if WEBHOOK_URL and telegram_app:
@@ -2523,11 +3381,46 @@ async def fastapi_lifespan(app: FastAPI):
         await telegram_app.stop()
         await telegram_app.shutdown()
 
-app_api = FastAPI(title="AI Agent Mexon Enterprise API Bridge", version="18.0", lifespan=fastapi_lifespan)
+app_api = FastAPI(title="AI Agent Mexon Enterprise API Bridge", version="19.0", lifespan=fastapi_lifespan)
 
 @app_api.get("/health")
 async def health_check():
     return {"status": "ok", "brand": get_brand_name(), "uptime_sec": int(time.time() - APP_START_TIME), "offline_queue": get_offline_queue_count()}
+
+@app_api.get("/dashboard", response_class=HTMLResponse)
+async def serve_enterprise_dashboard():
+    return HTMLResponse(content=render_enterprise_dashboard_html(get_brand_name()))
+
+@app_api.post("/api/web/login")
+async def web_login_endpoint(request: Request):
+    body = await request.json()
+    name_val = str(body.get("name") or "").strip()
+    pin_val = str(body.get("pin") or "").strip()
+    user_info, err_msg = await asyncio.to_thread(authenticate_web_user, name_val, pin_val)
+    if err_msg or not user_info:
+        raise HTTPException(status_code=401, detail=err_msg or "Login gagal.")
+    token = _create_web_session(user_info)
+    return {"token": token, "user": user_info}
+
+@app_api.get("/api/web/dashboard")
+async def web_dashboard_data(branch_id: int = None, x_web_token: str = Header(None)):
+    sess = _get_web_session(x_web_token or "")
+    if not sess:
+        raise HTTPException(status_code=401, detail="Sesi login berakhir atau tidak valid.")
+    payload = await asyncio.to_thread(build_role_dashboard_payload, sess, branch_id)
+    return JSONResponse(content=payload)
+
+@app_api.post("/api/web/change-pin")
+async def web_change_pin_endpoint(request: Request, x_web_token: str = Header(None)):
+    sess = _get_web_session(x_web_token or "")
+    if not sess:
+        raise HTTPException(status_code=401, detail="Sesi login berakhir atau tidak valid.")
+    body = await request.json()
+    new_pin = str(body.get("new_pin") or "").strip()
+    ok, msg = await asyncio.to_thread(web_change_own_pin, sess["telegram_id"], new_pin, sess["branch_id"])
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    return {"status": "ok", "message": msg}
 
 @app_api.post("/telegram-webhook")
 async def telegram_webhook_endpoint(request: Request, x_telegram_bot_api_secret_token: str = Header(None)):
@@ -2658,7 +3551,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("👑 Master Konsolidasi", callback_data="menu_master")]
         ]
         access_info = (
-            f"👑 **OWNER FULL ACCESS (v18.0 White-Label):**\n"
+            f"👑 **OWNER FULL ACCESS (v19.0 White-Label):**\n"
+            f"• Web Dashboard: `/dashboard` (Login Nama + PIN awal `{DEFAULT_INITIAL_PIN}`)\n"
             f"• PIN Awal User/Karyawan Baru: `{DEFAULT_INITIAL_PIN}` | Ganti sendiri: `set pin [pin_baru]`\n"
             f"• Reset PIN: `reset pin [Role/ID] [PIN]`\n"
             f"• `simulasi ...` | `set brand [Nama]` | `checkout qris` | `wa tagih ...`\n"
@@ -2681,7 +3575,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         access_info = f"🛒 **KASIR ACCESS:** Keranjang & `checkout` / `checkout qris`, Loyalty, Shift PIN + Share Location, Foto Laci (caption `laci`), Retur & Pengajuan Void. Ganti PIN: `set pin [pin_baru]`."
 
     await update.message.reply_text(
-        f"🤖 **{brand} (v18.0 Ultimate Enterprise)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\n{access_info}\n\nPilih menu atau ketik perintah bebas:",
+        f"🤖 **{brand} (v19.0 Ultimate Enterprise)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\n{access_info}\n\nPilih menu atau ketik perintah bebas:",
         reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown"
     )
 
@@ -3453,7 +4347,7 @@ def main():
         run_fastapi_server()
     else:
         threading.Thread(target=run_fastapi_server, daemon=True).start()
-        logger.info(f"✅ {get_brand_name()} v18.0 Berjalan (Polling + FastAPI)!")
+        logger.info(f"✅ {get_brand_name()} v19.0 Berjalan (Polling + FastAPI)!")
         telegram_app.run_polling()
 
 if __name__ == "__main__":
