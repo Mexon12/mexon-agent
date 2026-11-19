@@ -502,7 +502,7 @@ def db_get_dead_stock_bundling(branch_id: int):
     except Exception as e:
         return f"❌ Gagal membuat rekomendasi bundling: {e}"
 
-# --- 8C. NEW: TEXT-TO-SQL DATA ANALYST (READ-ONLY) ---
+# --- 8C. NEW: TEXT-TO-SQL DATA ANALYST (READ-ONLY, POSTGRES ILIKE SAFE) ---
 def ask_ai_text_to_sql(user_query: str, branch_id: int):
     schema = """
     Tables (PostgreSQL):
@@ -516,7 +516,10 @@ def ask_ai_text_to_sql(user_query: str, branch_id: int):
     """
     prompt = f"""
     Ubah pertanyaan bisnis ini menjadi 1 query PostgreSQL SELECT yang aman dan valid (read-only).
-    Default branch_id jika tidak disebut: {branch_id}.
+    ATURAN PENTING:
+    - Cabang Pusat = branch_id = 1, Cabang Lahat = branch_id = 2. Selalu filter pakai branch_id jika cabang disebut.
+    - Jika memfilter teks (seperti nama produk/cabang), WAJIB gunakan ILIKE (bukan =).
+    - Default branch_id jika tidak disebut: {branch_id}.
     {schema}
     Pertanyaan: "{user_query}"
     Balas HANYA query SQL mentah tanpa markdown atau penjelasan.
@@ -1693,7 +1696,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         photo_file = await update.message.photo[-1].get_file()
         photo_bytes = await photo_file.download_as_bytearray()
         prompt = 'Analisis gambar nota ini. Balas HANYA JSON valid: {"invoice_no": "nomor", "description": "nama toko", "amount": angka_total, "items": [{"name": "nama barang", "qty": 1, "unit_price": 10000}]}'
-        res = await asyncio.to_thread(call_gemini_ai, prompt, "gemini-2.5-flash-lite", bytes(photo_bytes))
+        res = await asyncio.to_thread(call_gemini_ai, prompt, "gemini-3.5-flash-lite", bytes(photo_bytes))
         match = re.search(r'```(?:json)?(.*?)```', res.text, re.DOTALL)
         data = json.loads(match.group(1).strip() if match else res.text.strip())
         msg = db_process_ocr_expense(user_id, branch_id, str(data.get("invoice_no", "-")), data.get("description", "Nota"), float(data.get("amount", 0)), data.get("items", []))
@@ -1960,7 +1963,7 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         msg, chart_path = await asyncio.to_thread(db_get_sales_analytics, target_b_id)
         if chart_path and os.path.exists(chart_path):
             with open(chart_path, 'rb') as photo:
-                await update.message.reply_photo(photo=photo, caption=msg[:1024], parse_mode="Markdown")  # FIXED: update.message
+                await update.message.reply_photo(photo=photo, caption=msg[:1024], parse_mode="Markdown")
             os.remove(chart_path)
         else:
             await update.message.reply_text(msg[:4000])
@@ -1979,7 +1982,8 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         res = await asyncio.to_thread(call_gemini_ai, f"Kamu adalah AZ.KO CFO Enterprise. Riwayat:\n{get_memory_context(user_id)}\nUser: {full_text}\nJawab ringkas & profesional.")
         add_to_memory(user_id, "AI", res.text)
         await update.message.reply_text(res.text[:4000])
-    except Exception:
+    except Exception as e:
+        logger.error(f"GEMINI API ERROR: {e}")
         await update.message.reply_text("Ketik /start untuk membuka menu utama.")
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1992,7 +1996,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         voice_file = await update.message.voice.get_file()
         voice_bytes = await voice_file.download_as_bytearray()
-        res = await asyncio.to_thread(call_gemini_ai, "Transkrip audio perintah bisnis ini ke Bahasa Indonesia secara akurat.", "gemini-2.5-flash-lite", None, bytes(voice_bytes))
+        res = await asyncio.to_thread(call_gemini_ai, "Transkrip audio perintah bisnis ini ke Bahasa Indonesia secara akurat.", "gemini-3.5-flash-lite", None, bytes(voice_bytes))
         transcribed = res.text.strip()
         await update.message.reply_text(f"📝 *Transkrip*: \"{transcribed[:1024]}\"", parse_mode="Markdown")
         await process_text_command(update, context, transcribed)
