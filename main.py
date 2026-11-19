@@ -738,8 +738,8 @@ def get_system_health_report() -> str:
         f"• Status Database PostgreSQL: {db_status}\n"
         f"• Antrean Offline SQLite: `{offline_q} pending`\n"
         f"• Jembatan WhatsApp: {wa_status}\n"
-        f"• Dynamic QRIS Gateway: `🟢 Aktif ({QRIS_MERCHANT_ID})`\n"
-        f"• Uptime Server: `{uptime_min} menit`\n"
+        f"• Dynamic QRIS Gateway: `🟢 Aktif ({QRIS_MERCHANT_ID})`" +
+        f"\n• Uptime Server: `{uptime_min} menit`\n"
         f"• Mode Telegram: `{'Webhook (Secret Verified)' if WEBHOOK_URL else 'Polling'}`\n"
         f"• Security Mode: `Strict Whitelist & RBAC Hardened (v16.0)`\n"
         f"• Cache Cabang: `{len(BRANCH_CACHE)} cabang termuat`"
