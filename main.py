@@ -1847,6 +1847,55 @@ def db_get_audit_and_approvals(branch_id: int) -> str:
             res += f"  • `{r['action']}` oleh `{r['telegram_id']}`: {str(r['details'])[:60]}\n"
     return res
 
+def _map_job_to_role(job_title: str) -> str:
+    jt = (job_title or "").strip().lower()
+    if "owner" in jt or "pemilik" in jt or "direktur" in jt:
+        return "owner"
+    if "manager" in jt or "manajer" in jt or "spv" in jt or "supervisor" in jt:
+        return "manager"
+    if "gudang" in jt or "warehouse" in jt or "logistik" in jt or "bom" in jt:
+        return "staff_gudang"
+    return "cashier"
+
+def db_list_active_users() -> str:
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("""
+            SELECT telegram_id, COALESCE(NULLIF(TRIM(display_name), ''), 'User_' || telegram_id::text), role, branch_id, status
+            FROM users
+            WHERE status = 'ACTIVE'
+            ORDER BY role ASC, telegram_id ASC;
+        """)
+        u_rows = cur.fetchall()
+        cur.execute("""
+            SELECT id, name, role_title, branch_id, status
+            FROM employees
+            WHERE status = 'ACTIVE'
+            ORDER BY id ASC;
+        """)
+        e_rows = cur.fetchall()
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+    out = f"👥 **DAFTAR AKUN AKTIF ({get_brand_name().upper()})**\n\n*Akun Sistem / Telegram:*\n"
+    if not u_rows:
+        out += "  • Belum ada akun aktif di tabel users.\n"
+    else:
+        for tid, dname, rval, bid, st in u_rows:
+            bname = BRANCH_CACHE.get(int(bid or 1), f"Cabang {bid}")
+            out += f"  • **{dname}** (`ID: {tid}`) — Role: `{str(rval).upper()}` | {bname} | `{st}`\n"
+
+    out += "\n*Data Karyawan (HR):*\n"
+    if not e_rows:
+        out += "  • Belum ada karyawan aktif di tabel employees.\n"
+    else:
+        for eid, ename, etitle, ebid, est in e_rows:
+            bname = BRANCH_CACHE.get(int(ebid or 1), f"Cabang {ebid}")
+            out += f"  • **#{eid} {ename}** — Jabatan: `{etitle}` | {bname} | `{est}`\n"
+    return out
+
 # --- 11. KONTROL AKSES & RBAC (STRICT WHITELIST + DEFAULT PIN 0000) ---
 def get_user_context(telegram_id):
     conn = get_db_connection()
@@ -2511,9 +2560,10 @@ def db_process_ocr_expense(telegram_id: int, branch_id: int, invoice_no: str, de
         cur.close()
         release_db_connection(conn)
 
-# --- 13B. ENTERPRISE WEB DASHBOARD (NAME + PIN AUTH, ROLE-BASED VIEWS, LIVE ACTIONS & CONFIRM MODALS) ---
+# --- 13B. ENTERPRISE WEB DASHBOARD (NAME + PIN AUTH, ROLE-BASED VIEWS, CHAT AI, LIVE ACTIONS & CONFIRM MODALS) ---
 WEB_SESSIONS = {}  # token -> {"telegram_id": int, "name": str, "role": str, "branch_id": int, "expires_at": float}
 WEB_SESSION_TTL = 60 * 60 * 12  # 12 jam
+WEB_CHAT_HISTORY = {}
 
 def _create_web_session(user_row: dict) -> str:
     token = secrets.token_urlsafe(32)
@@ -2536,16 +2586,6 @@ def _get_web_session(token: str):
         WEB_SESSIONS.pop(token, None)
         return None
     return sess
-
-def _map_job_to_role(job_title: str) -> str:
-    jt = (job_title or "").strip().lower()
-    if "owner" in jt or "pemilik" in jt or "direktur" in jt:
-        return "owner"
-    if "manager" in jt or "manajer" in jt or "spv" in jt or "supervisor" in jt:
-        return "manager"
-    if "gudang" in jt or "warehouse" in jt or "logistik" in jt or "bom" in jt:
-        return "staff_gudang"
-    return "cashier"
 
 def authenticate_web_user(name_input: str, pin_input: str):
     clean_name = (name_input or "").strip()
@@ -2649,6 +2689,54 @@ def web_change_own_pin(telegram_id: int, new_pin: str, branch_id: int):
         cur.close()
         release_db_connection(conn)
 
+def _append_web_chat(key: str, sender: str, text: str):
+    if key not in WEB_CHAT_HISTORY:
+        WEB_CHAT_HISTORY[key] = []
+    WEB_CHAT_HISTORY[key].append({
+        "sender": sender,
+        "text": text,
+        "time": datetime.now().strftime("%H:%M")
+    })
+    WEB_CHAT_HISTORY[key] = WEB_CHAT_HISTORY[key][-30:]
+
+def _run_web_ai_reply(uid: int, role: str, b_id: int, prompt_text: str) -> str:
+    add_to_memory(uid, "WebUser", prompt_text)
+    low = prompt_text.strip().lower()
+    if low in ("list user", "daftar akun", "list akun"):
+        if role != "owner":
+            return "⛔ Daftar akun aktif hanya tersedia untuk Owner."
+        return db_list_active_users()
+    if low in ("cek stok", "stok"):
+        return db_get_branch_stock_report(b_id)
+    if low.startswith("simulasi ") or low.startswith("what if ") or low.startswith("what-if "):
+        if role not in ("owner", "manager"):
+            return "⛔ Simulasi What-If khusus Owner/Manager."
+        return run_ai_what_if_simulator(prompt_text, b_id)
+    nlu = parse_intent_with_ai(prompt_text)
+    intent = nlu.get("intent", "OTHER")
+    if intent == "CHECK_STOCK":
+        return db_get_branch_stock_report(b_id)
+    if intent == "FORECAST" and role != "cashier":
+        return db_get_stock_forecasting(b_id)
+    if intent == "DEAD_STOCK" and role in ("owner", "manager"):
+        return db_get_dead_stock_bundling(b_id)
+    if intent == "TAX_REPORT" and role in ("owner", "manager"):
+        return db_get_tax_compliance_report(b_id)
+    if intent == "STOCK_BALANCING" and role in ("owner", "manager", "staff_gudang"):
+        return db_get_stock_balancing_recommendation()
+    if intent == "TEXT_TO_SQL" and role in ("owner", "manager"):
+        return ask_ai_text_to_sql(prompt_text, b_id, role)
+    if role in ("owner", "manager") and (intent == "CONSULTANT" or any(w in low for w in ["saran", "strategi", "evaluasi", "bagaimana", "pendapat", "konsul", "laba", "omset"])):
+        reply = ask_ai_strategic_consultant(prompt_text, b_id, uid)
+        add_to_memory(uid, "WebAI", reply)
+        return reply
+    res = call_gemini_ai(
+        f"Kamu adalah asisten {get_brand_name()} (Role user: {role}, Cabang ID: {b_id}). Riwayat:\n{get_memory_context(uid)}\nPesan user: {prompt_text}\nJawab ringkas, jelas, dan membantu dalam Bahasa Indonesia."
+    )
+    ans = (res.text or "").strip()
+    add_to_memory(uid, "WebAI", ans)
+    return ans
+
 def build_role_dashboard_payload(session_info: dict, requested_branch: int = None) -> dict:
     role = session_info["role"]
     default_b = int(session_info["branch_id"])
@@ -2711,6 +2799,10 @@ def build_role_dashboard_payload(session_info: dict, requested_branch: int = Non
             "SELECT id, telegram_id, status, start_cash, end_cash, discrepancy, created_at FROM shifts WHERE branch_id = %s ORDER BY id DESC LIMIT 15;",
             conn, params=(active_b,)
         )
+        df_users = pd.read_sql_query(
+            "SELECT telegram_id, COALESCE(NULLIF(TRIM(display_name), ''), 'User_' || telegram_id::text) as display_name, role, branch_id, status FROM users WHERE status = 'ACTIVE' ORDER BY role ASC, telegram_id ASC;",
+            conn
+        ) if role == "owner" else pd.DataFrame()
     finally:
         release_db_connection(conn)
 
@@ -2743,7 +2835,7 @@ def build_role_dashboard_payload(session_info: dict, requested_branch: int = Non
             })
 
     if role == "owner":
-        modules = ["overview", "inventory", "finance", "hr_ap", "audit"]
+        modules = ["overview", "chat", "inventory", "finance", "hr_ap", "audit"]
         kpis = [
             {"label": "Omset Aktif", "value": f"Rp {omset:,.0f}", "tone": "emerald"},
             {"label": "Laba Bersih", "value": f"Rp {net_profit:,.0f}", "tone": "amber" if net_profit >= 0 else "rose"},
@@ -2751,7 +2843,7 @@ def build_role_dashboard_payload(session_info: dict, requested_branch: int = Non
             {"label": "Stok Kritis (<=5)", "value": f"{low_stock_count} Item", "tone": "rose" if low_stock_count > 0 else "emerald"},
         ]
     elif role == "manager":
-        modules = ["overview", "inventory", "finance", "hr_ap"]
+        modules = ["overview", "chat", "inventory", "finance", "hr_ap"]
         kpis = [
             {"label": "Omset Cabang", "value": f"Rp {omset:,.0f}", "tone": "emerald"},
             {"label": "Laba Kotor/Net", "value": f"Rp {net_profit:,.0f}", "tone": "amber"},
@@ -2759,7 +2851,7 @@ def build_role_dashboard_payload(session_info: dict, requested_branch: int = Non
             {"label": "Hutang Supplier", "value": f"{int((df_pay['status'] == 'UNPAID').sum()) if not df_pay.empty else 0} Tagihan", "tone": "rose"},
         ]
     elif role == "staff_gudang":
-        modules = ["inventory"]
+        modules = ["inventory", "chat"]
         kpis = [
             {"label": "Total SKU Produk", "value": f"{len(df_prod)} SKU", "tone": "emerald"},
             {"label": "Stok Kritis (<=5)", "value": f"{low_stock_count} Item", "tone": "rose" if low_stock_count > 0 else "emerald"},
@@ -2767,7 +2859,7 @@ def build_role_dashboard_payload(session_info: dict, requested_branch: int = Non
             {"label": "Opname Terbaru", "value": f"{len(df_opname)} Log", "tone": "slate"},
         ]
     else:
-        modules = ["cashier"]
+        modules = ["cashier", "chat"]
         kpis = [
             {"label": "Unit Terjual", "value": f"{total_units_sold} pcs", "tone": "emerald"},
             {"label": "Omset Tercatat", "value": f"Rp {omset:,.0f}", "tone": "amber"},
@@ -2823,6 +2915,13 @@ def build_role_dashboard_payload(session_info: dict, requested_branch: int = Non
         "audit_logs": [
             {**r, "created_at": str(r.get("created_at", ""))} for r in (df_audit.to_dict(orient="records") if not df_audit.empty else [])
         ],
+        "active_users": [
+            {
+                **r,
+                "branch_name": BRANCH_CACHE.get(int(r.get("branch_id") or 1), f"Cabang {r.get('branch_id') or 1}")
+            }
+            for r in (df_users.to_dict(orient="records") if not df_users.empty else [])
+        ],
     }
 
 def render_enterprise_dashboard_html(brand_name: str) -> str:
@@ -2866,7 +2965,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
       <form id="loginForm" class="space-y-4">
         <div>
           <label class="block text-xs font-medium text-slate-300 mb-1.5">Nama Pengguna / Karyawan</label>
-          <input id="loginName" type="text" required placeholder="Contoh: Andi atau Owner_..."
+          <input id="loginName" type="text" required placeholder="Contoh: Owner_... atau Andi"
             class="w-full px-4 py-2.5 rounded-xl bg-slate-900/90 border border-slate-700/80 text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 transition" />
         </div>
         <div>
@@ -2980,6 +3079,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
 
     const TAB_META = {{
       overview: {{ label: "Ringkasan Eksekutif", title: "Executive Command Center" }},
+      chat: {{ label: "Chat AI Agent", title: "AI Agent Chat & Konsultasi Web" }},
       inventory: {{ label: "Inventaris & BOM", title: "Inventory, Bahan Baku & Stock Opname" }},
       finance: {{ label: "Keuangan & Piutang", title: "Keuangan, Pengeluaran & Piutang B2B" }},
       hr_ap: {{ label: "HR Gaji & Hutang", title: "HR Payroll & Hutang Supplier" }},
@@ -3193,6 +3293,24 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
           </div>
         `;
         mountSalesChart();
+      }} else if (currentTab === "chat") {{
+        box.innerHTML = `
+          <div class="glass-card rounded-2xl p-6 space-y-4">
+            <div class="flex items-center justify-between">
+              <h3 class="text-sm font-bold text-white">Chat Langsung dengan AI Agent (${{dashData.brand}})</h3>
+              <span class="text-[11px] text-slate-400">Role: ${{dashData.user.role.toUpperCase()}}</span>
+            </div>
+            <div id="webChatMessages" class="h-80 overflow-y-auto p-4 rounded-xl bg-slate-950/60 border border-slate-800 space-y-3 text-xs">
+              <div class="text-slate-400">Memuat riwayat chat...</div>
+            </div>
+            <form onsubmit="requestConfirmChatSend(event)" class="flex gap-2">
+              <input id="webChatInput" required placeholder="Tanya strategi, simulasi, cek stok, atau ketik 'list user'..."
+                class="flex-1 px-4 py-2.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-amber-400" />
+              <button type="submit" class="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer">Kirim Chat</button>
+            </form>
+          </div>
+        `;
+        loadWebChatHistory();
       }} else if (currentTab === "inventory") {{
         const prodRows = (dashData.products || []).map(p => `
           <tr>
@@ -3325,18 +3443,6 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
               <button type="submit" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer">Simpan Piutang</button>
             </form>
           </div>
-          <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <form onsubmit="requestConfirmAction(event, 'ai_consult', 'Konfirmasi Konsultasi AI', 'Kirim pertanyaan strategi/evaluasi ini ke AI CFO?')" class="glass-card rounded-2xl p-5 space-y-3">
-              <h3 class="text-sm font-bold text-white">AI Strategic & CFO Consultant</h3>
-              <input name="question" required placeholder="Tanya strategi margin, arus kas, atau evaluasi cabang..." class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
-              <button type="submit" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 text-xs font-bold cursor-pointer">Minta Analisis AI</button>
-            </form>
-            <form onsubmit="requestConfirmAction(event, 'ai_what_if', 'Konfirmasi Simulasi What-If', 'Jalankan simulasi skenario bisnis ini berdasarkan data cabang?')" class="glass-card rounded-2xl p-5 space-y-3">
-              <h3 class="text-sm font-bold text-white">AI What-If Business Simulator</h3>
-              <input name="scenario" required placeholder="Contoh: Jika harga naik 10% atau buka cabang baru..." class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
-              <button type="submit" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 text-xs font-bold cursor-pointer">Jalankan Simulasi</button>
-            </form>
-          </div>
           <div class="glass-card rounded-2xl p-6">
             <h3 class="text-sm font-bold text-white mb-4">Buku Piutang Pelanggan (Accounts Receivable)</h3>
             ${{tableHtml(["Pelanggan", "Total Piutang", "Sisa Tagihan", "Jatuh Tempo", "Status"], credRows)}}
@@ -3415,9 +3521,22 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
             <td class="py-2.5 px-4 text-slate-300">${{l.details}}</td>
           </tr>
         `).join("");
+        const userRows = (dashData.active_users || []).map(u => `
+          <tr>
+            <td class="py-2.5 px-4 font-semibold text-white">${{u.display_name}}</td>
+            <td class="py-2.5 px-4 text-slate-400">${{u.telegram_id}}</td>
+            <td class="py-2.5 px-4 text-amber-300 font-bold">${{String(u.role || '').toUpperCase()}}</td>
+            <td class="py-2.5 px-4 text-slate-300">${{u.branch_name}}</td>
+            <td class="py-2.5 px-4 text-emerald-400">${{u.status}}</td>
+          </tr>
+        `).join("");
 
         box.innerHTML = `
           <div id="webActionBanner" class="hidden p-3.5 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-xs text-emerald-200 whitespace-pre-line"></div>
+          <div class="glass-card rounded-2xl p-6">
+            <h3 class="text-sm font-bold text-white mb-4">Daftar Akun Aktif (Owner)</h3>
+            ${{tableHtml(["Nama", "ID", "Role", "Cabang", "Status"], userRows)}}
+          </div>
           <div class="glass-card rounded-2xl p-6">
             <h3 class="text-sm font-bold text-white mb-4">Riwayat & Status Approval</h3>
             ${{tableHtml(["ID", "Aksi", "Pemohon", "Status", "Aksi Owner"], appRows)}}
@@ -3511,6 +3630,67 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         "Konfirmasi Ganti PIN",
         "PIN pribadi Anda akan diganti dan langsung dipakai untuk login web & shift. Lanjutkan?",
         async () => {{ await submitNewPin(); }}
+      );
+    }}
+
+    function renderChatBubbles(items) {{
+      const box = document.getElementById("webChatMessages");
+      if (!box) return;
+      if (!items || items.length === 0) {{
+        box.innerHTML = `<div class="text-slate-500">Mulai percakapan dengan AI Agent di bawah ini.</div>`;
+        return;
+      }}
+      box.innerHTML = items.map(m => {{
+        const isUser = m.sender === "user";
+        return `
+          <div class="flex ${{isUser ? 'justify-end' : 'justify-start'}}">
+            <div class="max-w-[82%] px-3.5 py-2.5 rounded-2xl whitespace-pre-line ${{isUser ? 'bg-amber-500/20 border border-amber-400/40 text-amber-100' : 'bg-slate-900 border border-slate-700/80 text-slate-200'}}">
+              <div class="text-[10px] opacity-60 mb-1">${{isUser ? 'Anda' : 'AI Agent'}} • ${{m.time || ''}}</div>
+              <div>${{m.text}}</div>
+            </div>
+          </div>
+        `;
+      }}).join("");
+      box.scrollTop = box.scrollHeight;
+    }}
+
+    async function loadWebChatHistory() {{
+      const sel = document.getElementById("branchSelector");
+      const bParam = sel && sel.value ? `?branch_id=${{sel.value}}` : "";
+      const res = await fetch(`/api/web/chat/history${{bParam}}`, {{
+        headers: {{ "X-Web-Token": authToken }}
+      }});
+      if (res.ok) {{
+        const j = await res.json();
+        renderChatBubbles(j.history || []);
+      }}
+    }}
+
+    function requestConfirmChatSend(ev) {{
+      ev.preventDefault();
+      const inp = document.getElementById("webChatInput");
+      const msg = (inp ? inp.value : "").trim();
+      if (!msg) return;
+      openConfirmModal(
+        "Konfirmasi Kirim Pesan AI",
+        "Kirim pesan ini ke AI Agent Mexon?",
+        async () => {{
+          const sel = document.getElementById("branchSelector");
+          const payload = {{ message: msg }};
+          if (sel && sel.value) payload.branch_id = Number(sel.value);
+          const res = await fetch("/api/web/chat", {{
+            method: "POST",
+            headers: {{ "Content-Type": "application/json", "X-Web-Token": authToken }},
+            body: JSON.stringify(payload)
+          }});
+          const j = await res.json();
+          if (res.ok) {{
+            inp.value = "";
+            renderChatBubbles(j.history || []);
+          }} else {{
+            renderChatBubbles([...(j.history || []), {{ sender: "ai", text: j.detail || "Gagal mengirim chat.", time: "" }}]);
+          }}
+        }}
       );
     }}
 
@@ -3658,6 +3838,36 @@ async def web_change_pin_endpoint(request: Request, x_web_token: str = Header(No
         raise HTTPException(status_code=400, detail=msg)
     return {"status": "ok", "message": msg}
 
+@app_api.post("/api/web/chat")
+async def web_chat_endpoint(request: Request, x_web_token: str = Header(None)):
+    sess = _get_web_session(x_web_token or "")
+    if not sess:
+        raise HTTPException(status_code=401, detail="Sesi login berakhir atau tidak valid.")
+    body = await request.json()
+    msg = str(body.get("message") or "").strip()
+    if not msg:
+        raise HTTPException(status_code=400, detail="Pesan chat tidak boleh kosong.")
+    uid = int(sess["telegram_id"])
+    role = sess["role"]
+    b_id = int(body.get("branch_id") or sess["branch_id"]) if role == "owner" else int(sess["branch_id"])
+    chat_key = f"{uid}:{b_id}"
+    _append_web_chat(chat_key, "user", msg)
+    try:
+        ai_reply = await asyncio.to_thread(_run_web_ai_reply, uid, role, b_id, msg)
+    except Exception as e:
+        ai_reply = f"❌ Gagal memproses chat AI: {e}"
+    _append_web_chat(chat_key, "ai", ai_reply)
+    return {"status": "ok", "reply": ai_reply, "history": WEB_CHAT_HISTORY.get(chat_key, [])}
+
+@app_api.get("/api/web/chat/history")
+async def web_chat_history_endpoint(branch_id: int = None, x_web_token: str = Header(None)):
+    sess = _get_web_session(x_web_token or "")
+    if not sess:
+        raise HTTPException(status_code=401, detail="Sesi login berakhir atau tidak valid.")
+    uid = int(sess["telegram_id"])
+    b_id = int(branch_id) if (sess["role"] == "owner" and branch_id) else int(sess["branch_id"])
+    return {"history": WEB_CHAT_HISTORY.get(f"{uid}:{b_id}", [])}
+
 @app_api.post("/api/web/action")
 async def web_execute_action(request: Request, x_web_token: str = Header(None)):
     sess = _get_web_session(x_web_token or "")
@@ -3778,18 +3988,6 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None)):
             finally:
                 cur.close()
                 release_db_connection(conn)
-
-    if act == "ai_consult":
-        if role not in ("owner", "manager"):
-            raise HTTPException(status_code=403, detail="Konsultasi AI khusus Owner/Manager.")
-        ans = await asyncio.to_thread(ask_ai_strategic_consultant, str(body.get("question") or "").strip(), b_id, uid)
-        return {"status": "ok", "message": ans}
-
-    if act == "ai_what_if":
-        if role not in ("owner", "manager"):
-            raise HTTPException(status_code=403, detail="Simulasi What-If khusus Owner/Manager.")
-        ans = await asyncio.to_thread(run_ai_what_if_simulator, str(body.get("scenario") or "").strip(), b_id)
-        return {"status": "ok", "message": ans}
 
     raise HTTPException(status_code=400, detail="Aksi tidak dikenali.")
 
@@ -3925,7 +4123,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"👑 **OWNER FULL ACCESS (v19.0 White-Label):**\n"
             f"• Web Dashboard: `/dashboard` (Login Nama + PIN awal `{DEFAULT_INITIAL_PIN}`)\n"
             f"• PIN Awal User/Karyawan Baru: `{DEFAULT_INITIAL_PIN}` | Ganti sendiri: `set pin [pin_baru]`\n"
-            f"• Reset PIN: `reset pin [Role/ID] [PIN]`\n"
+            f"• Reset PIN: `reset pin [Role/ID] [PIN]` | Lihat akun: `list user`\n"
             f"• `simulasi ...` | `set brand [Nama]` | `checkout qris` | `wa tagih ...`\n"
             f"• Foto + caption `laci` / `rak` (Visual Audit AI) | Text-to-SQL & PDF."
         )
@@ -4183,6 +4381,11 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
 
     add_to_memory(user_id, "User", full_text)
     user_text = full_text.lower()
+
+    if user_text.strip() in ("list user", "daftar akun", "list akun"):
+        if role != "owner":
+            return await update.message.reply_text("⛔ Khusus Owner.")
+        return await update.message.reply_text(db_list_active_users()[:4000], parse_mode="Markdown")
 
     if user_text.startswith("hr "):
         if role not in ('owner', 'manager'):
