@@ -75,8 +75,9 @@ WA_API_URL = os.getenv("WA_API_URL", "")
 WA_API_TOKEN = os.getenv("WA_API_TOKEN", "")
 QRIS_MERCHANT_ID = os.getenv("QRIS_MERCHANT_ID", "MEXON-QRIS-DEMO")
 
-# White-Label Default Brand Name (Bisa diubah via ENV atau perintah Telegram `set brand`)
+# White-Label Default Brand Name & PIN Awal Seragam User/Karyawan Baru
 DEFAULT_BRAND_NAME = os.getenv("BRAND_NAME", "AI Agent Mexon")
+DEFAULT_INITIAL_PIN = re.sub(r'[^0-9]', '', os.getenv("DEFAULT_INITIAL_PIN", "0000")) or "0000"
 BRAND_CACHE = {"brand_name": DEFAULT_BRAND_NAME}
 
 # Secret token untuk verifikasi Webhook Telegram
@@ -119,6 +120,10 @@ def add_to_memory(user_id: int, role: str, text: str):
 def get_memory_context(user_id: int) -> str:
     hist = USER_CHAT_MEMORY.get(user_id, [])
     return "\n".join(hist) if hist else "Belum ada riwayat percakapan."
+
+def is_valid_pin_format(pin: str) -> bool:
+    clean = pin.strip()
+    return bool(re.fullmatch(r'\d{4,8}', clean))
 
 # --- 2. RESILIENT AI CALLS (TENACITY + DUAL SDK COMPATIBILITY) ---
 @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10))
@@ -341,21 +346,26 @@ def init_db():
         cur.execute("INSERT INTO branches (id, name) VALUES (1, 'Cabang Pusat') ON CONFLICT (id) DO NOTHING;")
         cur.execute("INSERT INTO branches (id, name) VALUES (2, 'Cabang Lahat') ON CONFLICT (id) DO NOTHING;")
 
-        cur.execute("""
+        cur.execute(f"""
             CREATE TABLE IF NOT EXISTS users (
                 telegram_id BIGINT PRIMARY KEY, 
+                display_name VARCHAR(255),
                 role VARCHAR(50) NOT NULL DEFAULT 'cashier', 
                 branch_id INTEGER DEFAULT 1,
-                shift_pin VARCHAR(100) DEFAULT '1234',
+                shift_pin VARCHAR(100) DEFAULT '{DEFAULT_INITIAL_PIN}',
                 status VARCHAR(20) DEFAULT 'ACTIVE'
             );
         """)
-        cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS shift_pin VARCHAR(100) DEFAULT '1234';")
+        cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS display_name VARCHAR(255);")
+        cur.execute(f"ALTER TABLE users ADD COLUMN IF NOT EXISTS shift_pin VARCHAR(100) DEFAULT '{DEFAULT_INITIAL_PIN}';")
         cur.execute("ALTER TABLE users ALTER COLUMN shift_pin TYPE VARCHAR(100);")
         cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS status VARCHAR(20) DEFAULT 'ACTIVE';")
 
         for admin_id in ADMIN_IDS:
-            cur.execute("INSERT INTO users (telegram_id, role, branch_id, shift_pin, status) VALUES (%s, 'owner', 1, '1234', 'ACTIVE') ON CONFLICT (telegram_id) DO NOTHING;", (admin_id,))
+            cur.execute(
+                "INSERT INTO users (telegram_id, display_name, role, branch_id, shift_pin, status) VALUES (%s, %s, 'owner', 1, %s, 'ACTIVE') ON CONFLICT (telegram_id) DO NOTHING;",
+                (admin_id, f"Owner_{admin_id}", DEFAULT_INITIAL_PIN)
+            )
 
         cur.execute("""
             CREATE TABLE IF NOT EXISTS shopping_carts (
@@ -496,6 +506,7 @@ def init_db():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """)
+        cur.execute("ALTER TABLE employees ADD COLUMN IF NOT EXISTS telegram_id BIGINT;")
         cur.execute("""
             CREATE TABLE IF NOT EXISTS hr_records (
                 id SERIAL PRIMARY KEY,
@@ -580,7 +591,7 @@ def log_audit_action(telegram_id: int, action: str, details: str, branch_id: int
         risk = 10
         if any(k in action for k in ["VOID", "DISCREPANCY", "DELETE", "REMOVE", "UNAUTHORIZED"]):
             risk = 85
-        elif "PRICE" in action or "BRAND" in action:
+        elif "PRICE" in action or "BRAND" in action or "RESET_PIN" in action:
             risk = 50
         cur.execute("INSERT INTO immutable_forensics (actor_id, action_type, risk_score, details) VALUES (%s, %s, %s, %s);",
                     (telegram_id, action, risk, details))
@@ -1092,6 +1103,7 @@ def get_system_health_report() -> str:
     return (
         f"🩺 **{get_brand_name().upper()} SYSTEM HEALTH**\n\n"
         f"• Brand Aktif (White-Label): `{get_brand_name()}`\n"
+        f"• PIN Awal Default User/Karyawan: `{DEFAULT_INITIAL_PIN}`\n"
         f"• Gemini SDK: `{sdk_label}`\n"
         f"• Status Database PostgreSQL: {db_status}\n"
         f"• Antrean Offline SQLite: `{offline_q} pending`\n"
@@ -1099,7 +1111,7 @@ def get_system_health_report() -> str:
         f"• Dynamic QRIS Gateway: `🟢 Aktif ({QRIS_MERCHANT_ID})`" +
         f"\n• Uptime Server: `{uptime_min} menit`\n"
         f"• Mode Telegram: `{'Webhook (Secret Verified)' if WEBHOOK_URL else 'Polling'}`\n"
-        f"• Security Mode: `Strict Whitelist & RBAC Hardened (v17.0)`\n"
+        f"• Security Mode: `Strict Whitelist & RBAC Hardened (v18.0)`\n"
         f"• Cache Cabang: `{len(BRANCH_CACHE)} cabang termuat`"
     )
 
@@ -1603,8 +1615,13 @@ def db_hr_manage(action: str, branch_id: int, payload_text: str, actor_id: int) 
             )
             emp_id = cur.fetchone()[0]
             conn.commit()
-            log_audit_action(actor_id, "HR_ADD_EMPLOYEE", f"Tambah karyawan #{emp_id} {emp_name} ({job_title})", branch_id)
-            return f"👥 **KARYAWAN TERDAFTAR**\n• ID: `#{emp_id}` | Nama: **{emp_name}**\n• Jabatan: `{job_title}` | Gaji Pokok: `Rp {sal:,.0f}`"
+            log_audit_action(actor_id, "HR_ADD_EMPLOYEE", f"Tambah karyawan #{emp_id} {emp_name} ({job_title}) | PIN Awal: {DEFAULT_INITIAL_PIN}", branch_id)
+            return (
+                f"👥 **KARYAWAN TERDAFTAR**\n"
+                f"• ID: `#{emp_id}` | Nama: **{emp_name}**\n"
+                f"• Jabatan: `{job_title}` | Gaji Pokok: `Rp {sal:,.0f}`\n"
+                f"• PIN Awal Default: `{DEFAULT_INITIAL_PIN}` *(dapat diganti sendiri via `set pin [pin_baru]`)*"
+            )
 
         elif act in ("KASBON", "LEMBUR", "ABSEN"):
             tokens = payload_text.strip().split()
@@ -1828,7 +1845,7 @@ def db_get_audit_and_approvals(branch_id: int) -> str:
             res += f"  • `{r['action']}` oleh `{r['telegram_id']}`: {str(r['details'])[:60]}\n"
     return res
 
-# --- 11. KONTROL AKSES & RBAC (STRICT WHITELIST) ---
+# --- 11. KONTROL AKSES & RBAC (STRICT WHITELIST + DEFAULT PIN 0000) ---
 def get_user_context(telegram_id):
     conn = get_db_connection()
     cur = conn.cursor()
@@ -1857,28 +1874,80 @@ def verify_user_shift_pin(telegram_id: int, pin: str) -> bool:
     try:
         cur.execute("SELECT shift_pin FROM users WHERE telegram_id = %s AND status = 'ACTIVE';", (telegram_id,))
         row = cur.fetchone()
-        if not row: return False
-        db_pin = str(row[0])
-        if db_pin == '1234' and pin == '1234': return True
-        try: return pwd_context.verify(pin, db_pin)
-        except: return db_pin == pin
+        if not row:
+            return False
+        db_pin = str(row[0] or "").strip()
+        clean_pin = str(pin or "").strip()
+        if not clean_pin:
+            return False
+        if db_pin == DEFAULT_INITIAL_PIN and clean_pin == DEFAULT_INITIAL_PIN:
+            return True
+        if db_pin in ("0000", "1234") and clean_pin == db_pin:
+            return True
+        try:
+            if pwd_context.verify(clean_pin, db_pin):
+                return True
+        except Exception:
+            pass
+        return db_pin == clean_pin
     except Exception:
         return False
     finally:
         cur.close()
         release_db_connection(conn)
 
-def db_set_user_role_branch(admin_id: int, target_id: int, new_role: str, branch_id: int):
+def db_set_user_role_branch(admin_id: int, target_id: int, new_role: str, branch_id: int, custom_name: str = None):
     conn = get_db_connection()
     cur = conn.cursor()
     try:
-        cur.execute("INSERT INTO users (telegram_id, role, branch_id, status) VALUES (%s, %s, %s, 'ACTIVE') ON CONFLICT (telegram_id) DO UPDATE SET role = %s, branch_id = %s, status = 'ACTIVE';",
-                    (target_id, new_role.lower(), branch_id, new_role.lower(), branch_id))
+        resolved_name = (custom_name or "").strip() or f"User_{target_id}"
+        cur.execute("""
+            INSERT INTO users (telegram_id, display_name, role, branch_id, shift_pin, status)
+            VALUES (%s, %s, %s, %s, %s, 'ACTIVE')
+            ON CONFLICT (telegram_id) DO UPDATE
+            SET role = EXCLUDED.role,
+                branch_id = EXCLUDED.branch_id,
+                display_name = COALESCE(users.display_name, EXCLUDED.display_name),
+                status = 'ACTIVE';
+        """, (target_id, resolved_name, new_role.lower(), branch_id, DEFAULT_INITIAL_PIN))
         conn.commit()
-        log_audit_action(admin_id, "SET_ROLE", f"Update user {target_id} ke {new_role} di cabang {branch_id}", branch_id)
-        return f"✅ **RBAC BERHASIL**\n• User ID: `{target_id}`\n• Peran: `{new_role.upper()}`\n• Cabang: ID `{branch_id}`"
+        log_audit_action(admin_id, "SET_ROLE", f"Update user {target_id} ({resolved_name}) ke {new_role} di cabang {branch_id} | PIN Awal: {DEFAULT_INITIAL_PIN}", branch_id)
+        return (
+            f"✅ **RBAC BERHASIL**\n"
+            f"• User ID: `{target_id}` | Nama: **{resolved_name}**\n"
+            f"• Peran: `{new_role.upper()}` | Cabang: ID `{branch_id}`\n"
+            f"• PIN Awal: `{DEFAULT_INITIAL_PIN}` *(user bisa menggantinya sendiri lewat `set pin [pin_baru]`)*"
+        )
     except Exception as e:
         return f"❌ Gagal update RBAC: {e}"
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+def db_reset_pin_for_user_or_role(admin_id: int, target_spec: str, new_pin: str, branch_id: int) -> str:
+    if not is_valid_pin_format(new_pin):
+        return "⚠️ PIN harus berupa 4–8 digit angka (contoh: `0000` atau `2468`)."
+    hashed = pwd_context.hash(new_pin.strip())
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        spec_low = target_spec.strip().lower()
+        if spec_low in ("owner", "manager", "staff_gudang", "cashier"):
+            cur.execute("UPDATE users SET shift_pin = %s WHERE LOWER(role) = %s AND status = 'ACTIVE';", (hashed, spec_low))
+            cnt = cur.rowcount
+            conn.commit()
+            log_audit_action(admin_id, "RESET_PIN_ROLE", f"Reset PIN role {spec_low} ({cnt} user)", branch_id)
+            return f"🔐 **PIN ROLE DIPERBARUI**\n• Role: `{spec_low.upper()}` ({cnt} akun aktif)\n• PIN Baru: `{new_pin.strip()}`"
+        if re.fullmatch(r'\d+', spec_low):
+            tid = int(spec_low)
+            cur.execute("UPDATE users SET shift_pin = %s WHERE telegram_id = %s;", (hashed, tid))
+            cnt = cur.rowcount
+            conn.commit()
+            log_audit_action(admin_id, "RESET_PIN_USER", f"Reset PIN user {tid}", branch_id)
+            return f"🔐 **PIN USER DIPERBARUI**\n• User ID: `{tid}` ({cnt} akun)\n• PIN Baru: `{new_pin.strip()}`"
+        return "⚠️ Format: `reset pin [Role/TelegramID] [PIN_Angka]`\nContoh: `reset pin cashier 0000` atau `reset pin 123456789 0000`"
+    except Exception as e:
+        return f"❌ Gagal reset PIN: {e}"
     finally:
         cur.close()
         release_db_connection(conn)
@@ -2454,7 +2523,7 @@ async def fastapi_lifespan(app: FastAPI):
         await telegram_app.stop()
         await telegram_app.shutdown()
 
-app_api = FastAPI(title="AI Agent Mexon Enterprise API Bridge", version="17.0", lifespan=fastapi_lifespan)
+app_api = FastAPI(title="AI Agent Mexon Enterprise API Bridge", version="18.0", lifespan=fastapi_lifespan)
 
 @app_api.get("/health")
 async def health_check():
@@ -2589,12 +2658,11 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("👑 Master Konsolidasi", callback_data="menu_master")]
         ]
         access_info = (
-            f"👑 **OWNER FULL ACCESS (v17.0 White-Label):**\n"
-            f"• `simulasi ...` (AI What-If CFO Simulator)\n"
-            f"• `set brand [Nama]` (Ganti Nama Brand Instan)\n"
-            f"• `checkout qris` | `wa tagih [Nama] [NoHP]`\n"
-            f"• Foto + caption `laci` / `rak` (Visual Audit AI)\n"
-            f"• Text-to-SQL, PDF PO/Invoice, Transfer Stok & Forensics."
+            f"👑 **OWNER FULL ACCESS (v18.0 White-Label):**\n"
+            f"• PIN Awal User/Karyawan Baru: `{DEFAULT_INITIAL_PIN}` | Ganti sendiri: `set pin [pin_baru]`\n"
+            f"• Reset PIN: `reset pin [Role/ID] [PIN]`\n"
+            f"• `simulasi ...` | `set brand [Nama]` | `checkout qris` | `wa tagih ...`\n"
+            f"• Foto + caption `laci` / `rak` (Visual Audit AI) | Text-to-SQL & PDF."
         )
     elif role == 'manager':
         keyboard = [
@@ -2602,18 +2670,18 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("📁 Unduh Excel Pro", callback_data="menu_excel"), InlineKeyboardButton("🔮 Prediksi Cash Flow", callback_data="menu_cashflow")],
             [InlineKeyboardButton("🏷️ Dead-Stock & Bundling", callback_data="menu_deadstock"), InlineKeyboardButton("📒 Cek Piutang B2B", callback_data="menu_credit")]
         ]
-        access_info = "👔 **MANAGER ACCESS:** Analitik cabang, simulasi What-If, QRIS, WA tagih, retur, piutang B2B, loyalty, vendor invoice & Visual Audit."
+        access_info = f"👔 **MANAGER ACCESS:** Analitik cabang, simulasi What-If, QRIS, WA tagih, retur, piutang B2B, loyalty, vendor invoice & Visual Audit. Ganti PIN: `set pin [pin_baru]`."
     elif role == 'staff_gudang':
         keyboard = [
             [InlineKeyboardButton("📦 Cek Stok", callback_data="menu_stock"), InlineKeyboardButton("⚖️ Balancing Stok", callback_data="menu_balancing")]
         ]
-        access_info = "📦 **STAFF GUDANG ACCESS:** Cek stok real-time, `terima transfer [id]`, smart forecasting, PO & Foto rak (caption `rak`)."
+        access_info = f"📦 **STAFF GUDANG ACCESS:** Cek stok real-time, `terima transfer [id]`, smart forecasting, PO & Foto rak (caption `rak`). Ganti PIN: `set pin [pin_baru]`."
     else:
         keyboard = [[InlineKeyboardButton("📦 Cek Stok", callback_data="menu_stock")]]
-        access_info = "🛒 **KASIR ACCESS:** Keranjang & `checkout` / `checkout qris`, Loyalty, Shift PIN + Share Location, Foto Laci (caption `laci`), Retur & Pengajuan Void."
+        access_info = f"🛒 **KASIR ACCESS:** Keranjang & `checkout` / `checkout qris`, Loyalty, Shift PIN + Share Location, Foto Laci (caption `laci`), Retur & Pengajuan Void. Ganti PIN: `set pin [pin_baru]`."
 
     await update.message.reply_text(
-        f"🤖 **{brand} (v17.0 Ultimate Enterprise)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\n{access_info}\n\nPilih menu atau ketik perintah bebas:",
+        f"🤖 **{brand} (v18.0 Ultimate Enterprise)**\n• Peran: `{role.upper()}` | Cabang: ID `{branch_id}`\n\n{access_info}\n\nPilih menu atau ketik perintah bebas:",
         reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown"
     )
 
@@ -3075,24 +3143,40 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         await update.message.reply_text("⚠️ Format: `member daftar 0812xxx Budi` atau `member belanja 0812xxx 250000`", parse_mode="Markdown")
         return
 
+    if user_text.startswith("reset pin"):
+        if role != 'owner':
+            return await update.message.reply_text("⛔ Hanya Owner yang dapat mereset PIN user/role.")
+        parts = full_text.split()
+        if len(parts) >= 4:
+            msg = db_reset_pin_for_user_or_role(user_id, parts[2], parts[3], branch_id)
+            return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
+        return await update.message.reply_text("⚠️ Format: `reset pin [Role/TelegramID] [PIN_Angka]`\nContoh: `reset pin cashier 0000`", parse_mode="Markdown")
+
     if user_text.startswith("set pin"):
-        match = re.search(r'set pin\s+(.+)', user_text)
+        match = re.search(r'set pin\s+(.+)', full_text)
         if match:
+            new_pin = match.group(1).strip()
+            if not is_valid_pin_format(new_pin):
+                return await update.message.reply_text("⚠️ Format PIN tidak valid. Masukkan 4–8 digit angka (contoh: `set pin 4321`).", parse_mode="Markdown")
             conn = get_db_connection()
             cur = conn.cursor()
-            cur.execute("UPDATE users SET shift_pin = %s WHERE telegram_id = %s;", (pwd_context.hash(match.group(1).strip()), user_id))
+            cur.execute("UPDATE users SET shift_pin = %s WHERE telegram_id = %s;", (pwd_context.hash(new_pin), user_id))
             conn.commit()
             cur.close()
             release_db_connection(conn)
-            log_audit_action(user_id, "SET_PIN", "Update PIN shift", branch_id)
-            await update.message.reply_text("✅ PIN Shift berhasil diperbarui secara terenkripsi.")
+            log_audit_action(user_id, "SET_PIN", "Update PIN pribadi", branch_id)
+            await update.message.reply_text("✅ PIN pribadi Anda berhasil diperbarui dan terenkripsi.")
             return
 
     if user_text.startswith("set role"):
         if role == 'owner':
-            match = re.search(r'set role\s+(\d+)\s+([a-zA-Z_]+)\s+(\d+)', user_text)
+            match = re.search(r'set role\s+(\d+)\s+([a-zA-Z_]+)\s+(\d+)(?:\s+(.+))?', full_text.strip(), flags=re.IGNORECASE)
             if match:
-                await update.message.reply_text(db_set_user_role_branch(user_id, int(match.group(1)), match.group(2).lower(), int(match.group(3)))[:4000], parse_mode="Markdown")
+                extra_name = match.group(4).strip() if match.group(4) else None
+                await update.message.reply_text(
+                    db_set_user_role_branch(user_id, int(match.group(1)), match.group(2).lower(), int(match.group(3)), custom_name=extra_name)[:4000],
+                    parse_mode="Markdown"
+                )
                 return
         else:
             await update.message.reply_text("⛔ Hanya Owner.")
@@ -3156,7 +3240,7 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
     if "buka shift" in user_text or "tutup shift" in user_text:
         is_open = "buka shift" in user_text
         match_pin = re.search(r'pin\s+(\d+)', user_text)
-        if not verify_user_shift_pin(user_id, match_pin.group(1) if match_pin else '1234'):
+        if not verify_user_shift_pin(user_id, match_pin.group(1) if match_pin else DEFAULT_INITIAL_PIN):
             await update.message.reply_text("⛔ **PIN Shift Salah!**")
             return
         cleaned = re.sub(r'pin\s+\d+', '', user_text).replace('buka shift', '').replace('tutup shift', '').strip()
@@ -3369,7 +3453,7 @@ def main():
         run_fastapi_server()
     else:
         threading.Thread(target=run_fastapi_server, daemon=True).start()
-        logger.info(f"✅ {get_brand_name()} v17.0 Berjalan (Polling + FastAPI)!")
+        logger.info(f"✅ {get_brand_name()} v18.0 Berjalan (Polling + FastAPI)!")
         telegram_app.run_polling()
 
 if __name__ == "__main__":
