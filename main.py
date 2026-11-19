@@ -40,12 +40,11 @@ from telegram.ext import (
     filters,
     ContextTypes,
 )
-from google import genai
-from google.genai import types
 
 # --- 1. KONFIGURASI API, WHITE-LABEL & LOGGING (ANTI-TOKEN LEAK) ---
 import warnings
 warnings.filterwarnings("ignore", message="pandas only supports SQLAlchemy connectable")
+warnings.filterwarnings("ignore", category=FutureWarning, module="google.generativeai")
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO
@@ -59,6 +58,17 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 DATABASE_URL = os.getenv("DATABASE_URL")
 ERP_API_KEY = os.getenv("ERP_API_KEY")
 WEBHOOK_URL = os.getenv("WEBHOOK_URL")
+
+try:
+    from google import genai as _new_genai
+    from google.genai import types as _new_genai_types
+    _HAS_NEW_GENAI = True
+    _legacy_genai = None
+except ImportError:
+    _new_genai = None
+    _new_genai_types = None
+    _HAS_NEW_GENAI = False
+    import google.generativeai as _legacy_genai
 
 # Opsional: Integrasi WhatsApp Gateway (Fonnte/Wablas/Generic) & QRIS
 WA_API_URL = os.getenv("WA_API_URL", "")
@@ -78,7 +88,12 @@ if not ERP_API_KEY:
 
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
-gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+if _HAS_NEW_GENAI and GEMINI_API_KEY:
+    gemini_client = _new_genai.Client(api_key=GEMINI_API_KEY)
+else:
+    gemini_client = None
+    if GEMINI_API_KEY and _legacy_genai:
+        _legacy_genai.configure(api_key=GEMINI_API_KEY)
 
 pwd_context = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
 
@@ -105,17 +120,26 @@ def get_memory_context(user_id: int) -> str:
     hist = USER_CHAT_MEMORY.get(user_id, [])
     return "\n".join(hist) if hist else "Belum ada riwayat percakapan."
 
-# --- 2. RESILIENT AI CALLS (TENACITY + GOOGLE GENAI SDK) ---
+# --- 2. RESILIENT AI CALLS (TENACITY + DUAL SDK COMPATIBILITY) ---
 @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10))
 def call_gemini_ai(prompt, model_name="gemini-3.5-flash-lite", image_data=None, audio_data=None):
-    client = gemini_client or genai.Client(api_key=GEMINI_API_KEY)
+    if _HAS_NEW_GENAI:
+        client = gemini_client or _new_genai.Client(api_key=GEMINI_API_KEY)
+        if image_data:
+            contents = [prompt, _new_genai_types.Part.from_bytes(data=image_data, mime_type="image/jpeg")]
+        elif audio_data:
+            contents = [prompt, _new_genai_types.Part.from_bytes(data=audio_data, mime_type="audio/ogg")]
+        else:
+            contents = prompt
+        return client.models.generate_content(model=model_name, contents=contents)
+
+    _legacy_genai.configure(api_key=GEMINI_API_KEY)
+    model = _legacy_genai.GenerativeModel(model_name)
     if image_data:
-        contents = [prompt, types.Part.from_bytes(data=image_data, mime_type="image/jpeg")]
-    elif audio_data:
-        contents = [prompt, types.Part.from_bytes(data=audio_data, mime_type="audio/ogg")]
-    else:
-        contents = prompt
-    return client.models.generate_content(model=model_name, contents=contents)
+        return model.generate_content([prompt, {"mime_type": "image/jpeg", "data": image_data}])
+    if audio_data:
+        return model.generate_content([prompt, {"mime_type": "audio/ogg", "data": audio_data}])
+    return model.generate_content(prompt)
 
 # --- 3. CONNECTION POOLING POSTGRESQL ---
 db_pool = None
@@ -1064,9 +1088,11 @@ def get_system_health_report() -> str:
         db_status = f"🔴 Error ({e})"
 
     wa_status = "🟢 API Aktif" if (WA_API_URL and WA_API_TOKEN) else "🟡 Mode Link wa.me (Siap Pakai)"
+    sdk_label = "google-genai" if _HAS_NEW_GENAI else "google-generativeai (compat)"
     return (
         f"🩺 **{get_brand_name().upper()} SYSTEM HEALTH**\n\n"
         f"• Brand Aktif (White-Label): `{get_brand_name()}`\n"
+        f"• Gemini SDK: `{sdk_label}`\n"
         f"• Status Database PostgreSQL: {db_status}\n"
         f"• Antrean Offline SQLite: `{offline_q} pending`\n"
         f"• Jembatan WhatsApp: {wa_status}\n"
