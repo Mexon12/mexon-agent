@@ -4818,19 +4818,31 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
       const msgEl = document.getElementById("usernameModalMsg");
       setDataLoadingState(true, "Menyimpan username baru...");
       try {{
-        const res = await fetch("/api/web/change-username", {{
+        let res = await fetch("/api/web/change-username", {{
           method: "POST",
           headers: {{ "Content-Type": "application/json", "X-Web-Token": authToken }},
-          body: JSON.stringify({{ new_username: uname }})
+          body: JSON.stringify({{ new_username: uname, username: uname }})
         }});
-        const json = await res.json();
-        msgEl.textContent = json.message || json.detail;
+        if (res.status === 404) {{
+          res = await fetch("/api/web/update-username", {{
+            method: "POST",
+            headers: {{ "Content-Type": "application/json", "X-Web-Token": authToken }},
+            body: JSON.stringify({{ new_username: uname, username: uname }})
+          }});
+        }}
+        let json = {{}};
+        try {{ json = await res.json(); }} catch (_) {{}}
+        msgEl.textContent = json.message || json.detail || (res.ok ? "Username diperbarui." : `Gagal menyimpan username (HTTP ${{res.status}}).`);
         msgEl.className = "text-xs mb-3 " + (res.ok ? "text-emerald-400" : "text-rose-400");
         msgEl.classList.remove("hidden");
         if (res.ok) {{
           await loadDashboardData();
           setTimeout(closeUsernameModal, 1100);
         }}
+      }} catch (err) {{
+        msgEl.textContent = "Terjadi kesalahan jaringan saat menyimpan username.";
+        msgEl.className = "text-xs mb-3 text-rose-400";
+        msgEl.classList.remove("hidden");
       }} finally {{
         setDataLoadingState(false);
       }}
@@ -5974,6 +5986,10 @@ async def add_web_security_headers(request: Request, call_next):
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     return response
+
+@app_api.get("/favicon.ico")
+async def favicon_endpoint():
+    return JSONResponse(status_code=204, content=None)
 
 @app_api.get("/health")
 async def health_check():
