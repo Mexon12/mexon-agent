@@ -46,6 +46,37 @@ from telegram.ext import (
 )
 
 # --- 1. KONFIGURASI API, WHITE-LABEL & LOGGING (ANTI-TOKEN LEAK) ---
+
+TEMP_ARTIFACT_DIR = os.path.join(os.getcwd(), "mexon_tmp")
+os.makedirs(TEMP_ARTIFACT_DIR, exist_ok=True)
+
+def make_temp_path(filename: str) -> str:
+    clean_name = os.path.basename(filename)
+    return os.path.join(TEMP_ARTIFACT_DIR, clean_name)
+
+def safe_remove_file(filepath: str):
+    if not filepath:
+        return
+    try:
+        safe_remove_file(filepath)
+    except Exception as ex:
+        logger.warning(f"Gagal menghapus file sementara {filepath}: {ex}")
+
+def cleanup_stale_temp_files(max_age_sec: int = 3600):
+    now = time.time()
+    for folder in (TEMP_ARTIFACT_DIR, os.getcwd()):
+        try:
+            for fname in os.listdir(folder):
+                if folder == os.getcwd() and not fname.startswith(("PO_", "INV-", "Struk_TRX_", "Laporan_", "sales_analytics_chart_", "gtts_briefing_", "morning_briefing_")):
+                    continue
+                if not fname.endswith((".pdf", ".xlsx", ".png", ".mp3")):
+                    continue
+                fpath = os.path.join(folder, fname)
+                if os.path.isfile(fpath) and (now - os.path.getmtime(fpath)) > max_age_sec:
+                    safe_remove_file(fpath)
+        except Exception:
+            pass
+
 import warnings
 warnings.filterwarnings("ignore", message="pandas only supports SQLAlchemy connectable")
 warnings.filterwarnings("ignore", category=FutureWarning, module="google.generativeai")
@@ -406,7 +437,7 @@ def generate_receipt_pdf(sale_id: int, branch_id: int) -> str:
     pdf.set_font("Helvetica", "B", 11)
     pdf.set_x(12)
     pdf.cell(0, 8, f"TOTAL BAYAR: Rp {float(rev):,.0f}", ln=True)
-    fname = f"Struk_TRX_{sid}_{int(time.time())}.pdf"
+    fname = make_temp_path(f"Struk_TRX_{sid}_{int(time.time())}.pdf")
     pdf.output(fname)
     return fname
 
@@ -437,25 +468,78 @@ APP_START_TIME = time.time()
 
 telegram_app = None
 
+def _persist_rate_event(bucket: str, key: str, ts_val: float):
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute(
+            "INSERT INTO rate_limit_events (bucket, rate_key, event_ts) VALUES (%s, %s, %s);",
+            (bucket, str(key), float(ts_val))
+        )
+        conn.commit()
+        cur.close()
+        release_db_connection(conn)
+    except Exception:
+        pass
+
 def check_web_login_rate_limit(client_ip: str, max_attempts: int = 8, window_sec: int = 300) -> bool:
     now = time.time()
     attempts = [t for t in WEB_LOGIN_ATTEMPTS.get(client_ip, []) if now - t < window_sec]
+    if not attempts:
+        try:
+            conn = get_db_connection()
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT event_ts FROM rate_limit_events WHERE bucket = 'web_login' AND rate_key = %s AND event_ts >= %s ORDER BY event_ts ASC;",
+                (str(client_ip), now - window_sec)
+            )
+            attempts = [float(r[0]) for r in cur.fetchall()]
+            cur.close()
+            release_db_connection(conn)
+        except Exception:
+            pass
     if len(attempts) >= max_attempts:
         WEB_LOGIN_ATTEMPTS[client_ip] = attempts
         return False
     attempts.append(now)
     WEB_LOGIN_ATTEMPTS[client_ip] = attempts
+    _persist_rate_event("web_login", client_ip, now)
     return True
 
 def clear_web_login_attempts(client_ip: str):
     WEB_LOGIN_ATTEMPTS.pop(client_ip, None)
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("DELETE FROM rate_limit_events WHERE bucket = 'web_login' AND rate_key = %s;", (str(client_ip),))
+        conn.commit()
+        cur.close()
+        release_db_connection(conn)
+    except Exception:
+        pass
 
 def check_web_api_rate_limit(key: str, cooldown_sec: float = 0.8) -> bool:
     now = time.time()
     last = WEB_LAST_REQUEST.get(key, 0.0)
+    if last <= 0.0:
+        try:
+            conn = get_db_connection()
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT MAX(event_ts) FROM rate_limit_events WHERE bucket = 'web_api' AND rate_key = %s;",
+                (str(key),)
+            )
+            row = cur.fetchone()
+            cur.close()
+            release_db_connection(conn)
+            if row and row[0] is not None:
+                last = float(row[0])
+        except Exception:
+            pass
     if now - last < cooldown_sec:
         return False
     WEB_LAST_REQUEST[key] = now
+    _persist_rate_event("web_api", key, now)
     return True
 
 def get_brand_name() -> str:
@@ -970,6 +1054,14 @@ def init_db():
             );
         """)
         cur.execute("CREATE TABLE IF NOT EXISTS audit_logs (id SERIAL PRIMARY KEY, telegram_id BIGINT NOT NULL, action VARCHAR(100) NOT NULL, details TEXT NOT NULL, branch_id INTEGER, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);")
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS rate_limit_events (
+                id SERIAL PRIMARY KEY,
+                bucket VARCHAR(40) NOT NULL,
+                rate_key VARCHAR(120) NOT NULL,
+                event_ts DOUBLE PRECISION NOT NULL
+            );
+        """)
         cur.execute("""
             CREATE TABLE IF NOT EXISTS product_serials (
                 id SERIAL PRIMARY KEY,
@@ -1547,7 +1639,7 @@ def generate_po_pdf(supplier: str, product: str, qty: int, total_cost: float, br
     pdf.set_text_color(100, 116, 139)
     pdf.cell(63, 5, f"Procurement / {brand}", align="C")
 
-    filename = f"PO_{re.sub(r'[^A-Za-z0-9_-]', '_', supp_clean)}_{ts}.pdf"
+    filename = make_temp_path(f"PO_{re.sub(r'[^A-Za-z0-9_-]', '_', supp_clean)}_{ts}.pdf")
     pdf.output(filename)
     return filename
 
@@ -1666,7 +1758,7 @@ def generate_invoice_pdf(customer_name: str, amount: float, branch_id: int) -> s
         f"dengan mencantumkan nomor invoice {inv_no}. Terima kasih atas kepercayaan Anda kepada {brand}."
     )
 
-    filename = f"{inv_no}.pdf"
+    filename = make_temp_path(f"{inv_no}.pdf")
     pdf.output(filename)
     return filename
 
@@ -1893,7 +1985,7 @@ def generate_morning_ceo_briefing():
     except Exception:
         script = f"Selamat pagi Bos dari {get_brand_name()}. Dalam 24 jam terakhir tercatat {qty_24h} unit terjual dengan omset {int(omset_24h):,} rupiah. Terdapat {len(low_list)} produk dengan stok menipis yang perlu perhatian."
 
-    audio_path = f"morning_briefing_{int(time.time())}.mp3"
+    audio_path = make_temp_path(f"morning_briefing_{int(time.time())}.mp3")
     gTTS(text=script, lang='id', slow=False).save(audio_path)
     return audio_path, script
 
@@ -1910,8 +2002,7 @@ async def send_morning_ceo_briefing_job(app_context):
                 )
         except Exception as e:
             logger.error(f"Gagal kirim morning briefing ke {admin_id}: {e}")
-    if os.path.exists(audio_path):
-        os.remove(audio_path)
+    safe_remove_file(audio_path)
 
 # --- 8J. NEW v16.0: VISUAL AUDIT (LACI KASIR & RAK GUDANG) ---
 def process_visual_audit(telegram_id: int, branch_id: int, audit_type: str, photo_bytes: bytes) -> str:
@@ -2746,6 +2837,225 @@ def db_get_branch_stock_report(target_branch_id: int):
     return res
 
 # --- 13. STATE MANAGEMENT PERSISTENT CART ---
+
+def db_web_cart_list(telegram_id: int, branch_id: int) -> list:
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "SELECT id, product_name, qty, price, hpp FROM shopping_carts WHERE telegram_id = %s AND branch_id = %s ORDER BY id ASC;",
+            (telegram_id, branch_id)
+        )
+        rows = cur.fetchall()
+        out = []
+        for cid, pname, qty, prc, hpp_v in rows:
+            out.append({
+                "id": int(cid),
+                "product_name": str(pname),
+                "qty": int(qty),
+                "price": float(prc),
+                "hpp": float(hpp_v),
+                "subtotal": float(prc) * int(qty),
+            })
+        return out
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+def db_web_cart_add(telegram_id: int, branch_id: int, product_name: str, qty: int) -> dict:
+    clean_p = (product_name or "").strip()
+    q_int = int(qty or 0)
+    if not clean_p or q_int <= 0:
+        return {"ok": False, "message": "⚠️ Pilih produk valid dan masukkan jumlah qty lebih dari 0."}
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "SELECT product_name, price, hpp, stok FROM products_enterprise WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;",
+            (clean_p, branch_id)
+        )
+        row = cur.fetchone()
+        if not row:
+            return {"ok": False, "message": f"⚠️ Produk '{clean_p}' tidak ditemukan di cabang ini."}
+        p_name, price, hpp, stok = row
+        cur.execute(
+            "SELECT id, qty FROM shopping_carts WHERE telegram_id = %s AND branch_id = %s AND LOWER(product_name) = LOWER(%s) ORDER BY id ASC LIMIT 1;",
+            (telegram_id, branch_id, p_name)
+        )
+        existing = cur.fetchone()
+        new_qty = q_int + (int(existing[1]) if existing else 0)
+        if int(stok) < new_qty:
+            return {"ok": False, "message": f"⚠️ Stok '{p_name}' tidak cukup untuk {new_qty} unit (tersedia {stok} unit)."}
+        if existing:
+            cur.execute("UPDATE shopping_carts SET qty = %s, price = %s, hpp = %s WHERE id = %s;", (new_qty, price, hpp, existing[0]))
+        else:
+            cur.execute(
+                "INSERT INTO shopping_carts (telegram_id, product_name, qty, price, hpp, branch_id) VALUES (%s, %s, %s, %s, %s, %s);",
+                (telegram_id, p_name, q_int, price, hpp, branch_id)
+            )
+        conn.commit()
+        return {"ok": True, "message": f"🛒 {q_int}x {p_name} ditambahkan ke keranjang POS (total {new_qty} unit)."}
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+def db_web_cart_remove(telegram_id: int, branch_id: int, cart_id: int) -> dict:
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("DELETE FROM shopping_carts WHERE id = %s AND telegram_id = %s AND branch_id = %s;", (int(cart_id), telegram_id, branch_id))
+        conn.commit()
+        return {"ok": True, "message": "🗑️ Item dihapus dari keranjang POS."}
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+def db_web_cart_clear(telegram_id: int, branch_id: int) -> dict:
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("DELETE FROM shopping_carts WHERE telegram_id = %s AND branch_id = %s;", (telegram_id, branch_id))
+        conn.commit()
+        return {"ok": True, "message": "🧹 Keranjang POS dikosongkan."}
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+def db_web_cart_checkout(telegram_id: int, branch_id: int, payment_method: str = "CASH", discount: float = 0.0, use_tax: bool = False, serial_numbers: str = "") -> dict:
+    pm = (payment_method or "CASH").strip().upper()
+    if pm not in ("CASH", "QRIS", "TRANSFER"):
+        pm = "CASH"
+    disc_in = max(float(discount or 0.0), 0.0)
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "SELECT product_name, qty, price, hpp FROM shopping_carts WHERE telegram_id = %s AND branch_id = %s ORDER BY id ASC;",
+            (telegram_id, branch_id)
+        )
+        items = cur.fetchall()
+        if not items:
+            return {"ok": False, "message": "⚠️ Keranjang POS masih kosong. Tambahkan minimal 1 item dulu."}
+
+        total_qty_all = sum(int(r[1]) for r in items)
+        sns_all = parse_serial_codes(serial_numbers)
+        if is_serial_tracking_enabled():
+            lbl_sn = get_serial_label()
+            if len(sns_all) != total_qty_all:
+                return {"ok": False, "message": f"⚠️ Mode {lbl_sn} aktif: masukkan tepat {total_qty_all} nomor {lbl_sn} untuk {total_qty_all} unit di keranjang."}
+            for sn_c in sns_all:
+                cur.execute("SELECT status FROM product_serials WHERE branch_id = %s AND UPPER(serial_number) = UPPER(%s);", (branch_id, sn_c))
+                sr = cur.fetchone()
+                if sr and sr[0] == "SOLD":
+                    return {"ok": False, "message": f"⚠️ {lbl_sn} `{sn_c}` sudah terjual."}
+
+        gross_total = 0.0
+        validated_items = []
+        for p_name, qty, price, hpp in items:
+            q_i = int(qty)
+            cur.execute("SELECT stok, price, hpp FROM products_enterprise WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (p_name, branch_id))
+            prow = cur.fetchone()
+            if not prow or int(prow[0]) < q_i:
+                avail = int(prow[0]) if prow else 0
+                return {"ok": False, "message": f"⚠️ Stok '{p_name}' tidak cukup (sisa {avail} unit, butuh {q_i} unit)."}
+            gross_total += float(price) * q_i
+            validated_items.append((str(p_name), q_i, float(price), float(hpp)))
+
+        eff_disc = min(disc_in, gross_total)
+        net_before_tax = max(gross_total - eff_disc, 0.0)
+        tax_total = net_before_tax * 0.11 if use_tax else 0.0
+        grand_total = net_before_tax + tax_total
+
+        if pm == "QRIS":
+            order_id = f"QRIS-{branch_id}-{int(time.time())}"
+            snap_list = []
+            sn_cursor = 0
+            for p_name, q_i, prc, hpp_v in validated_items:
+                item_gross = prc * q_i
+                item_disc = (eff_disc * (item_gross / gross_total)) if gross_total > 0 else 0.0
+                item_sns = sns_all[sn_cursor:sn_cursor + q_i] if is_serial_tracking_enabled() else []
+                sn_cursor += q_i
+                snap_list.append({
+                    "product_name": p_name,
+                    "qty": q_i,
+                    "price": prc,
+                    "hpp": hpp_v,
+                    "discount": round(item_disc, 2),
+                    "serials": item_sns,
+                })
+            cur.execute(
+                "INSERT INTO qris_payments (order_id, telegram_id, branch_id, amount, use_tax, cart_snapshot, status) VALUES (%s, %s, %s, %s, %s, %s, 'PENDING');",
+                (order_id, telegram_id, branch_id, grand_total, bool(use_tax), json.dumps(snap_list))
+            )
+            conn.commit()
+            _, qr_url, is_live_qris = build_qris_payload_and_url(grand_total, order_id)
+            mode_txt = "LIVE QRIS TOKO" if is_live_qris else "MODE DEMO"
+            summary_items = ", ".join([f"{q_i}x {p_name}" for p_name, q_i, _, _ in validated_items])
+            return {
+                "ok": True,
+                "message": f"💳 Dynamic QRIS Multi-Item dibuat ({order_id} | {mode_txt}) — Total: Rp {grand_total:,.0f}.",
+                "qris": {
+                    "order_id": order_id,
+                    "qr_url": qr_url,
+                    "is_live": is_live_qris,
+                    "amount": grand_total,
+                    "product_name": summary_items,
+                    "qty": total_qty_all,
+                    "discount": eff_disc,
+                    "tax": tax_total,
+                }
+            }
+
+        rem_disc = eff_disc
+        sn_cursor = 0
+        lines_out = []
+        for p_name, q_i, prc, hpp_v in validated_items:
+            item_gross = prc * q_i
+            item_disc = min(rem_disc, item_gross)
+            rem_disc = max(rem_disc - item_disc, 0.0)
+            item_net = max(item_gross - item_disc, 0.0)
+            item_tax = item_net * 0.11 if use_tax else 0.0
+            item_total = item_net + item_tax
+
+            if is_serial_tracking_enabled():
+                item_sns = sns_all[sn_cursor:sn_cursor + q_i]
+                sn_cursor += q_i
+                ok_s, err_s, _ = db_consume_serials_for_sale(cur, branch_id, p_name, q_i, item_sns, sale_ref=f"CartPOS {p_name}")
+                if not ok_s:
+                    conn.rollback()
+                    return {"ok": False, "message": err_s}
+
+            cur.execute("UPDATE products_enterprise SET stok = stok - %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (q_i, p_name, branch_id))
+            try:
+                cur.execute("SELECT product_name, material_name, qty_per_unit FROM bom_recipes WHERE branch_id = %s;", (branch_id,))
+                for b_prod, m_name, q_per in cur.fetchall():
+                    b_low, p_low = (b_prod or "").strip().lower(), p_name.strip().lower()
+                    if b_low and (b_low == p_low or b_low in p_low or p_low in b_low):
+                        cur.execute("UPDATE raw_materials SET stock_qty = GREATEST(stock_qty - %s, 0) WHERE LOWER(material_name) = LOWER(%s);", (float(q_per) * q_i, m_name))
+            except Exception:
+                pass
+            cur.execute(
+                "INSERT INTO sales_transactions (telegram_id, product_name, qty, total_revenue, total_hpp, tax, discount, payment_method, branch_id, status) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'ACTIVE');",
+                (telegram_id, p_name, q_i, item_total, hpp_v * q_i, item_tax, item_disc, pm, branch_id)
+            )
+            lines_out.append(f"• {q_i}x {p_name} = Rp {item_total:,.0f}")
+
+        cur.execute("DELETE FROM shopping_carts WHERE telegram_id = %s AND branch_id = %s;", (telegram_id, branch_id))
+        audit_txt = f"Multi-Item POS ({pm}) {len(validated_items)} item Disc Rp {eff_disc:,.0f} Total Rp {grand_total:,.0f}"
+        cur.execute("INSERT INTO audit_logs (telegram_id, action, details, branch_id) VALUES (%s, 'WEB_MULTI_POS_SALE', %s, %s);", (telegram_id, audit_txt, branch_id))
+        conn.commit()
+        msg = "🧾 **STRUK MULTI-ITEM POS BERHASIL**\n" + "\n".join(lines_out) + f"\n• Diskon: Rp {eff_disc:,.0f} | PPN: Rp {tax_total:,.0f}\n• **Total Bayar: Rp {grand_total:,.0f}**"
+        return {"ok": True, "message": msg}
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return {"ok": False, "message": f"❌ Gagal checkout multi-item: {e}"}
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
 def cart_add_item_smart(user_id: int, branch_id: int, line: str, qty: int):
     conn = get_db_connection()
     cur = conn.cursor()
@@ -3093,7 +3403,7 @@ def db_get_sales_analytics(branch_id: int):
     ax2.bar(['Omset', 'HPP', 'Pajak', 'Biaya', 'Laba'], [float(omset), float(hpp), float(tax), float(exp), float(laba_bersih)], color=['green', 'orange', 'purple', 'red', 'blue'], edgecolor='black')
     ax2.set_title('Komparasi Keuangan')
     plt.tight_layout()
-    chart_path = f'sales_analytics_chart_{int(time.time())}.png'
+    chart_path = make_temp_path(f'sales_analytics_chart_{int(time.time())}.png')
     plt.savefig(chart_path)
     plt.close()
     summary = f"📊 **LAPORAN KEUANGAN ({get_brand_name()})**\n• Terjual: `{df_sales['qty'].sum()} unit`\n• Omset: `Rp {omset:,.0f}`\n• Pengeluaran: `Rp {exp:,.0f}`\n• **Laba Bersih: Rp {laba_bersih:,.0f}**"
@@ -3110,7 +3420,7 @@ def db_generate_gtts_audio(branch_id: int):
     qty = int(df_sales['qty'].iloc[0]) if not df_sales.empty and pd.notna(df_sales['qty'].iloc[0]) else 0
     exp = float(df_exp['exp'].iloc[0]) if not df_exp.empty and pd.notna(df_exp['exp'].iloc[0]) else 0
     script_text = f"Halo Bos. Laporan {get_brand_name()} Cabang {branch_id}. Terjual {qty} unit, omset {int(omset):,} rupiah, pengeluaran {int(exp):,} rupiah."
-    audio_filename = f"gtts_briefing_c{branch_id}_{int(time.time())}.mp3"
+    audio_filename = make_temp_path(f"gtts_briefing_c{branch_id}_{int(time.time())}.mp3")
     gTTS(text=script_text, lang='id', slow=False).save(audio_filename)
     return audio_filename, script_text
 
@@ -3130,7 +3440,7 @@ def db_export_excel(branch_id: int):
         release_db_connection(conn)
 
     safe_brand = re.sub(r'[^A-Za-z0-9_]', '_', get_brand_name())
-    excel_path = f'Laporan_{safe_brand}_{int(time.time())}.xlsx'
+    excel_path = make_temp_path(f'Laporan_{safe_brand}_{int(time.time())}.xlsx')
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
     header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
@@ -3827,6 +4137,7 @@ def build_role_dashboard_payload(session_info: dict, requested_branch: int = Non
             for r in (df_users.to_dict(orient="records") if not df_users.empty else [])
         ],
         "serials": df_serials.to_dict(orient="records") if not df_serials.empty else [],
+        "web_cart": db_web_cart_list(int(session_info["telegram_id"]), active_b),
     }
 
 def render_enterprise_dashboard_html(brand_name: str) -> str:
@@ -4293,6 +4604,12 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
     }});
 
     function logoutWeb() {{
+      if (authToken) {{
+        fetch("/api/web/logout", {{
+          method: "POST",
+          headers: {{ "X-Web-Token": authToken }}
+        }}).catch(() => {{}});
+      }}
       authToken = "";
       dashData = null;
       localStorage.removeItem("mexon_web_token");
@@ -4948,31 +5265,61 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         box.innerHTML = `
           <div id="webActionBanner" class="hidden p-3.5 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-xs text-emerald-200 whitespace-pre-line"></div>
           <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <form onsubmit="requestConfirmAction(event, 'pos_checkout', 'Konfirmasi POS Checkout', 'Transaksi penjualan akan diproses, stok & bahan baku BOM otomatis terpotong. Lanjutkan?')" class="glass-card rounded-2xl p-5 space-y-3">
+            <div class="glass-card rounded-2xl p-5 space-y-3">
               <div class="flex items-center justify-between gap-2 flex-wrap">
-                <h3 class="text-sm font-bold text-white">Terminal POS Kasir (Web Checkout)</h3>
+                <h3 class="text-sm font-bold text-white">Terminal POS Kasir (Multi-Item & Direct)</h3>
                 <a href="/qris-display?branch_id=${{dashData.user.branch_id}}" target="_blank" class="px-2.5 py-1 rounded-lg bg-teal-500/15 hover:bg-teal-500/25 border border-teal-500/40 text-[11px] font-semibold text-teal-300 transition">📺 Buka Layar Pelanggan (QRIS Display)</a>
               </div>
-              <div class="grid grid-cols-2 gap-2">
-                <select name="product_name" required class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white">
-                  ${{(dashData.products || []).map(p => `<option value="${{escapeHtml(p.product_name)}}">${{escapeHtml(p.product_name)}} (Stok: ${{p.stok}})</option>`).join("") || '<option value="">Belum ada produk</option>'}}
-                </select>
-                <input name="qty" type="number" min="1" value="1" required placeholder="Qty" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
-              </div>
-              <div class="grid grid-cols-3 gap-2">
-                <select name="payment_method" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white">
-                  <option value="CASH">Tunai (CASH)</option>
-                  <option value="QRIS">QRIS</option>
-                  <option value="TRANSFER">Transfer</option>
-                </select>
-                <input name="discount" type="number" min="0" value="0" placeholder="Diskon (Rp)" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
-                <label class="flex items-center gap-1.5 px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-[11px] text-slate-300">
-                  <input name="use_tax" type="checkbox" class="accent-amber-400" /> PPN 11%
-                </label>
-              </div>
-              ${{dashData.track_serial ? `<input name="serial_numbers" required placeholder="Input ${{escapeHtml(dashData.serial_label)}} sesuai Qty (pisahkan koma)" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-amber-500/40 text-xs text-white" />` : ''}}
-              <button type="submit" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Proses Transaksi POS</button>
-            </form>
+              <form id="webPosForm" onsubmit="requestConfirmAction(event, 'pos_checkout', 'Konfirmasi POS Checkout', 'Transaksi penjualan akan diproses, stok & bahan baku BOM otomatis terpotong. Lanjutkan?')" class="space-y-3">
+                <div class="grid grid-cols-2 gap-2">
+                  <select id="posProdSelect" name="product_name" required class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white">
+                    ${{(dashData.products || []).map(p => `<option value="${{escapeHtml(p.product_name)}}">${{escapeHtml(p.product_name)}} (Stok: ${{p.stok}})</option>`).join("") || '<option value="">Belum ada produk</option>'}}
+                  </select>
+                  <input id="posQtyInput" name="qty" type="number" min="1" value="1" required placeholder="Qty" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                </div>
+                <div class="grid grid-cols-3 gap-2">
+                  <select name="payment_method" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white">
+                    <option value="CASH">Tunai (CASH)</option>
+                    <option value="QRIS">QRIS</option>
+                    <option value="TRANSFER">Transfer</option>
+                  </select>
+                  <input name="discount" type="number" min="0" value="0" placeholder="Diskon (Rp)" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                  <label class="flex items-center gap-1.5 px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-[11px] text-slate-300">
+                    <input name="use_tax" type="checkbox" class="accent-amber-400" /> PPN 11%
+                  </label>
+                </div>
+                ${{dashData.track_serial ? `<input name="serial_numbers" placeholder="Input ${{escapeHtml(dashData.serial_label)}} (pisahkan koma)" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-amber-500/40 text-xs text-white" />` : ''}}
+                <div class="flex flex-wrap gap-2">
+                  <button type="button" onclick="addWebCartItemFromPos()" class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-teal-500/40 text-teal-300 text-xs font-bold cursor-pointer">+ Masuk Keranjang</button>
+                  <button type="submit" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Bayar Item Ini</button>
+                </div>
+              </form>
+              ${{(() => {{
+                const wcart = dashData.web_cart || [];
+                if (!wcart.length) return `<div class="text-[11px] text-slate-500 pt-1">Keranjang multi-item kosong. Klik "+ Masuk Keranjang" untuk gabung beberapa produk dalam 1 struk.</div>`;
+                const totCart = wcart.reduce((acc, it) => acc + Number(it.subtotal || 0), 0);
+                return `
+                  <div class="pt-2 border-t border-slate-800 space-y-2">
+                    <div class="flex items-center justify-between text-[11px] font-bold text-amber-300">
+                      <span>Keranjang Multi-Item (${{wcart.length}} item)</span>
+                      <span>Subtotal: ${{fmtRp(totCart)}}</span>
+                    </div>
+                    <div class="space-y-1 max-h-32 overflow-y-auto">
+                      ${{wcart.map(it => `
+                        <div class="flex items-center justify-between text-xs bg-slate-900/90 px-3 py-1.5 rounded-lg border border-slate-800">
+                          <span class="text-white">${{escapeHtml(it.qty)}}x ${{escapeHtml(it.product_name)}} — <span class="text-emerald-300">${{fmtRp(it.subtotal)}}</span></span>
+                          <button type="button" onclick="removeWebCartItem(${{Number(it.id)}})" class="text-[11px] text-rose-400 hover:text-rose-300 font-semibold cursor-pointer">Hapus</button>
+                        </div>
+                      `).join("")}}
+                    </div>
+                    <div class="flex gap-2">
+                      <button type="button" onclick="checkoutWebMultiCart()" class="flex-1 py-2 px-3 rounded-xl btn-gold text-slate-950 text-xs font-extrabold cursor-pointer">Checkout Keranjang (${{fmtRp(totCart)}})</button>
+                      <button type="button" onclick="clearWebMultiCart()" class="py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 cursor-pointer">Kosongkan</button>
+                    </div>
+                  </div>
+                `;
+              }})()}}
+            </div>
 
             <form autocomplete="off" onsubmit="requestConfirmAction(event, 'shift_manage', 'Konfirmasi Shift Kasir', 'Proses Buka/Tutup Shift kasir dengan nominal kas dan PIN ini?')" class="glass-card rounded-2xl p-5 space-y-3">
               <h3 class="text-sm font-bold text-white">Buka / Tutup Shift Kasir</h3>
@@ -5349,6 +5696,85 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
           }}
         }}
       }});
+    }}
+
+    async function addWebCartItemFromPos() {{
+      const pName = document.getElementById("posProdSelect")?.value || "";
+      const qVal = Number(document.getElementById("posQtyInput")?.value || 1);
+      const sel = document.getElementById("branchSelector");
+      const payload = {{ action: "cart_add", product_name: pName, qty: qVal }};
+      if (sel && sel.value) payload.branch_id = Number(sel.value);
+      const res = await fetch("/api/web/action", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json", "X-Web-Token": authToken }},
+        body: JSON.stringify(payload)
+      }});
+      const json = await res.json();
+      showWebActionBanner(json.message || json.detail || "Diproses.", res.ok);
+      if (res.ok) await loadDashboardData(false, true);
+    }}
+
+    async function removeWebCartItem(cartId) {{
+      const sel = document.getElementById("branchSelector");
+      const payload = {{ action: "cart_remove", cart_id: cartId }};
+      if (sel && sel.value) payload.branch_id = Number(sel.value);
+      const res = await fetch("/api/web/action", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json", "X-Web-Token": authToken }},
+        body: JSON.stringify(payload)
+      }});
+      const json = await res.json();
+      showWebActionBanner(json.message || json.detail || "Dihapus.", res.ok);
+      if (res.ok) await loadDashboardData(false, true);
+    }}
+
+    async function clearWebMultiCart() {{
+      const sel = document.getElementById("branchSelector");
+      const payload = {{ action: "cart_clear" }};
+      if (sel && sel.value) payload.branch_id = Number(sel.value);
+      const res = await fetch("/api/web/action", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json", "X-Web-Token": authToken }},
+        body: JSON.stringify(payload)
+      }});
+      const json = await res.json();
+      showWebActionBanner(json.message || json.detail || "Dikosongkan.", res.ok);
+      if (res.ok) await loadDashboardData(false, true);
+    }}
+
+    async function checkoutWebMultiCart() {{
+      const formEl = document.getElementById("webPosForm");
+      const fd = formEl ? new FormData(formEl) : new FormData();
+      const payload = {{
+        action: "cart_checkout",
+        payment_method: fd.get("payment_method") || "CASH",
+        discount: Number(fd.get("discount") || 0),
+        use_tax: fd.get("use_tax") ? "true" : "false",
+        serial_numbers: fd.get("serial_numbers") || ""
+      }};
+      const sel = document.getElementById("branchSelector");
+      if (sel && sel.value) payload.branch_id = Number(sel.value);
+      openConfirmModal(
+        "Konfirmasi Checkout Keranjang Multi-Item",
+        "Proses seluruh item dalam keranjang POS sekarang?",
+        async () => {{
+          const res = await fetch("/api/web/action", {{
+            method: "POST",
+            headers: {{ "Content-Type": "application/json", "X-Web-Token": authToken }},
+            body: JSON.stringify(payload)
+          }});
+          const json = await res.json();
+          const msgText = json.message || json.detail || "Diproses.";
+          if (res.ok && json.qris) {{
+            openQrisModal(json.qris);
+            showWebActionBanner(msgText, true);
+            await loadDashboardData(false, true);
+            return;
+          }}
+          showWebActionBanner(msgText, res.ok);
+          if (res.ok) await loadDashboardData(false, true);
+        }}
+      );
     }}
 
     if (authToken) {{
@@ -5822,13 +6248,50 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None)):
                 cur.close()
                 release_db_connection(conn)
 
+    if act == "cart_add":
+        if role not in ("owner", "manager", "cashier"):
+            raise HTTPException(status_code=403, detail="Akses keranjang POS khusus Owner/Manager/Kasir.")
+        r_add = await asyncio.to_thread(db_web_cart_add, uid, b_id, str(body.get("product_name") or "").strip(), int(body.get("qty") or 0))
+        if not r_add.get("ok"):
+            raise HTTPException(status_code=400, detail=r_add.get("message", "Gagal menambah item."))
+        return {"status": "ok", "message": r_add["message"], "web_cart": await asyncio.to_thread(db_web_cart_list, uid, b_id)}
+
+    if act == "cart_remove":
+        if role not in ("owner", "manager", "cashier"):
+            raise HTTPException(status_code=403, detail="Akses keranjang POS khusus Owner/Manager/Kasir.")
+        r_rem = await asyncio.to_thread(db_web_cart_remove, uid, b_id, int(body.get("cart_id") or 0))
+        return {"status": "ok", "message": r_rem["message"], "web_cart": await asyncio.to_thread(db_web_cart_list, uid, b_id)}
+
+    if act == "cart_clear":
+        if role not in ("owner", "manager", "cashier"):
+            raise HTTPException(status_code=403, detail="Akses keranjang POS khusus Owner/Manager/Kasir.")
+        r_clr = await asyncio.to_thread(db_web_cart_clear, uid, b_id)
+        return {"status": "ok", "message": r_clr["message"], "web_cart": []}
+
+    if act == "cart_checkout":
+        if role not in ("owner", "manager", "cashier"):
+            raise HTTPException(status_code=403, detail="Akses POS khusus Owner/Manager/Kasir.")
+        pm_c = str(body.get("payment_method") or "CASH").strip().upper()
+        disc_c = max(float(body.get("discount") or 0), 0.0)
+        tax_c = str(body.get("use_tax") or "").lower() in ("true", "1", "on", "yes")
+        sn_c = str(body.get("serial_numbers") or "").strip()
+        r_chk = await asyncio.to_thread(db_web_cart_checkout, uid, b_id, pm_c, disc_c, tax_c, sn_c)
+        if not r_chk.get("ok"):
+            raise HTTPException(status_code=400, detail=r_chk.get("message", "Gagal checkout keranjang."))
+        out_p = {"status": "ok", "message": r_chk["message"]}
+        if r_chk.get("qris"):
+            out_p["qris"] = r_chk["qris"]
+        return out_p
+
     if act == "pos_checkout":
         if role not in ("owner", "manager", "cashier"):
             raise HTTPException(status_code=403, detail="Akses POS khusus Owner/Manager/Kasir.")
         pm_val = str(body.get("payment_method") or "CASH").strip().upper()
         p_name_val = str(body.get("product_name") or "").strip()
-        qty_val = int(body.get("qty") or 1)
-        disc_val = float(body.get("discount") or 0)
+        qty_val = int(body.get("qty") or 0)
+        if qty_val <= 0:
+            raise HTTPException(status_code=400, detail="Qty transaksi harus lebih dari 0.")
+        disc_val = max(float(body.get("discount") or 0), 0.0)
         tax_val = str(body.get("use_tax") or "").lower() in ("true", "1", "on", "yes")
         sn_val = str(body.get("serial_numbers") or "").strip()
         if pm_val == "QRIS":
@@ -5978,7 +6441,7 @@ async def web_export_excel_endpoint(branch_id: int = None, token: str = None, x_
         raise HTTPException(status_code=403, detail="Akses export Excel khusus Owner/Manager.")
     b_id = int(branch_id) if (sess["role"] == "owner" and branch_id) else int(sess["branch_id"])
     path = await asyncio.to_thread(db_export_excel, b_id)
-    return FileResponse(path, filename=os.path.basename(path), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", background=BackgroundTask(lambda p=path: os.path.exists(p) and os.remove(p)))
+    return FileResponse(path, filename=os.path.basename(path), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", background=BackgroundTask(lambda p=path: safe_remove_file(p)))
 
 @app_api.post("/api/web/export/pdf")
 async def web_export_pdf_endpoint(request: Request, x_web_token: str = Header(None)):
@@ -5994,7 +6457,7 @@ async def web_export_pdf_endpoint(request: Request, x_web_token: str = Header(No
         path = await asyncio.to_thread(generate_receipt_pdf, int(body.get("sale_id") or 0), b_id)
     else:
         path = await asyncio.to_thread(generate_invoice_pdf, str(body.get("customer") or "Pelanggan B2B"), float(body.get("amount") or 0), b_id)
-    return FileResponse(path, filename=os.path.basename(path), media_type="application/pdf", background=BackgroundTask(lambda p=path: os.path.exists(p) and os.remove(p)))
+    return FileResponse(path, filename=os.path.basename(path), media_type="application/pdf", background=BackgroundTask(lambda p=path: safe_remove_file(p)))
 
 @app_api.post("/api/web/upload-photo")
 async def web_upload_photo_endpoint(request: Request, x_web_token: str = Header(None)):
@@ -6079,6 +6542,7 @@ def run_fastapi_server():
 
 # --- 15. AUTOMATED CRON SCHEDULER, BACKUP & B2B CREDIT REMINDER ---
 async def scheduled_background_tasks(app_context):
+    cleanup_stale_temp_files(3600)
     sync_offline_queue_to_cloud()
 
     conn = get_db_connection()
@@ -6106,7 +6570,7 @@ async def scheduled_background_tasks(app_context):
                 path = await asyncio.to_thread(db_export_excel, 1)
                 with open(path, 'rb') as doc:
                     await app_context.bot.send_document(chat_id=admin_id, document=InputFile(doc, filename=f"Weekly_Backup_{datetime.now().strftime('%Y-%m-%d')}.xlsx"), caption=f"📦 **AUTOMATED WEEKLY BACKUP ({get_brand_name()})**")
-                os.remove(path)
+                safe_remove_file(path)
             except Exception as e:
                 logger.error(f"Gagal backup mingguan: {e}")
 
@@ -6240,7 +6704,7 @@ async def test_briefing_command(update: Update, context: ContextTypes.DEFAULT_TY
     if os.path.exists(audio_path):
         with open(audio_path, 'rb') as voice:
             await update.message.reply_voice(voice=voice, caption=f"🌅 **MORNING CEO BRIEFING ({get_brand_name()})**\n\n{script[:900]}", parse_mode="Markdown")
-        os.remove(audio_path)
+        safe_remove_file(audio_path)
 
 async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -6257,7 +6721,7 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
         if chart_path and os.path.exists(chart_path):
             with open(chart_path, 'rb') as photo:
                 await query.message.reply_photo(photo=photo, caption=msg[:1024], parse_mode="Markdown")
-            os.remove(chart_path)
+            safe_remove_file(chart_path)
         else:
             await query.message.reply_text(msg[:4000])
     elif data == "menu_stock":
@@ -6284,7 +6748,7 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
         if os.path.exists(audio_path):
             with open(audio_path, 'rb') as voice:
                 await query.message.reply_voice(voice=voice, caption=f"🌅 **MORNING CEO BRIEFING ({get_brand_name()})**\n\n{script[:900]}", parse_mode="Markdown")
-            os.remove(audio_path)
+            safe_remove_file(audio_path)
     elif data == "menu_health":
         if role != 'owner': return await query.message.reply_text("⛔ Khusus Owner.")
         await query.message.reply_text(get_system_health_report()[:4000], parse_mode="Markdown")
@@ -6296,7 +6760,7 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
         path = await asyncio.to_thread(db_export_excel, branch_id)
         with open(path, 'rb') as doc:
             await query.message.reply_document(document=InputFile(doc, filename=os.path.basename(path)), caption="📁 Excel Pro siap!")
-        os.remove(path)
+        safe_remove_file(path)
     elif data == "menu_voice":
         if role not in ('owner', 'manager'): return await query.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
         audio, text = await asyncio.to_thread(db_generate_gtts_audio, branch_id)
@@ -6596,7 +7060,7 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
                             caption=f"📄 **PDF Purchase Order ({get_brand_name()}) Siap!**",
                             parse_mode="Markdown"
                         )
-                    os.remove(pdf_path)
+                    safe_remove_file(pdf_path)
                     return
         except Exception as e:
             logger.error(f"PDF PO PARSE ERROR: {e}")
@@ -6613,7 +7077,7 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
             pdf_path = await asyncio.to_thread(generate_invoice_pdf, cust, amt, branch_id)
             with open(pdf_path, 'rb') as doc:
                 await update.message.reply_document(document=InputFile(doc, filename=pdf_path), caption=f"📄 **PDF Invoice B2B ({get_brand_name()}) Siap!**", parse_mode="Markdown")
-            os.remove(pdf_path)
+            safe_remove_file(pdf_path)
             return
         except: pass
         await update.message.reply_text("⚠️ Format: `pdf invoice [NamaPelanggan] [Nominal]`", parse_mode="Markdown")
@@ -6886,7 +7350,7 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         if os.path.exists(audio_path):
             with open(audio_path, 'rb') as voice:
                 await update.message.reply_voice(voice=voice, caption=f"🌅 **MORNING CEO BRIEFING ({get_brand_name()})**\n\n{script[:900]}", parse_mode="Markdown")
-            os.remove(audio_path)
+            safe_remove_file(audio_path)
         return
     if intent == "CHECK_STOCK":
         return await update.message.reply_text(db_get_branch_stock_report(target_b_id)[:4000], parse_mode="Markdown")
@@ -6911,7 +7375,7 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         excel_path = await asyncio.to_thread(db_export_excel, target_b_id)
         with open(excel_path, 'rb') as doc:
             await update.message.reply_document(document=InputFile(doc, filename=os.path.basename(excel_path)), caption="📁 **Excel Pro siap!**", parse_mode="Markdown")
-        os.remove(excel_path)
+        safe_remove_file(excel_path)
         return
     if intent == "PURCHASE_ORDER":
         if role not in ('owner', 'manager', 'staff_gudang'): return await update.message.reply_text("⛔ Akses ditolak.")
@@ -6923,7 +7387,7 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         if chart_path and os.path.exists(chart_path):
             with open(chart_path, 'rb') as photo:
                 await update.message.reply_photo(photo=photo, caption=msg[:1024], parse_mode="Markdown")
-            os.remove(chart_path)
+            safe_remove_file(chart_path)
         else:
             await update.message.reply_text(msg[:4000])
         return
@@ -6977,6 +7441,7 @@ def main():
     init_db()
     init_local_sqlite()
     init_connection_pool()
+    cleanup_stale_temp_files(3600)
 
     telegram_app = Application.builder().token(TELEGRAM_TOKEN).build()
 
