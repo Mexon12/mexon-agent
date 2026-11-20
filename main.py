@@ -99,12 +99,11 @@ try:
     from google import genai as _new_genai
     from google.genai import types as _new_genai_types
     _HAS_NEW_GENAI = True
-    _legacy_genai = None
 except ImportError:
     _new_genai = None
     _new_genai_types = None
     _HAS_NEW_GENAI = False
-    import google.generativeai as _legacy_genai
+_legacy_genai = None
 
 # Opsional: Integrasi WhatsApp Gateway (Fonnte/Wablas/Generic) & QRIS
 WA_API_URL = os.getenv("WA_API_URL", "")
@@ -7639,6 +7638,14 @@ def main():
     else:
         threading.Thread(target=run_fastapi_server, daemon=True).start()
         logger.info(f"✅ {get_brand_name()} v19.0 Berjalan (Polling + FastAPI)!")
+        try:
+            requests.post(
+                f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/deleteWebhook",
+                json={"drop_pending_updates": False},
+                timeout=(3, 6)
+            )
+        except Exception:
+            pass
         while True:
             try:
                 telegram_app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
