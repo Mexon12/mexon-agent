@@ -3713,17 +3713,23 @@ def authenticate_web_user(name_input: str, pin_input: str):
     conn = get_db_connection()
     cur = conn.cursor()
     try:
+        for admin_id in ADMIN_IDS:
+            cur.execute(
+                "INSERT INTO users (telegram_id, display_name, role, branch_id, shift_pin, status) VALUES (%s, %s, 'owner', 1, %s, 'ACTIVE') ON CONFLICT (telegram_id) DO NOTHING;",
+                (admin_id, f"Owner_{admin_id}", DEFAULT_INITIAL_PIN)
+            )
         cur.execute("""
             SELECT telegram_id, COALESCE(NULLIF(TRIM(display_name), ''), 'User_' || telegram_id::text), role, branch_id, shift_pin
             FROM users
             WHERE status = 'ACTIVE'
               AND (
                   LOWER(TRIM(COALESCE(display_name, ''))) = LOWER(%s)
-                  OR (NULLIF(TRIM(COALESCE(display_name, '')), '') IS NULL AND ('user_' || telegram_id::text) = LOWER(%s))
+                  OR ('user_' || telegram_id::text) = LOWER(%s)
+                  OR ('owner_' || telegram_id::text) = LOWER(%s)
               )
             ORDER BY CASE WHEN LOWER(TRIM(COALESCE(display_name, ''))) = LOWER(%s) THEN 0 ELSE 1 END
             LIMIT 1;
-        """, (clean_name, clean_name, clean_name))
+        """, (clean_name, clean_name, clean_name, clean_name))
         row = cur.fetchone()
 
         if not row:
@@ -4684,8 +4690,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
       }}
     }});
 
-    function logoutWeb() {{
-      async function handleBarcodeScanEnter() {{
+    async function handleBarcodeScanEnter() {{
       const scInp = document.getElementById("barcodeScannerInput");
       const rawCode = (scInp ? scInp.value : "").trim();
       if (!rawCode) return;
@@ -4728,7 +4733,8 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
       }}
     }}
 
-    if (authToken) {{
+    function logoutWeb() {{
+      if (authToken) {{
         fetch("/api/web/logout", {{
           method: "POST",
           headers: {{ "X-Web-Token": authToken }}
