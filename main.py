@@ -463,36 +463,71 @@ def generate_receipt_pdf(sale_id: int, branch_id: int) -> str:
     if not row:
         raise ValueError("Transaksi tidak ditemukan untuk dicetak struknya.")
     sid, pname, qty, rev, disc, tax_amt, pm, created_at = row
+    qty_int = max(int(qty or 0), 1)
+    rev_flt = float(rev or 0.0)
+    disc_flt = float(disc or 0.0)
+    tax_flt = float(tax_amt or 0.0)
+    unit_price = rev_flt / qty_int
+
     pdf = MexonExecutivePDF("STRUK PEMBAYARAN", f"TRX-{sid}", brand, b_name)
     pdf.alias_nb_pages()
     pdf.add_page()
+
+    # Metadata transaksi (gunakan new_x/new_y agar kursor Y turun ke baris berikutnya)
     pdf.set_font("Helvetica", "", 10)
+    pdf.set_text_color(30, 41, 59)
     pdf.set_x(12)
-    pdf.cell(0, 7, f"No. Transaksi : TRX-{sid}")
+    pdf.cell(42, 7, "No. Transaksi", new_x="RIGHT", new_y="TOP")
+    pdf.cell(144, 7, f": TRX-{sid}", new_x="LMARGIN", new_y="NEXT")
+
     pdf.set_x(12)
-    pdf.cell(0, 7, f"Waktu         : {created_at}")
+    pdf.cell(42, 7, "Waktu", new_x="RIGHT", new_y="TOP")
+    pdf.cell(144, 7, f": {safe_pdf_text(str(created_at))}", new_x="LMARGIN", new_y="NEXT")
+
     pdf.set_x(12)
-    pdf.cell(0, 7, f"Metode Bayar  : {safe_pdf_text(str(pm))}")
-    pdf.ln(4)
+    pdf.cell(42, 7, "Metode Bayar", new_x="RIGHT", new_y="TOP")
+    pdf.cell(144, 7, f": {safe_pdf_text(str(pm))}", new_x="LMARGIN", new_y="NEXT")
+
+    pdf.ln(5)
+
+    # Header tabel item
     pdf.set_fill_color(15, 23, 42)
     pdf.set_text_color(255, 255, 255)
     pdf.set_font("Helvetica", "B", 9.5)
     pdf.set_x(12)
-    pdf.cell(96, 9, "Item", fill=True)
-    pdf.cell(24, 9, "Qty", fill=True, align="C")
-    pdf.cell(66, 9, "Total", fill=True, align="R")
+    pdf.cell(92, 9, "Item", fill=True, align="L", new_x="RIGHT", new_y="TOP")
+    pdf.cell(22, 9, "Qty", fill=True, align="C", new_x="RIGHT", new_y="TOP")
+    pdf.cell(36, 9, "Harga", fill=True, align="R", new_x="RIGHT", new_y="TOP")
+    pdf.cell(36, 9, "Total", fill=True, align="R", new_x="LMARGIN", new_y="NEXT")
+
+    # Baris item
+    pdf.set_fill_color(248, 250, 252)
     pdf.set_text_color(30, 41, 59)
     pdf.set_font("Helvetica", "", 9.5)
     pdf.set_x(12)
-    pdf.cell(96, 9, safe_pdf_text(str(pname)), border="B")
-    pdf.cell(24, 9, f"{qty} pcs", border="B", align="C")
-    pdf.cell(66, 9, f"Rp {float(rev):,.0f}", border="B", align="R")
-    pdf.ln(4)
+    pdf.cell(92, 10, safe_pdf_text(str(pname)), border="B", fill=True, align="L", new_x="RIGHT", new_y="TOP")
+    pdf.cell(22, 10, f"{qty_int} pcs", border="B", fill=True, align="C", new_x="RIGHT", new_y="TOP")
+    pdf.cell(36, 10, f"Rp {unit_price:,.0f}", border="B", fill=True, align="R", new_x="RIGHT", new_y="TOP")
+    pdf.cell(36, 10, f"Rp {rev_flt:,.0f}", border="B", fill=True, align="R", new_x="LMARGIN", new_y="NEXT")
+
+    pdf.ln(6)
+
+    # Ringkasan Diskon, PPN & Total Bayar
+    pdf.set_font("Helvetica", "", 9.5)
+    pdf.set_text_color(71, 85, 105)
     pdf.set_x(12)
-    pdf.cell(0, 6, f"Diskon: Rp {float(disc or 0):,.0f} | PPN: Rp {float(tax_amt or 0):,.0f}")
+    pdf.cell(186, 6.5, f"Diskon: Rp {disc_flt:,.0f}   |   PPN: Rp {tax_flt:,.0f}", align="R", new_x="LMARGIN", new_y="NEXT")
+
+    pdf.ln(3)
+    pdf.set_x(102)
+    pdf.set_fill_color(254, 243, 199)
+    pdf.set_draw_color(217, 119, 6)
+    pdf.set_line_width(0.5)
     pdf.set_font("Helvetica", "B", 11)
-    pdf.set_x(12)
-    pdf.cell(0, 8, f"TOTAL BAYAR: Rp {float(rev):,.0f}")
+    pdf.set_text_color(146, 64, 14)
+    pdf.cell(52, 10, "TOTAL BAYAR", border=1, fill=True, align="L", new_x="RIGHT", new_y="TOP")
+    pdf.cell(44, 10, f"Rp {rev_flt:,.0f}", border=1, fill=True, align="R", new_x="LMARGIN", new_y="NEXT")
+
     fname = make_temp_path(f"Struk_TRX_{sid}_{int(time.time())}.pdf")
     pdf.output(fname)
     return fname
