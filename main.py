@@ -58,7 +58,8 @@ def safe_remove_file(filepath: str):
     if not filepath:
         return
     try:
-        safe_remove_file(filepath)
+        if os.path.exists(filepath):
+            os.remove(filepath)
     except Exception as ex:
         logger.warning(f"Gagal menghapus file sementara {filepath}: {ex}")
 
@@ -302,6 +303,62 @@ def db_release_serials_for_return(cur, branch_id: int, product_name: str, qty_re
         """, (f"Retur: {reason}", reason, sid))
         released.append(sn)
     return released
+
+
+def db_lookup_product_by_sn_or_code(branch_id: int, code: str) -> dict:
+    clean_c = (code or "").strip().upper()
+    if not clean_c:
+        return {"ok": False, "message": "Kode scan kosong."}
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("""
+            SELECT product_name, status FROM product_serials
+            WHERE branch_id = %s AND UPPER(serial_number) = %s
+            ORDER BY id DESC LIMIT 1;
+        """, (branch_id, clean_c))
+        srow = cur.fetchone()
+        if srow:
+            pname, st = srow
+            cur.execute(
+                "SELECT id, product_name, price, hpp, stok FROM products_enterprise WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s LIMIT 1;",
+                (pname, branch_id)
+            )
+            prow = cur.fetchone()
+            if prow:
+                return {
+                    "ok": True,
+                    "source": "serial",
+                    "serial_number": clean_c,
+                    "serial_status": str(st),
+                    "id": int(prow[0]),
+                    "product_name": str(prow[1]),
+                    "price": float(prow[2]),
+                    "hpp": float(prow[3]),
+                    "stok": int(prow[4]),
+                }
+
+        cur.execute(
+            "SELECT id, product_name, price, hpp, stok FROM products_enterprise WHERE branch_id = %s AND UPPER(product_name) = %s LIMIT 1;",
+            (branch_id, clean_c)
+        )
+        prow2 = cur.fetchone()
+        if prow2:
+            return {
+                "ok": True,
+                "source": "product_code",
+                "serial_number": "",
+                "serial_status": "",
+                "id": int(prow2[0]),
+                "product_name": str(prow2[1]),
+                "price": float(prow2[2]),
+                "hpp": float(prow2[3]),
+                "stok": int(prow2[4]),
+            }
+        return {"ok": False, "message": f"Kode '{clean_c}' tidak cocok dengan {get_serial_label()} atau produk di cabang ini."}
+    finally:
+        cur.close()
+        release_db_connection(conn)
 
 def db_lookup_serial_history(branch_id: int, serial_code: str) -> str:
     clean_sn = (serial_code or "").strip().upper()
@@ -3537,11 +3594,28 @@ def web_change_own_username(telegram_id: int, new_username: str, branch_id: int)
         return False, "Username harus mengandung huruf (tidak boleh angka saja)."
     if re.fullmatch(r'(?i)(user|owner)_\d{5,}', clean):
         return False, "Gunakan nama kustom tanpa menyertakan ID Telegram."
-    if telegram_id < 0:
-        return False, "Akun karyawan tanpa ID Telegram menggunakan nama dari data HR."
     conn = get_db_connection()
     cur = conn.cursor()
     try:
+        if telegram_id < 0:
+            emp_id = abs(int(telegram_id))
+            cur.execute(
+                "SELECT id FROM employees WHERE LOWER(TRIM(name)) = LOWER(%s) AND id <> %s AND status = 'ACTIVE' LIMIT 1;",
+                (clean, emp_id)
+            )
+            if cur.fetchone():
+                return False, "Username tersebut sudah digunakan akun lain."
+            cur.execute("UPDATE employees SET name = %s WHERE id = %s AND status = 'ACTIVE';", (clean, emp_id))
+            if cur.rowcount == 0:
+                return False, "Akun karyawan tidak ditemukan."
+            cur.execute("UPDATE web_sessions SET display_name = %s WHERE telegram_id = %s;", (clean, telegram_id))
+            conn.commit()
+            for tok, sdata in WEB_SESSIONS.items():
+                if int(sdata.get("telegram_id", 0)) == int(telegram_id):
+                    sdata["name"] = clean
+            log_audit_action(telegram_id, "WEB_SET_USERNAME", f"Mengganti username karyawan menjadi {clean}", branch_id)
+            return True, f"Username berhasil diubah menjadi '{clean}'. Gunakan username baru ini saat login web berikutnya."
+
         cur.execute(
             "SELECT telegram_id FROM users WHERE LOWER(TRIM(COALESCE(display_name, ''))) = LOWER(%s) AND telegram_id <> %s AND status = 'ACTIVE' LIMIT 1;",
             (clean, telegram_id)
@@ -3550,7 +3624,10 @@ def web_change_own_username(telegram_id: int, new_username: str, branch_id: int)
             return False, "Username tersebut sudah digunakan akun lain."
         cur.execute("UPDATE users SET display_name = %s WHERE telegram_id = %s AND status = 'ACTIVE';", (clean, telegram_id))
         if cur.rowcount == 0:
-            return False, "Akun tidak ditemukan."
+            cur.execute(
+                "INSERT INTO users (telegram_id, display_name, role, branch_id, shift_pin, status) VALUES (%s, %s, 'cashier', %s, %s, 'ACTIVE');",
+                (telegram_id, clean, branch_id, DEFAULT_INITIAL_PIN)
+            )
         cur.execute("UPDATE web_sessions SET display_name = %s WHERE telegram_id = %s;", (clean, telegram_id))
         conn.commit()
         for tok, sdata in WEB_SESSIONS.items():
@@ -3559,6 +3636,10 @@ def web_change_own_username(telegram_id: int, new_username: str, branch_id: int)
         log_audit_action(telegram_id, "WEB_SET_USERNAME", f"Mengganti username pribadi menjadi {clean}", branch_id)
         return True, f"Username berhasil diubah menjadi '{clean}'. Gunakan username baru ini saat login web berikutnya."
     except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         return False, f"Gagal mengubah username: {e}"
     finally:
         cur.close()
@@ -4604,7 +4685,50 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
     }});
 
     function logoutWeb() {{
-      if (authToken) {{
+      async function handleBarcodeScanEnter() {{
+      const scInp = document.getElementById("barcodeScannerInput");
+      const rawCode = (scInp ? scInp.value : "").trim();
+      if (!rawCode) return;
+      const sel = document.getElementById("branchSelector");
+      const payload = {{ code: rawCode }};
+      if (sel && sel.value) payload.branch_id = Number(sel.value);
+      try {{
+        const res = await fetch("/api/web/scan-code", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json", "X-Web-Token": authToken }},
+          body: JSON.stringify(payload)
+        }});
+        const json = await res.json();
+        if (!res.ok || !json.item) {{
+          showWebActionBanner(json.detail || `Kode "${{rawCode}}" tidak ditemukan.`, false);
+          return;
+        }}
+        const it = json.item;
+        const prodSel = document.getElementById("posProdSelect");
+        if (prodSel && it.product_name) {{
+          const opt = Array.from(prodSel.options).find(o => o.value.toLowerCase() === String(it.product_name).toLowerCase());
+          if (opt) prodSel.value = opt.value;
+        }}
+        if (it.serial_number) {{
+          const snField = document.querySelector("#webPosForm input[name='serial_numbers']");
+          if (snField) {{
+            const curVals = snField.value.split(/[,\n;]+/).map(s => s.trim().toUpperCase()).filter(Boolean);
+            if (!curVals.includes(String(it.serial_number).toUpperCase())) {{
+              curVals.push(String(it.serial_number).toUpperCase());
+            }}
+            snField.value = curVals.join(", ");
+            const qtyInp = document.getElementById("posQtyInput");
+            if (qtyInp && curVals.length > 0) qtyInp.value = curVals.length;
+          }}
+        }}
+        if (scInp) {{ scInp.value = ""; scInp.focus(); }}
+        showWebActionBanner(`📷 Terdeteksi "${{rawCode}}" → Produk: ${{it.product_name}}${{it.serial_number ? ' | SN: ' + it.serial_number : ''}}`, true);
+      }} catch (err) {{
+        showWebActionBanner("Gagal memproses hasil scan barcode.", false);
+      }}
+    }}
+
+    if (authToken) {{
         fetch("/api/web/logout", {{
           method: "POST",
           headers: {{ "X-Web-Token": authToken }}
@@ -5271,6 +5395,13 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
                 <a href="/qris-display?branch_id=${{dashData.user.branch_id}}" target="_blank" class="px-2.5 py-1 rounded-lg bg-teal-500/15 hover:bg-teal-500/25 border border-teal-500/40 text-[11px] font-semibold text-teal-300 transition">📺 Buka Layar Pelanggan (QRIS Display)</a>
               </div>
               <form id="webPosForm" onsubmit="requestConfirmAction(event, 'pos_checkout', 'Konfirmasi POS Checkout', 'Transaksi penjualan akan diproses, stok & bahan baku BOM otomatis terpotong. Lanjutkan?')" class="space-y-3">
+                <div class="flex gap-2 items-center bg-slate-900/90 border border-teal-500/30 rounded-xl px-3 py-2">
+                  <span class="text-xs font-semibold text-teal-300 shrink-0">📷 Scan / SN:</span>
+                  <input id="barcodeScannerInput" type="text" autocomplete="off" placeholder="Scan barcode atau ketik ${{escapeHtml(dashData.serial_label)}} lalu tekan Enter..."
+                    onkeydown="if(event.key==='Enter'){{event.preventDefault();handleBarcodeScanEnter();}}"
+                    class="flex-1 bg-transparent text-xs text-white placeholder-slate-500 focus:outline-none" />
+                  <button type="button" onclick="handleBarcodeScanEnter()" class="px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-[11px] font-bold cursor-pointer shrink-0">Cari & Tambah</button>
+                </div>
                 <div class="grid grid-cols-2 gap-2">
                   <select id="posProdSelect" name="product_name" required class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white">
                     ${{(dashData.products || []).map(p => `<option value="${{escapeHtml(p.product_name)}}">${{escapeHtml(p.product_name)}} (Stok: ${{p.stok}})</option>`).join("") || '<option value="">Belum ada produk</option>'}}
@@ -6123,6 +6254,22 @@ async def web_chat_history_endpoint(branch_id: int = None, x_web_token: str = He
     uid = int(sess["telegram_id"])
     b_id = int(branch_id) if (sess["role"] == "owner" and branch_id) else int(sess["branch_id"])
     return {"history": await asyncio.to_thread(_get_web_chat_history, f"{uid}:{b_id}")}
+
+
+@app_api.post("/api/web/scan-code")
+async def web_scan_code_endpoint(request: Request, x_web_token: str = Header(None)):
+    sess = _get_web_session(x_web_token or "")
+    if not sess:
+        raise HTTPException(status_code=401, detail="Sesi login berakhir atau tidak valid.")
+    body = await request.json()
+    code = str(body.get("code") or "").strip()
+    role = sess["role"]
+    uid = int(sess["telegram_id"])
+    b_id = int(body.get("branch_id") or sess["branch_id"]) if role == "owner" else int(sess["branch_id"])
+    info = await asyncio.to_thread(db_lookup_product_by_sn_or_code, b_id, code)
+    if not info.get("ok"):
+        raise HTTPException(status_code=404, detail=info.get("message", "Kode tidak ditemukan."))
+    return {"status": "ok", "item": info}
 
 @app_api.post("/api/web/action")
 async def web_execute_action(request: Request, x_web_token: str = Header(None)):
