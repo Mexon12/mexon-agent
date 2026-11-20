@@ -16,3 +16,4 @@ passlib
 bcrypt
 tenacity
 fpdf2
+google-genai    
