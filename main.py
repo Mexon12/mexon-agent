@@ -2709,6 +2709,68 @@ WEB_SESSIONS = {}  # token -> {"telegram_id": int, "name": str, "role": str, "br
 WEB_SESSION_TTL = 60 * 60 * 12  # 12 jam
 WEB_CHAT_HISTORY = {}
 
+def _mask_tg_id(raw_id) -> str:
+    if raw_id is None:
+        return "-"
+    s = str(raw_id).strip()
+    if s in ("", "0", "None", "Sistem"):
+        return "Sistem"
+    digits = re.sub(r'[^0-9]', '', s)
+    if len(digits) >= 5:
+        return f"***{digits[-4:]}"
+    return f"***{digits}" if digits else "-"
+
+def _safe_web_display_name(raw_name: str, tg_id=None) -> str:
+    name = (raw_name or "").strip()
+    if not name:
+        return f"Akun ({_mask_tg_id(tg_id)})"
+    m = re.fullmatch(r'(?i)(user|owner)_(\d{5,})', name)
+    if m:
+        return f"{m.group(1).title()}_***{m.group(2)[-4:]}"
+    if re.fullmatch(r'\d{5,}', name):
+        return _mask_tg_id(name)
+    return name
+
+def _mask_ids_in_text(text: str) -> str:
+    if not text:
+        return ""
+    return re.sub(r' \d{7,15} ', lambda m: f"***{m.group(0)[-4:]}", str(text))
+
+def web_change_own_username(telegram_id: int, new_username: str, branch_id: int):
+    clean = (new_username or "").strip()
+    if len(clean) < 3 or len(clean) > 32:
+        return False, "Username harus terdiri dari 3–32 karakter."
+    if not re.search(r'[A-Za-z]', clean):
+        return False, "Username harus mengandung huruf (tidak boleh angka saja)."
+    if re.fullmatch(r'(?i)(user|owner)_\d{5,}', clean):
+        return False, "Gunakan nama kustom tanpa menyertakan ID Telegram."
+    if telegram_id < 0:
+        return False, "Akun karyawan tanpa ID Telegram menggunakan nama dari data HR."
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "SELECT telegram_id FROM users WHERE LOWER(TRIM(COALESCE(display_name, ''))) = LOWER(%s) AND telegram_id <> %s AND status = 'ACTIVE' LIMIT 1;",
+            (clean, telegram_id)
+        )
+        if cur.fetchone():
+            return False, "Username tersebut sudah digunakan akun lain."
+        cur.execute("UPDATE users SET display_name = %s WHERE telegram_id = %s AND status = 'ACTIVE';", (clean, telegram_id))
+        if cur.rowcount == 0:
+            return False, "Akun tidak ditemukan."
+        cur.execute("UPDATE web_sessions SET display_name = %s WHERE telegram_id = %s;", (clean, telegram_id))
+        conn.commit()
+        for tok, sdata in WEB_SESSIONS.items():
+            if int(sdata.get("telegram_id", 0)) == int(telegram_id):
+                sdata["name"] = clean
+        log_audit_action(telegram_id, "WEB_SET_USERNAME", f"Mengganti username pribadi menjadi {clean}", branch_id)
+        return True, f"Username berhasil diubah menjadi '{clean}'. Gunakan username baru ini saat login web berikutnya."
+    except Exception as e:
+        return False, f"Gagal mengubah username: {e}"
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
 def _create_web_session(user_row: dict) -> str:
     token = secrets.token_urlsafe(32)
     exp_ts = time.time() + WEB_SESSION_TTL
@@ -2771,6 +2833,8 @@ def authenticate_web_user(name_input: str, pin_input: str):
     clean_pin = (pin_input or "").strip()
     if not clean_name or not clean_pin:
         return None, "Username dan PIN wajib diisi."
+    if re.fullmatch(r'\d+', clean_name):
+        return None, "Login menggunakan ID angka mentah dinonaktifkan demi keamanan. Gunakan Username resmi Anda."
 
     conn = get_db_connection()
     cur = conn.cursor()
@@ -2781,12 +2845,11 @@ def authenticate_web_user(name_input: str, pin_input: str):
             WHERE status = 'ACTIVE'
               AND (
                   LOWER(TRIM(COALESCE(display_name, ''))) = LOWER(%s)
-                  OR ('user_' || telegram_id::text) = LOWER(%s)
-                  OR telegram_id::text = %s
+                  OR (NULLIF(TRIM(COALESCE(display_name, '')), '') IS NULL AND ('user_' || telegram_id::text) = LOWER(%s))
               )
             ORDER BY CASE WHEN LOWER(TRIM(COALESCE(display_name, ''))) = LOWER(%s) THEN 0 ELSE 1 END
             LIMIT 1;
-        """, (clean_name, clean_name, clean_name, clean_name))
+        """, (clean_name, clean_name, clean_name))
         row = cur.fetchone()
 
         if not row:
@@ -3116,12 +3179,19 @@ def build_role_dashboard_payload(session_info: dict, requested_branch: int = Non
             "SELECT id, telegram_id, status, start_cash, end_cash, discrepancy, created_at FROM shifts WHERE branch_id = %s ORDER BY id DESC LIMIT 15;",
             conn, params=(active_b,)
         )
-        df_users = pd.read_sql_query(
+        df_all_users_map = pd.read_sql_query(
             "SELECT telegram_id, COALESCE(NULLIF(TRIM(display_name), ''), 'User_' || telegram_id::text) as display_name, role, branch_id, status FROM users WHERE status = 'ACTIVE' ORDER BY role ASC, telegram_id ASC;",
             conn
-        ) if role == "owner" else pd.DataFrame()
+        )
+        df_users = df_all_users_map if role == "owner" else pd.DataFrame()
     finally:
         release_db_connection(conn)
+
+    user_label_map = {}
+    if not df_all_users_map.empty:
+        for _, ur in df_all_users_map.iterrows():
+            tid_int = int(ur["telegram_id"])
+            user_label_map[tid_int] = _safe_web_display_name(str(ur["display_name"]), tid_int)
 
     omset = float(df_sales_active["total_revenue"].sum()) if not df_sales_active.empty else 0.0
     hpp = float(df_sales_active["total_hpp"].sum()) if not df_sales_active.empty else 0.0
@@ -3194,8 +3264,8 @@ def build_role_dashboard_payload(session_info: dict, requested_branch: int = Non
     return {
         "brand": brand,
         "user": {
-            "telegram_id": session_info["telegram_id"],
-            "name": session_info["name"],
+            "masked_id": _mask_tg_id(session_info["telegram_id"]),
+            "name": _safe_web_display_name(session_info["name"], session_info["telegram_id"]),
             "role": role,
             "branch_id": active_b,
             "branch_name": BRANCH_CACHE.get(active_b, f"Cabang {active_b}"),
@@ -3224,18 +3294,45 @@ def build_role_dashboard_payload(session_info: dict, requested_branch: int = Non
         ],
         "payroll": payroll_rows,
         "shifts": [
-            {**r, "created_at": str(r.get("created_at", ""))} for r in (df_shifts.to_dict(orient="records") if not df_shifts.empty else [])
+            {
+                "id": r.get("id"),
+                "cashier_label": user_label_map.get(int(r["telegram_id"]), _mask_tg_id(r.get("telegram_id"))) if pd.notna(r.get("telegram_id")) else "Sistem",
+                "status": r.get("status"),
+                "start_cash": r.get("start_cash"),
+                "end_cash": r.get("end_cash"),
+                "discrepancy": r.get("discrepancy"),
+                "created_at": str(r.get("created_at", "")),
+            }
+            for r in (df_shifts.to_dict(orient="records") if not df_shifts.empty else [])
         ],
         "approvals": [
-            {**r, "created_at": str(r.get("created_at", ""))} for r in (df_approvals.to_dict(orient="records") if not df_approvals.empty else [])
+            {
+                "id": r.get("id"),
+                "requester_label": user_label_map.get(int(r["requester_id"]), _mask_tg_id(r.get("requester_id"))) if pd.notna(r.get("requester_id")) else "Sistem",
+                "action_type": r.get("action_type"),
+                "status": r.get("status"),
+                "created_at": str(r.get("created_at", "")),
+            }
+            for r in (df_approvals.to_dict(orient="records") if not df_approvals.empty else [])
         ],
         "audit_logs": [
-            {**r, "created_at": str(r.get("created_at", ""))} for r in (df_audit.to_dict(orient="records") if not df_audit.empty else [])
+            {
+                "id": r.get("id"),
+                "actor_label": user_label_map.get(int(r["telegram_id"]), _mask_tg_id(r.get("telegram_id"))) if pd.notna(r.get("telegram_id")) else "Sistem",
+                "action": r.get("action"),
+                "details": _mask_ids_in_text(r.get("details", "")),
+                "created_at": str(r.get("created_at", "")),
+            }
+            for r in (df_audit.to_dict(orient="records") if not df_audit.empty else [])
         ],
         "active_users": [
             {
-                **r,
-                "branch_name": BRANCH_CACHE.get(int(r.get("branch_id") or 1), f"Cabang {r.get('branch_id') or 1}")
+                "display_name": _safe_web_display_name(str(r.get("display_name", "")), r.get("telegram_id")),
+                "masked_id": _mask_tg_id(r.get("telegram_id")),
+                "role": r.get("role"),
+                "branch_id": r.get("branch_id"),
+                "status": r.get("status"),
+                "branch_name": BRANCH_CACHE.get(int(r.get("branch_id") or 1), f"Cabang {r.get('branch_id') or 1}"),
             }
             for r in (df_users.to_dict(orient="records") if not df_users.empty else [])
         ],
@@ -3392,6 +3489,9 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
           <div id="sideUserName" class="font-semibold text-white truncate">-</div>
           <div id="sideBranchLabel" class="text-slate-400 text-[11px]">-</div>
         </div>
+        <button onclick="openUsernameModal()" class="w-full py-2 px-3 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-700/70 text-xs font-medium text-amber-300 transition cursor-pointer">
+          Ganti Username
+        </button>
         <div class="flex gap-2">
           <button onclick="openPinModal()" class="flex-1 py-2 px-3 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-700/70 text-xs font-medium text-slate-200 transition cursor-pointer">
             Ganti PIN
@@ -3469,6 +3569,21 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
       <div class="flex justify-end gap-2">
         <button onclick="closePinModal()" class="px-4 py-2 rounded-xl bg-slate-800 text-xs font-medium text-slate-300 cursor-pointer">Batal</button>
         <button onclick="requestConfirmPinChange()" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Simpan PIN</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL GANTI USERNAME -->
+  <div id="usernameModal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="w-full max-w-sm glass-card rounded-2xl p-6 gold-border">
+      <h3 class="text-base font-bold text-white mb-1">Ganti Username Login Web</h3>
+      <p class="text-xs text-slate-400 mb-4">Gunakan nama kustom (3–32 karakter, wajib ada huruf) agar ID Telegram Anda tidak pernah dipakai untuk login.</p>
+      <input id="newUsernameInput" type="text" maxlength="32" placeholder="Username Baru (mis. Mexon)"
+        class="w-full px-3.5 py-2.5 rounded-xl bg-slate-900 border border-slate-700 text-white text-sm mb-3 focus:outline-none focus:border-amber-400" />
+      <div id="usernameModalMsg" class="hidden text-xs mb-3"></div>
+      <div class="flex justify-end gap-2">
+        <button onclick="closeUsernameModal()" class="px-4 py-2 rounded-xl bg-slate-800 text-xs font-medium text-slate-300 cursor-pointer">Batal</button>
+        <button onclick="requestConfirmUsernameChange()" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Simpan Username</button>
       </div>
     </div>
   </div>
@@ -3677,6 +3792,54 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
 
     function closePinModal() {{
       document.getElementById("pinModal").classList.add("hidden");
+    }}
+    function openUsernameModal() {{
+      document.getElementById("usernameModalMsg").classList.add("hidden");
+      document.getElementById("newUsernameInput").value = "";
+      document.getElementById("usernameModal").classList.remove("hidden");
+    }}
+
+    function closeUsernameModal() {{
+      document.getElementById("usernameModal").classList.add("hidden");
+    }}
+
+    function requestConfirmUsernameChange() {{
+      const uname = document.getElementById("newUsernameInput").value.trim();
+      if (!uname) {{
+        const msgEl = document.getElementById("usernameModalMsg");
+        msgEl.textContent = "Masukkan username baru terlebih dahulu.";
+        msgEl.className = "text-xs mb-3 text-rose-400";
+        msgEl.classList.remove("hidden");
+        return;
+      }}
+      openConfirmModal(
+        "Konfirmasi Ganti Username",
+        `Username login web Anda akan diganti menjadi "${{uname}}". Lanjutkan?`,
+        async () => {{ await submitNewUsername(); }}
+      );
+    }}
+
+    async function submitNewUsername() {{
+      const uname = document.getElementById("newUsernameInput").value.trim();
+      const msgEl = document.getElementById("usernameModalMsg");
+      setDataLoadingState(true, "Menyimpan username baru...");
+      try {{
+        const res = await fetch("/api/web/change-username", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json", "X-Web-Token": authToken }},
+          body: JSON.stringify({{ new_username: uname }})
+        }});
+        const json = await res.json();
+        msgEl.textContent = json.message || json.detail;
+        msgEl.className = "text-xs mb-3 " + (res.ok ? "text-emerald-400" : "text-rose-400");
+        msgEl.classList.remove("hidden");
+        if (res.ok) {{
+          await loadDashboardData();
+          setTimeout(closeUsernameModal, 1100);
+        }}
+      }} finally {{
+        setDataLoadingState(false);
+      }}
     }}
 
     async function submitNewPin() {{
@@ -4140,7 +4303,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
           <tr class="hover:bg-slate-800/35 transition">
             <td class="py-2.5 px-4 text-slate-400">#${{escapeHtml(a.id)}}</td>
             <td class="py-2.5 px-4 font-semibold text-white">${{escapeHtml(a.action_type)}}</td>
-            <td class="py-2.5 px-4 text-slate-300">${{escapeHtml(a.requester_id)}}</td>
+            <td class="py-2.5 px-4 text-slate-300">${{escapeHtml(a.requester_label)}}</td>
             <td class="py-2.5 px-4"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${{a.status === 'APPROVED' ? 'bg-emerald-500/15 text-emerald-300' : (a.status === 'PENDING' ? 'bg-amber-500/15 text-amber-300' : 'bg-rose-500/15 text-rose-300')}}">${{escapeHtml(a.status)}}</span></td>
             <td class="py-2.5 px-4">${{a.status === 'PENDING' ? `<button onclick="requestConfirmDecision(${{Number(a.id)}}, 'approve')" class="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-bold mr-1 cursor-pointer">Setujui</button><button onclick="requestConfirmDecision(${{Number(a.id)}}, 'reject')" class="px-2.5 py-1 rounded bg-rose-700 hover:bg-rose-600 text-white text-[10px] font-bold cursor-pointer">Tolak</button>` : '-'}}</td>
           </tr>
@@ -4148,14 +4311,14 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         const audRows = (dashData.audit_logs || []).map(l => `
           <tr class="hover:bg-slate-800/35 transition">
             <td class="py-2.5 px-4 font-semibold text-amber-300">${{escapeHtml(l.action)}}</td>
-            <td class="py-2.5 px-4 text-slate-300">${{escapeHtml(l.telegram_id)}}</td>
+            <td class="py-2.5 px-4 text-slate-300">${{escapeHtml(l.actor_label)}}</td>
             <td class="py-2.5 px-4 text-slate-300">${{escapeHtml(l.details)}}</td>
           </tr>
         `).join("");
         const userRows = (dashData.active_users || []).map(u => `
           <tr class="hover:bg-slate-800/35 transition">
             <td class="py-2.5 px-4 font-semibold text-white">${{escapeHtml(u.display_name)}}</td>
-            <td class="py-2.5 px-4 text-slate-400">${{escapeHtml(u.telegram_id)}}</td>
+            <td class="py-2.5 px-4 text-slate-400">${{escapeHtml(u.masked_id)}}</td>
             <td class="py-2.5 px-4 text-amber-300 font-bold">${{escapeHtml(String(u.role || '').toUpperCase())}}</td>
             <td class="py-2.5 px-4 text-slate-300">${{escapeHtml(u.branch_name)}}</td>
             <td class="py-2.5 px-4 text-emerald-400">${{escapeHtml(u.status)}}</td>
@@ -4195,7 +4358,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
           </div>
           <div class="glass-card rounded-2xl p-6">
             <h3 class="text-sm font-bold text-white mb-4">Daftar Akun Aktif (Owner)</h3>
-            ${{tableHtml(["Nama", "ID", "Role", "Cabang", "Status"], userRows)}}
+            ${{tableHtml(["Nama", "ID (Tersamar)", "Role", "Cabang", "Status"], userRows)}}
           </div>
           <div class="glass-card rounded-2xl p-6">
             <h3 class="text-sm font-bold text-white mb-4">Riwayat & Status Approval</h3>
@@ -4203,7 +4366,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
           </div>
           <div class="glass-card rounded-2xl p-6">
             <h3 class="text-sm font-bold text-white mb-4">Jejak Aktivitas Audit (Audit Trail)</h3>
-            ${{tableHtml(["Aksi", "Aktor ID", "Detail"], audRows)}}
+            ${{tableHtml(["Aksi", "Aktor", "Detail"], audRows)}}
           </div>
         `;
       }} else if (currentTab === "cashier") {{
@@ -4606,7 +4769,13 @@ async def web_login_endpoint(request: Request):
         raise HTTPException(status_code=401, detail=err_msg or "Login gagal.")
     clear_web_login_attempts(client_ip)
     token = _create_web_session(user_info)
-    return {"token": token, "user": user_info}
+    safe_user_resp = {
+        "name": _safe_web_display_name(user_info["name"], user_info["telegram_id"]),
+        "masked_id": _mask_tg_id(user_info["telegram_id"]),
+        "role": user_info["role"],
+        "branch_id": user_info["branch_id"],
+    }
+    return {"token": token, "user": safe_user_resp}
 
 @app_api.get("/api/web/dashboard")
 async def web_dashboard_data(branch_id: int = None, period: str = "all", x_web_token: str = Header(None)):
@@ -4615,6 +4784,18 @@ async def web_dashboard_data(branch_id: int = None, period: str = "all", x_web_t
         raise HTTPException(status_code=401, detail="Sesi login berakhir atau tidak valid.")
     payload = await asyncio.to_thread(build_role_dashboard_payload, sess, branch_id, period)
     return JSONResponse(content=payload)
+
+@app_api.post("/api/web/change-username")
+async def web_change_username_endpoint(request: Request, x_web_token: str = Header(None)):
+    sess = _get_web_session(x_web_token or "")
+    if not sess:
+        raise HTTPException(status_code=401, detail="Sesi login berakhir atau tidak valid.")
+    body = await request.json()
+    new_username = str(body.get("new_username") or "").strip()
+    ok, msg = await asyncio.to_thread(web_change_own_username, sess["telegram_id"], new_username, sess["branch_id"])
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    return {"status": "ok", "message": msg}
 
 @app_api.post("/api/web/change-pin")
 async def web_change_pin_endpoint(request: Request, x_web_token: str = Header(None)):
@@ -5580,6 +5761,11 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
             msg = db_reset_pin_for_user_or_role(user_id, parts[2], parts[3], branch_id)
             return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
         return await update.message.reply_text("⚠️ Format: `reset pin [Role/TelegramID] [PIN_Angka]`\nContoh: `reset pin cashier 0000`", parse_mode="Markdown")
+
+    if user_text.startswith("set username"):
+        new_uname = full_text[len("set username"):].strip()
+        ok, msg = web_change_own_username(user_id, new_uname, branch_id)
+        return await update.message.reply_text(("✅ " if ok else "⚠️ ") + msg)
 
     if user_text.startswith("set pin"):
         match = re.search(r'set pin\s+(.+)', full_text)
