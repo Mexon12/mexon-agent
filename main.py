@@ -2734,7 +2734,7 @@ def _safe_web_display_name(raw_name: str, tg_id=None) -> str:
 def _mask_ids_in_text(text: str) -> str:
     if not text:
         return ""
-    return re.sub(r' \d{7,15} ', lambda m: f"***{m.group(0)[-4:]}", str(text))
+    return re.sub(r'\b\d{7,15}\b', lambda m: f"***{m.group(0)[-4:]}", str(text))
 
 def web_change_own_username(telegram_id: int, new_username: str, branch_id: int):
     clean = (new_username or "").strip()
@@ -3368,6 +3368,10 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
     .num-tabular {{
       font-variant-numeric: tabular-nums;
     }}
+    .pin-mask {{
+      -webkit-text-security: disc;
+      text-security: disc;
+    }}
     .glass-card {{
       background: linear-gradient(160deg, rgba(17, 25, 46, 0.88) 0%, rgba(8, 13, 25, 0.94) 100%);
       backdrop-filter: blur(18px);
@@ -3438,12 +3442,12 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
       <form id="loginForm" class="space-y-3" autocomplete="off">
         <div>
           <label class="block text-[11px] font-medium text-slate-300 mb-1">Username</label>
-          <input id="loginName" type="text" required placeholder="Username" autocomplete="username"
+          <input id="loginName" type="text" required placeholder="Username" autocomplete="off" data-lpignore="true" data-form-type="other"
             class="w-full px-3.5 py-2 rounded-xl bg-slate-900/90 border border-slate-700/80 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 transition" />
         </div>
         <div>
           <label class="block text-[11px] font-medium text-slate-300 mb-1">PIN</label>
-          <input id="loginPin" type="password" inputmode="numeric" required placeholder="PIN" autocomplete="current-password"
+          <input id="loginPin" type="password" inputmode="numeric" required placeholder="PIN" autocomplete="off" data-lpignore="true" data-form-type="other"
             class="w-full px-3.5 py-2 rounded-xl bg-slate-900/90 border border-slate-700/80 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 transition" />
         </div>
         <div id="loginError" class="hidden text-[11px] text-rose-300 bg-rose-950/60 border border-rose-800/60 rounded-xl px-3 py-2"></div>
@@ -3563,8 +3567,8 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
     <div class="w-full max-w-sm glass-card rounded-2xl p-6 gold-border">
       <h3 class="text-base font-bold text-white mb-1">Ganti PIN Pribadi</h3>
       <p class="text-xs text-slate-400 mb-4">Masukkan PIN baru (4–8 digit angka) untuk login web dan otorisasi shift.</p>
-      <input id="newPinInput" type="password" inputmode="numeric" maxlength="8" placeholder="PIN Baru"
-        class="w-full px-3.5 py-2.5 rounded-xl bg-slate-900 border border-slate-700 text-white text-sm mb-3 focus:outline-none focus:border-amber-400" />
+      <input id="newPinInput" type="text" inputmode="numeric" maxlength="8" autocomplete="off" spellcheck="false" data-lpignore="true" placeholder="PIN Baru"
+        class="w-full px-3.5 py-2.5 rounded-xl bg-slate-900 border border-slate-700 text-white text-sm mb-3 focus:outline-none focus:border-amber-400 pin-mask" />
       <div id="pinModalMsg" class="hidden text-xs mb-3"></div>
       <div class="flex justify-end gap-2">
         <button onclick="closePinModal()" class="px-4 py-2 rounded-xl bg-slate-800 text-xs font-medium text-slate-300 cursor-pointer">Batal</button>
@@ -3578,7 +3582,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
     <div class="w-full max-w-sm glass-card rounded-2xl p-6 gold-border">
       <h3 class="text-base font-bold text-white mb-1">Ganti Username Login Web</h3>
       <p class="text-xs text-slate-400 mb-4">Gunakan nama kustom (3–32 karakter, wajib ada huruf) agar ID Telegram Anda tidak pernah dipakai untuk login.</p>
-      <input id="newUsernameInput" type="text" maxlength="32" placeholder="Username Baru (mis. Mexon)"
+      <input id="newUsernameInput" type="text" maxlength="32" autocomplete="off" spellcheck="false" data-lpignore="true" placeholder="Username Baru (mis. Mexon)"
         class="w-full px-3.5 py-2.5 rounded-xl bg-slate-900 border border-slate-700 text-white text-sm mb-3 focus:outline-none focus:border-amber-400" />
       <div id="usernameModalMsg" class="hidden text-xs mb-3"></div>
       <div class="flex justify-end gap-2">
@@ -4413,15 +4417,15 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
               <button type="submit" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Proses Transaksi POS</button>
             </form>
 
-            <form onsubmit="requestConfirmAction(event, 'shift_manage', 'Konfirmasi Shift Kasir', 'Proses Buka/Tutup Shift kasir dengan nominal kas dan PIN ini?')" class="glass-card rounded-2xl p-5 space-y-3">
+            <form autocomplete="off" onsubmit="requestConfirmAction(event, 'shift_manage', 'Konfirmasi Shift Kasir', 'Proses Buka/Tutup Shift kasir dengan nominal kas dan PIN ini?')" class="glass-card rounded-2xl p-5 space-y-3">
               <h3 class="text-sm font-bold text-white">Buka / Tutup Shift Kasir</h3>
               <div class="grid grid-cols-3 gap-2">
-                <select name="shift_action" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white">
+                <select name="shift_action" autocomplete="off" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white">
                   <option value="OPEN">Buka Shift</option>
                   <option value="CLOSE">Tutup Shift</option>
                 </select>
-                <input name="cash" type="number" min="0" required placeholder="Kas Awal / Fisik (Rp)" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
-                <input name="pin" type="password" inputmode="numeric" required placeholder="PIN Shift" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                <input name="cash" type="number" min="0" required autocomplete="off" data-lpignore="true" data-form-type="other" readonly onfocus="this.removeAttribute('readonly');" placeholder="Kas Awal / Fisik (Rp)" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                <input name="pin" type="text" inputmode="numeric" maxlength="8" required autocomplete="off" spellcheck="false" data-lpignore="true" data-form-type="other" readonly onfocus="this.removeAttribute('readonly');" placeholder="PIN Shift" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white pin-mask" />
               </div>
               <button type="submit" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 text-xs font-bold cursor-pointer">Eksekusi Shift</button>
             </form>
