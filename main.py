@@ -6227,12 +6227,13 @@ async def web_dashboard_data(branch_id: int = None, period: str = "all", x_web_t
     return JSONResponse(content=payload)
 
 @app_api.post("/api/web/change-username")
+@app_api.post("/api/web/update-username")
 async def web_change_username_endpoint(request: Request, x_web_token: str = Header(None)):
     sess = _get_web_session(x_web_token or "")
     if not sess:
         raise HTTPException(status_code=401, detail="Sesi login berakhir atau tidak valid.")
     body = await request.json()
-    new_username = str(body.get("new_username") or "").strip()
+    new_username = str(body.get("new_username") or body.get("username") or "").strip()
     ok, msg = await asyncio.to_thread(web_change_own_username, sess["telegram_id"], new_username, sess["branch_id"])
     if not ok:
         raise HTTPException(status_code=400, detail=msg)
