@@ -645,8 +645,10 @@ db_pool = None
 def init_connection_pool():
     global db_pool
     try:
-        db_pool = pool.SimpleConnectionPool(1, 20, DATABASE_URL)
-        logger.info("✅ Database Connection Pool berhasil dibuat.")
+        min_c = max(1, int(os.getenv("DB_POOL_MIN", "2")))
+        max_c = max(min_c, int(os.getenv("DB_POOL_MAX", "30")))
+        db_pool = pool.ThreadedConnectionPool(min_c, max_c, DATABASE_URL)
+        logger.info(f"✅ Database ThreadedConnectionPool berhasil dibuat ({min_c}-{max_c} koneksi).")
     except Exception as e:
         logger.error(f"❌ Gagal membuat connection pool: {e}")
 
@@ -1195,7 +1197,7 @@ def db_direct_pos_checkout(telegram_id: int, branch_id: int, product_name: str, 
     conn = get_db_connection()
     cur = conn.cursor()
     try:
-        cur.execute("SELECT product_name, price, hpp, stok FROM products_enterprise WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (product_name.strip(), branch_id))
+        cur.execute("SELECT product_name, price, hpp, stok FROM products_enterprise WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s FOR UPDATE;", (product_name.strip(), branch_id))
         row = cur.fetchone()
         if not row:
             return f"⚠️ Produk '{product_name}' tidak ditemukan di cabang ini."
@@ -3018,7 +3020,7 @@ def db_web_cart_checkout(telegram_id: int, branch_id: int, payment_method: str =
         validated_items = []
         for p_name, qty, price, hpp in items:
             q_i = int(qty)
-            cur.execute("SELECT stok, price, hpp FROM products_enterprise WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (p_name, branch_id))
+            cur.execute("SELECT stok, price, hpp FROM products_enterprise WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s FOR UPDATE;", (p_name, branch_id))
             prow = cur.fetchone()
             if not prow or int(prow[0]) < q_i:
                 avail = int(prow[0]) if prow else 0
@@ -5981,7 +5983,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         (isSuccess
           ? "bg-slate-900/95 border-emerald-500/50 text-emerald-200"
           : "bg-slate-900/95 border-rose-500/50 text-rose-200");
-      el.textContent = String(message || "").replace(/\*\*/g, "").slice(0, 220);
+      el.textContent = String(message || "").split("**").join("").slice(0, 220);
       container.appendChild(el);
       setTimeout(() => {{
         el.style.opacity = "0";
