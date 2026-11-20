@@ -788,7 +788,7 @@ def load_brand_cache():
     conn = get_db_connection()
     cur = conn.cursor()
     try:
-        cur.execute("SELECT setting_key, setting_value FROM company_settings WHERE setting_key IN ('brand_name', 'qris_static_payload');")
+        cur.execute("SELECT setting_key, setting_value FROM company_settings WHERE setting_key IN ('brand_name', 'qris_static_payload', 'track_serial', 'serial_label');")
         for k, v in cur.fetchall():
             if k == "brand_name" and v:
                 BRAND_CACHE["brand_name"] = v
@@ -5488,13 +5488,14 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
                 <a href="/qris-display?branch_id=${{dashData.user.branch_id}}" target="_blank" class="px-2.5 py-1 rounded-lg bg-teal-500/15 hover:bg-teal-500/25 border border-teal-500/40 text-[11px] font-semibold text-teal-300 transition">📺 Buka Layar Pelanggan (QRIS Display)</a>
               </div>
               <form id="webPosForm" onsubmit="requestConfirmAction(event, 'pos_checkout', 'Konfirmasi POS Checkout', 'Transaksi penjualan akan diproses, stok & bahan baku BOM otomatis terpotong. Lanjutkan?')" class="space-y-3">
+                ${{dashData.track_serial ? `
                 <div class="flex gap-2 items-center bg-slate-900/90 border border-teal-500/30 rounded-xl px-3 py-2">
-                  <span class="text-xs font-semibold text-teal-300 shrink-0">📷 Scan / SN:</span>
+                  <span class="text-xs font-semibold text-teal-300 shrink-0">📷 Scan / ${{escapeHtml(dashData.serial_label)}}:</span>
                   <input id="barcodeScannerInput" type="text" autocomplete="off" placeholder="Scan barcode atau ketik ${{escapeHtml(dashData.serial_label)}} lalu tekan Enter..."
                     onkeydown="if(event.key==='Enter'){{event.preventDefault();handleBarcodeScanEnter();}}"
                     class="flex-1 bg-transparent text-xs text-white placeholder-slate-500 focus:outline-none" />
                   <button type="button" onclick="handleBarcodeScanEnter()" class="px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-[11px] font-bold cursor-pointer shrink-0">Cari & Tambah</button>
-                </div>
+                </div>` : ''}}
                 <div class="grid grid-cols-2 gap-2">
                   <select id="posProdSelect" name="product_name" required class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white">
                     ${{(dashData.products || []).map(p => `<option value="${{escapeHtml(p.product_name)}}">${{escapeHtml(p.product_name)}} (Stok: ${{p.stok}})</option>`).join("") || '<option value="">Belum ada produk</option>'}}
