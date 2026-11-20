@@ -272,6 +272,144 @@ def db_release_serials_for_return(cur, branch_id: int, product_name: str, qty_re
         released.append(sn)
     return released
 
+def db_lookup_serial_history(branch_id: int, serial_code: str) -> str:
+    clean_sn = (serial_code or "").strip().upper()
+    lbl = get_serial_label()
+    if not clean_sn:
+        return f"⚠️ Masukkan nomor {lbl} yang ingin dicari."
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("""
+            SELECT product_name, status, COALESCE(notes, '-'),
+                   COALESCE(TO_CHAR(sold_at, 'YYYY-MM-DD HH24:MI'), '-'),
+                   COALESCE(TO_CHAR(created_at, 'YYYY-MM-DD HH24:MI'), '-')
+            FROM product_serials
+            WHERE branch_id = %s AND UPPER(serial_number) = %s;
+        """, (branch_id, clean_sn))
+        row = cur.fetchone()
+    finally:
+        cur.close()
+        release_db_connection(conn)
+    if not row:
+        return f"🔍 **{lbl.upper()} `{clean_sn}`**: Tidak ditemukan di database cabang ini."
+    pname, st, nts, sold_at, created_at = row
+    st_badge = "🔴 SOLD" if st == "SOLD" else "🟢 AVAILABLE"
+    return (
+        f"🔍 **DETAIL {lbl.upper()}: `{clean_sn}`**\n"
+        f"• Produk: **{pname}**\n"
+        f"• Status: {st_badge}\n"
+        f"• Terdaftar: `{created_at}` | Terjual: `{sold_at}`\n"
+        f"• Catatan: {nts}"
+    )
+
+def db_bulk_import_products(admin_id: int, branch_id: int, raw_lines: str) -> str:
+    lines = [ln.strip() for ln in (raw_lines or "").splitlines() if ln.strip()]
+    if not lines:
+        return "⚠️ Masukkan daftar produk (satu per baris): `Nama | HPP | HargaJual | Stok | SN_Opsional`"
+    conn = get_db_connection()
+    cur = conn.cursor()
+    added_cnt = 0
+    skipped = []
+    try:
+        for idx, ln in enumerate(lines, 1):
+            parts = [p.strip() for p in re.split(r'[|;]+', ln)]
+            if len(parts) < 3:
+                skipped.append(f"Baris {idx}: format kurang lengkap")
+                continue
+            pname = parts[0].title()
+            try:
+                hpp_v = float(re.sub(r'[^0-9.]', '', parts[1].replace(',', '')))
+                price_v = float(re.sub(r'[^0-9.]', '', parts[2].replace(',', '')))
+                stok_v = int(re.sub(r'[^0-9]', '', parts[3])) if len(parts) >= 4 and parts[3] else 0
+            except Exception:
+                skipped.append(f"Baris {idx}: angka HPP/Harga/Stok tidak valid")
+                continue
+            if price_v < hpp_v:
+                skipped.append(f"Baris {idx} ({pname}): Harga jual < HPP")
+                continue
+            sns = parse_serial_codes(parts[4]) if len(parts) >= 5 else []
+            cur.execute(
+                "INSERT INTO products_enterprise (product_name, price, hpp, stok, branch_id) VALUES (%s, %s, %s, %s, %s);",
+                (pname, price_v, hpp_v, stok_v, branch_id)
+            )
+            if sns:
+                db_register_serials_for_product(cur, branch_id, pname, sns, status="AVAILABLE", note="Bulk Import")
+            added_cnt += 1
+        conn.commit()
+        log_audit_action(admin_id, "BULK_IMPORT_PRODUCTS", f"Import {added_cnt} produk ke cabang {branch_id}", branch_id)
+        out = f"📥 **BULK IMPORT PRODUK SELESAI**\n• Berhasil masuk: **{added_cnt} produk**"
+        if skipped:
+            out += "\n• Dilewati:\n  - " + "\n  - ".join(skipped[:8])
+        return out
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return f"❌ Gagal import produk: {e}"
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+def generate_receipt_pdf(sale_id: int, branch_id: int) -> str:
+    brand = safe_pdf_text(get_brand_name())
+    b_name = safe_pdf_text(BRANCH_CACHE.get(branch_id, f"Cabang {branch_id}"))
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        if sale_id > 0:
+            cur.execute("""
+                SELECT id, product_name, qty, total_revenue, discount, tax, COALESCE(payment_method, 'CASH'), created_at
+                FROM sales_transactions WHERE id = %s AND branch_id = %s;
+            """, (sale_id, branch_id))
+        else:
+            cur.execute("""
+                SELECT id, product_name, qty, total_revenue, discount, tax, COALESCE(payment_method, 'CASH'), created_at
+                FROM sales_transactions WHERE branch_id = %s ORDER BY id DESC LIMIT 1;
+            """, (branch_id,))
+        row = cur.fetchone()
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+    if not row:
+        raise ValueError("Transaksi tidak ditemukan untuk dicetak struknya.")
+    sid, pname, qty, rev, disc, tax_amt, pm, created_at = row
+    pdf = MexonExecutivePDF("STRUK PEMBAYARAN", f"TRX-{sid}", brand, b_name)
+    pdf.alias_nb_pages()
+    pdf.add_page()
+    pdf.set_font("Helvetica", "", 10)
+    pdf.set_x(12)
+    pdf.cell(0, 7, f"No. Transaksi : TRX-{sid}", ln=True)
+    pdf.set_x(12)
+    pdf.cell(0, 7, f"Waktu         : {created_at}", ln=True)
+    pdf.set_x(12)
+    pdf.cell(0, 7, f"Metode Bayar  : {safe_pdf_text(str(pm))}", ln=True)
+    pdf.ln(4)
+    pdf.set_fill_color(15, 23, 42)
+    pdf.set_text_color(255, 255, 255)
+    pdf.set_font("Helvetica", "B", 9.5)
+    pdf.set_x(12)
+    pdf.cell(96, 9, "Item", fill=True)
+    pdf.cell(24, 9, "Qty", fill=True, align="C")
+    pdf.cell(66, 9, "Total", fill=True, align="R", ln=True)
+    pdf.set_text_color(30, 41, 59)
+    pdf.set_font("Helvetica", "", 9.5)
+    pdf.set_x(12)
+    pdf.cell(96, 9, safe_pdf_text(str(pname)), border="B")
+    pdf.cell(24, 9, f"{qty} pcs", border="B", align="C")
+    pdf.cell(66, 9, f"Rp {float(rev):,.0f}", border="B", align="R", ln=True)
+    pdf.ln(4)
+    pdf.set_x(12)
+    pdf.cell(0, 6, f"Diskon: Rp {float(disc or 0):,.0f} | PPN: Rp {float(tax_amt or 0):,.0f}", ln=True)
+    pdf.set_font("Helvetica", "B", 11)
+    pdf.set_x(12)
+    pdf.cell(0, 8, f"TOTAL BAYAR: Rp {float(rev):,.0f}", ln=True)
+    fname = f"Struk_TRX_{sid}_{int(time.time())}.pdf"
+    pdf.output(fname)
+    return fname
+
 # Secret token untuk verifikasi Webhook Telegram
 _raw_secret = os.getenv("WEBHOOK_SECRET") or ERP_API_KEY or "mexon_secret_token"
 WEBHOOK_SECRET = re.sub(r'[^A-Za-z0-9_-]', '', _raw_secret)[:256] or "mexon_secret_token"
@@ -1611,7 +1749,7 @@ def send_whatsapp_message(phone: str, message: str) -> str:
                 WA_API_URL,
                 headers={"Authorization": WA_API_TOKEN},
                 data={"target": clean_phone, "message": message},
-                timeout=10
+                timeout=(4, 10)
             )
             if resp.status_code in (200, 201):
                 return f"✅ **WHATSAPP TERKIRIM OTOMATIS**\n• Tujuan: `+{clean_phone}`\n• Pesan berhasil diteruskan via WhatsApp Gateway."
@@ -5512,6 +5650,22 @@ async def web_change_pin_endpoint(request: Request, x_web_token: str = Header(No
         raise HTTPException(status_code=400, detail=msg)
     return {"status": "ok", "message": msg}
 
+@app_api.post("/api/web/logout")
+async def web_logout_endpoint(x_web_token: str = Header(None)):
+    tok = (x_web_token or "").strip()
+    if tok:
+        WEB_SESSIONS.pop(tok, None)
+        try:
+            conn = get_db_connection()
+            cur = conn.cursor()
+            cur.execute("DELETE FROM web_sessions WHERE token = %s;", (tok,))
+            conn.commit()
+            cur.close()
+            release_db_connection(conn)
+        except Exception:
+            pass
+    return {"status": "ok", "message": "Sesi berhasil dicabut."}
+
 @app_api.post("/api/web/chat")
 async def web_chat_endpoint(request: Request, x_web_token: str = Header(None)):
     sess = _get_web_session(x_web_token or "")
@@ -5809,6 +5963,12 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None)):
         res = await asyncio.to_thread(db_add_branch, uid, str(body.get("branch_name") or "").strip())
         return {"status": "ok", "message": res}
 
+    if act == "bulk_import_products":
+        if role not in ("owner", "manager", "staff_gudang"):
+            raise HTTPException(status_code=403, detail="Akses import produk khusus Owner/Manager/Staff Gudang.")
+        res = await asyncio.to_thread(db_bulk_import_products, uid, b_id, str(body.get("rows_text") or ""))
+        return {"status": "ok", "message": res}
+
     raise HTTPException(status_code=400, detail="Aksi tidak dikenali.")
 
 @app_api.get("/api/web/export/excel")
@@ -5830,6 +5990,8 @@ async def web_export_pdf_endpoint(request: Request, x_web_token: str = Header(No
     b_id = int(body.get("branch_id") or sess["branch_id"]) if sess["role"] == "owner" else int(sess["branch_id"])
     if doc_type == "po":
         path = await asyncio.to_thread(generate_po_pdf, str(body.get("supplier") or "Supplier"), str(body.get("product") or "Produk"), int(body.get("qty") or 1), float(body.get("amount") or 0), b_id)
+    elif doc_type == "receipt":
+        path = await asyncio.to_thread(generate_receipt_pdf, int(body.get("sale_id") or 0), b_id)
     else:
         path = await asyncio.to_thread(generate_invoice_pdf, str(body.get("customer") or "Pelanggan B2B"), float(body.get("amount") or 0), b_id)
     return FileResponse(path, filename=os.path.basename(path), media_type="application/pdf", background=BackgroundTask(lambda p=path: os.path.exists(p) and os.remove(p)))
@@ -6363,6 +6525,16 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         msg = db_set_serial_config(user_id, en_sn, lbl_sn, branch_id)
         return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
 
+    if user_text.startswith("cek sn") or user_text.startswith("cek asset"):
+        sn_query = re.sub(r'^(?:cek\s+(?:sn|asset))\s*', '', full_text, flags=re.IGNORECASE).strip()
+        return await update.message.reply_text(db_lookup_serial_history(branch_id, sn_query)[:4000], parse_mode="Markdown")
+
+    if user_text.startswith("import produk"):
+        if role not in ('owner', 'manager', 'staff_gudang'):
+            return await update.message.reply_text("⛔ Akses import produk khusus Owner/Manager/Staff Gudang.")
+        raw_imp = full_text[len("import produk"):].strip()
+        return await update.message.reply_text(db_bulk_import_products(user_id, branch_id, raw_imp)[:4000], parse_mode="Markdown")
+
     if user_text.startswith("wa tagih"):
         if role not in ('owner', 'manager'):
             return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
@@ -6666,9 +6838,11 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         try:
             nums = re.findall(r'\d+', user_text.replace('.', '').replace(',', ''))
             cost, qty = float(nums[-1]), (float(nums[-2]) if len(nums) >= 2 else 1)
+            m_sn_po = re.search(r'(?:sn|asset)\s*[:=]?\s*(.+)$', full_text, flags=re.IGNORECASE)
+            sn_po_str = m_sn_po.group(1).strip() if m_sn_po else ""
             supp = re.search(r'supplier\s+([a-zA-Z0-9\s]+?)(?=\s+untuk|\s+produk|$)', user_text)
             prod = re.search(r'produk\s+([a-zA-Z0-9\s]+?)(?=\s+sebanyak|$)', user_text)
-            await update.message.reply_text(db_add_purchase(user_id, branch_id, supp.group(1).strip().title() if supp else "Umum", prod.group(1).strip().title() if prod else "Barang", int(qty), cost)[:4000], parse_mode="Markdown")
+            await update.message.reply_text(db_add_purchase(user_id, branch_id, supp.group(1).strip().title() if supp else "Umum", prod.group(1).strip().title() if prod else "Barang", int(qty), cost, sn_po_str)[:4000], parse_mode="Markdown")
             return
         except: pass
 
