@@ -237,6 +237,41 @@ def db_consume_serials_for_sale(cur, branch_id: int, product_name: str, qty: int
             """, (branch_id, product_name.strip().title(), sn, sale_ref))
     return True, "", cleaned_sns
 
+def db_release_serials_for_return(cur, branch_id: int, product_name: str, qty_returned: int, serial_codes: list, reason: str = ""):
+    if not is_serial_tracking_enabled():
+        return []
+    lbl = get_serial_label()
+    sns = parse_serial_codes(", ".join(serial_codes or []))
+    if sns:
+        released = []
+        for sn in sns[:int(qty_returned)]:
+            cur.execute("""
+                UPDATE product_serials
+                SET status = 'AVAILABLE', sold_at = NULL,
+                    notes = CASE WHEN COALESCE(notes, '') = '' THEN %s ELSE notes || ' | Retur: ' || %s END
+                WHERE branch_id = %s AND UPPER(serial_number) = UPPER(%s);
+            """, (f"Retur: {reason}", reason, branch_id, sn))
+            released.append(sn)
+        return released
+    # Jika nomor SN tidak disebutkan eksplisit saat retur, lepaskan SN SOLD terbaru untuk produk tersebut sejumlah qty_returned
+    cur.execute("""
+        SELECT id, serial_number FROM product_serials
+        WHERE branch_id = %s AND LOWER(product_name) = LOWER(%s) AND status = 'SOLD'
+        ORDER BY sold_at DESC NULLS LAST, id DESC
+        LIMIT %s;
+    """, (branch_id, product_name.strip(), int(qty_returned)))
+    rows = cur.fetchall()
+    released = []
+    for sid, sn in rows:
+        cur.execute("""
+            UPDATE product_serials
+            SET status = 'AVAILABLE', sold_at = NULL,
+                notes = CASE WHEN COALESCE(notes, '') = '' THEN %s ELSE notes || ' | Retur: ' || %s END
+            WHERE id = %s;
+        """, (f"Retur: {reason}", reason, sid))
+        released.append(sn)
+    return released
+
 # Secret token untuk verifikasi Webhook Telegram
 _raw_secret = os.getenv("WEBHOOK_SECRET") or ERP_API_KEY or "mexon_secret_token"
 WEBHOOK_SECRET = re.sub(r'[^A-Za-z0-9_-]', '', _raw_secret)[:256] or "mexon_secret_token"
@@ -2603,7 +2638,7 @@ def cart_add_item_smart(user_id: int, branch_id: int, line: str, qty: int):
         cur.close()
         release_db_connection(conn)
 
-def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False, payment_method: str = 'CASH', discount: float = 0.0):
+def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False, payment_method: str = 'CASH', discount: float = 0.0, serial_numbers: str = ''):
     conn = get_db_connection()
     if getattr(conn, "closed", 0):
         conn = psycopg2.connect(DATABASE_URL)
@@ -2639,6 +2674,13 @@ def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False, payme
             net_base = max(base_rev - item_disc, 0.0)
             tax_amount = net_base * 0.11 if use_tax else 0.0
             total_rev = net_base + tax_amount
+            if is_serial_tracking_enabled() and serial_numbers:
+                ok_csn, err_csn, used_csns = db_consume_serials_for_sale(
+                    cur, branch_id, p_name, qty, parse_serial_codes(serial_numbers), sale_ref=f"Cart {p_name}"
+                )
+                if not ok_csn:
+                    conn.rollback()
+                    return err_csn
             cur.execute("UPDATE products_enterprise SET stok = stok - %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s RETURNING stok;", (qty, p_name, branch_id))
             stok_row = cur.fetchone()
             sisa_stok = stok_row[0] if stok_row else 0
@@ -2717,7 +2759,7 @@ def db_add_purchase(telegram_id: int, branch_id: int, supplier_name: str, produc
         cur.close()
         release_db_connection(conn)
 
-def db_process_return(telegram_id: int, branch_id: int, sale_id: int, qty_to_return: int, reason: str):
+def db_process_return(telegram_id: int, branch_id: int, sale_id: int, qty_to_return: int, reason: str, serial_numbers: str = ''):
     conn = get_db_connection()
     cur = conn.cursor()
     try:
@@ -2730,9 +2772,11 @@ def db_process_return(telegram_id: int, branch_id: int, sale_id: int, qty_to_ret
         cur.execute("UPDATE products_enterprise SET stok = stok + %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (qty_to_return, prod_name, branch_id))
         cur.execute("INSERT INTO returns_refunds (sale_id, product_name, qty_returned, refund_amount, reason, branch_id) VALUES (%s, %s, %s, %s, %s, %s);",
                     (sale_id, prod_name, qty_to_return, refund_amt, reason, branch_id))
+        released_sns = db_release_serials_for_return(cur, branch_id, prod_name, qty_to_return, parse_serial_codes(serial_numbers), reason=reason)
         conn.commit()
         log_audit_action(telegram_id, "PROCESS_RETURN", f"Retur {qty_to_return}x {prod_name} (Refund: Rp {refund_amt:,.0f})", branch_id)
-        return f"✅ **RETUR BERHASIL**\n• Produk: {qty_to_return}x {prod_name}\n• Refund: `Rp {refund_amt:,.0f}`\n• Alasan: {reason}"
+        sn_ret_info = f"\n• {get_serial_label()} Dipulihkan: `{', '.join(released_sns)}`" if released_sns else ""
+        return f"✅ **RETUR BERHASIL**\n• Produk: {qty_to_return}x {prod_name}{sn_ret_info}\n• Refund: `Rp {refund_amt:,.0f}`\n• Alasan: {reason}"
     except Exception as e:
         return f"❌ Gagal retur: {e}"
     finally:
@@ -4819,6 +4863,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
                 <input name="qty_to_return" type="number" min="1" value="1" required placeholder="Qty Retur" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
               </div>
               <input name="reason" placeholder="Alasan retur" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              ${{dashData.track_serial ? `<input name="serial_numbers" placeholder="${{escapeHtml(dashData.serial_label)}} retur (opsional)" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />` : ''}}
               <button type="submit" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 text-xs font-bold cursor-pointer">Proses Retur</button>
             </form>
             <form onsubmit="submitWebPhotoAudit(event)" class="glass-card rounded-2xl p-5 space-y-3">
@@ -5669,7 +5714,8 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None)):
             db_process_return, uid, b_id,
             int(body.get("sale_id") or 0),
             int(body.get("qty_to_return") or 1),
-            str(body.get("reason") or "Retur via Web").strip()
+            str(body.get("reason") or "Retur via Web").strip(),
+            str(body.get("serial_numbers") or "").strip()
         )
         return {"status": "ok", "message": res}
 
@@ -6535,10 +6581,13 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
             return
 
     if user_text.startswith("retur"):
-        nums = re.findall(r'\d+', user_text)
+        m_sn_ret = re.search(r'(?:sn|asset)\s*[:=]?\s*(.+)$', full_text, flags=re.IGNORECASE)
+        sn_ret_str = m_sn_ret.group(1).strip() if m_sn_ret else ""
+        base_ret_txt = re.sub(r'(?:sn|asset)\s*[:=]?\s*.+$', '', full_text, flags=re.IGNORECASE).strip()
+        nums = re.findall(r'\d+', base_ret_txt)
         if len(nums) >= 2:
-            reason = re.sub(r'retur|\b\d+\b', '', full_text, flags=re.IGNORECASE).strip() or "Retur Pelanggan"
-            await update.message.reply_text(db_process_return(user_id, branch_id, int(nums[0]), int(nums[1]), reason)[:4000], parse_mode="Markdown")
+            reason = re.sub(r'retur|\b\d+\b', '', base_ret_txt, flags=re.IGNORECASE).strip() or "Retur Pelanggan"
+            await update.message.reply_text(db_process_return(user_id, branch_id, int(nums[0]), int(nums[1]), reason, sn_ret_str)[:4000], parse_mode="Markdown")
             return
 
     if role == 'staff_gudang' and any(w in user_text for w in ["checkout", "keranjang", "void", "batalkan", "shift"]):
@@ -6606,7 +6655,9 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         m_disc = re.search(r'diskon\s+(\d+(?:[.,]\d+)?)', user_text)
         if m_disc:
             disc_tg = float(m_disc.group(1).replace('.', '').replace(',', ''))
-        await update.message.reply_text(cart_checkout(user_id, branch_id, use_tax=("pajak" in user_text or "ppn" in user_text), payment_method=pm_tg, discount=disc_tg)[:4000], parse_mode="Markdown")
+        m_sn_chk = re.search(r'(?:sn|asset)\s*[:=]?\s*(.+)$', full_text, flags=re.IGNORECASE)
+        sn_chk_str = m_sn_chk.group(1).strip() if m_sn_chk else ""
+        await update.message.reply_text(cart_checkout(user_id, branch_id, use_tax=("pajak" in user_text or "ppn" in user_text), payment_method=pm_tg, discount=disc_tg, serial_numbers=sn_chk_str)[:4000], parse_mode="Markdown")
         return
 
     if "pembelian" in user_text or "supplier" in user_text:
