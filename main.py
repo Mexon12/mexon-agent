@@ -672,38 +672,107 @@ def is_valid_pin_format(pin: str) -> bool:
     return bool(re.fullmatch(r'\d{4,8}', clean))
 
 # --- 2. RESILIENT AI CALLS (TENACITY + DUAL SDK COMPATIBILITY) ---
-@retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10))
-def call_gemini_ai(prompt, model_name="gemini-3.5-flash-lite", image_data=None, audio_data=None):
-    if not GEMINI_API_KEY:
-        raise RuntimeError("GEMINI_API_KEY belum disetel di environment variables.")
-    if _HAS_NEW_GENAI:
-        client = gemini_client or _new_genai.Client(api_key=GEMINI_API_KEY)
-        if image_data:
-            contents = [prompt, _new_genai_types.Part.from_bytes(data=image_data, mime_type="image/jpeg")]
-        elif audio_data:
-            contents = [prompt, _new_genai_types.Part.from_bytes(data=audio_data, mime_type="audio/ogg")]
-        else:
-            contents = prompt
-        resp = client.models.generate_content(model=model_name, contents=contents)
-        if getattr(resp, "text", None) is None:
-            try:
-                cands = getattr(resp, "candidates", None) or []
-                parts = getattr(getattr(cands[0], "content", None), "parts", None) or []
-                joined = "".join([str(getattr(p, "text", "") or "") for p in parts]).strip()
-                setattr(resp, "text", joined)
-            except Exception:
-                setattr(resp, "text", "")
-        return resp
+class _FallbackAIResponse:
+    def __init__(self, text: str):
+        self.text = text
 
-    if _legacy_genai is None:
-        raise RuntimeError("SDK Gemini tidak tersedia di environment ini.")
-    _legacy_genai.configure(api_key=GEMINI_API_KEY)
-    model = _legacy_genai.GenerativeModel(model_name)
-    if image_data:
-        return model.generate_content([prompt, {"mime_type": "image/jpeg", "data": image_data}])
-    if audio_data:
-        return model.generate_content([prompt, {"mime_type": "audio/ogg", "data": audio_data}])
-    return model.generate_content(prompt)
+
+def _build_local_data_fallback_reply(prompt_text: str) -> str:
+    txt = str(prompt_text or "")
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        try:
+            cur.execute("SELECT COALESCE(SUM(total_revenue), 0), COALESCE(SUM(total_hpp), 0), COALESCE(SUM(tax), 0), COALESCE(SUM(qty), 0) FROM sales_transactions WHERE status = 'ACTIVE';")
+            srow = cur.fetchone() or (0, 0, 0, 0)
+            cur.execute("SELECT COALESCE(SUM(amount), 0) FROM expenses;")
+            erow = cur.fetchone() or (0,)
+            cur.execute("SELECT product_name, stok, price FROM products_enterprise ORDER BY stok ASC LIMIT 5;")
+            prows = cur.fetchall() or []
+        finally:
+            cur.close()
+            release_db_connection(conn)
+        omset = float(srow[0] or 0)
+        hpp = float(srow[1] or 0)
+        tax = float(srow[2] or 0)
+        qty = int(srow[3] or 0)
+        exp = float(erow[0] or 0)
+        net = (omset - hpp - tax) - exp
+        stok_lines = "\n".join([f"- {p[0]}: sisa {p[1]} unit (@Rp {float(p[2]):,.0f})" for p in prows]) or "- Belum ada produk terdaftar."
+        return (
+            f"Ringkasan Kondisi Bisnis Saat Ini (Mode Analisis Data Lokal):\n"
+            f"- Penjualan Aktif: {qty} unit | Omset: Rp {omset:,.0f}\n"
+            f"- Pengeluaran Tercatat: Rp {exp:,.0f} | Laba/Net Estimasi: Rp {net:,.0f}\n"
+            f"- Pantauan Stok:\n{stok_lines}\n\n"
+            f"Rekomendasi Langkah Bulan Depan:\n"
+            f"1. Tekan biaya operasional/pengeluaran yang tidak produktif agar margin bersih membaik.\n"
+            f"2. Fokuskan stok pada produk dengan perputaran tercepat dan lakukan bundling untuk stok lambat.\n"
+            f"3. Pantau arus kas harian serta piutang jatuh tempo agar modal kerja tetap terjaga."
+        )
+    except Exception:
+        return (
+            "Rekomendasi Bisnis Bulan Depan:\n"
+            "1. Evaluasi pengeluaran rutin dan pastikan margin produk terjaga di atas HPP.\n"
+            "2. Prioritaskan restock produk terlaris dan lakukan promosi bundling untuk stok yang lambat bergerak.\n"
+            "3. Disiplin tutup shift & rekonsiliasi kas harian serta penagihan piutang tepat waktu."
+        )
+
+def call_gemini_ai(prompt, model_name="gemini-3.5-flash-lite", image_data=None, audio_data=None):
+    if image_data or audio_data:
+        if not GEMINI_API_KEY:
+            return _FallbackAIResponse("Mode analisis lokal aktif (GEMINI_API_KEY belum disetel).")
+        try:
+            if _HAS_NEW_GENAI:
+                client = gemini_client or _new_genai.Client(api_key=GEMINI_API_KEY)
+                if image_data:
+                    contents = [prompt, _new_genai_types.Part.from_bytes(data=image_data, mime_type="image/jpeg")]
+                else:
+                    contents = [prompt, _new_genai_types.Part.from_bytes(data=audio_data, mime_type="audio/ogg")]
+                resp = client.models.generate_content(model=model_name, contents=contents)
+                txt_out = getattr(resp, "text", None)
+                if txt_out is not None:
+                    return _FallbackAIResponse(str(txt_out))
+            if _legacy_genai is not None:
+                _legacy_genai.configure(api_key=GEMINI_API_KEY)
+                model = _legacy_genai.GenerativeModel(model_name)
+                if image_data:
+                    resp = model.generate_content([prompt, {"mime_type": "image/jpeg", "data": image_data}])
+                else:
+                    resp = model.generate_content([prompt, {"mime_type": "audio/ogg", "data": audio_data}])
+                return _FallbackAIResponse(str(getattr(resp, "text", "") or ""))
+        except Exception as ex:
+            logger.warning(f"Media Gemini fallback: {ex}")
+        return _FallbackAIResponse("Gambar/audio diterima. Silakan periksa hasil pencatatan di dashboard.")
+
+    if GEMINI_API_KEY:
+        models_to_try = [model_name, "gemini-2.5-flash", "gemini-2.0-flash"]
+        seen_m = set()
+        for m_cand in models_to_try:
+            if not m_cand or m_cand in seen_m:
+                continue
+            seen_m.add(m_cand)
+            try:
+                if _HAS_NEW_GENAI:
+                    client = gemini_client or _new_genai.Client(api_key=GEMINI_API_KEY)
+                    resp = client.models.generate_content(model=m_cand, contents=prompt)
+                    txt_val = getattr(resp, "text", None)
+                    if txt_val is None:
+                        cands = getattr(resp, "candidates", None) or []
+                        parts = getattr(getattr(cands[0], "content", None), "parts", None) or []
+                        txt_val = "".join([str(getattr(p, "text", "") or "") for p in parts]).strip()
+                    if str(txt_val or "").strip():
+                        return _FallbackAIResponse(str(txt_val).strip())
+                elif _legacy_genai is not None:
+                    _legacy_genai.configure(api_key=GEMINI_API_KEY)
+                    model = _legacy_genai.GenerativeModel(m_cand)
+                    resp = model.generate_content(prompt)
+                    txt_val = str(getattr(resp, "text", "") or "").strip()
+                    if txt_val:
+                        return _FallbackAIResponse(txt_val)
+            except Exception as ex:
+                logger.warning(f"Gemini model {m_cand} fallback: {ex}")
+
+    return _FallbackAIResponse(_build_local_data_fallback_reply(prompt))
 
 # --- 3. CONNECTION POOLING POSTGRESQL ---
 db_pool = None
@@ -6578,15 +6647,32 @@ def save_idempotency_key(idem_key: str, endpoint: str, response_payload: dict):
         cur.close()
         release_db_connection(conn)
 
-@app_api.middleware("http")
-async def add_web_security_headers(request: Request, call_next):
-    response = await call_next(request)
-    if "content-length" in response.headers:
-        del response.headers["content-length"]
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
-    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-    return response
+class _SecurityHeadersPureASGI:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def _send_wrapper(message):
+            if message.get("type") == "http.response.start":
+                raw_headers = list(message.get("headers") or [])
+                filtered = [(k, v) for (k, v) in raw_headers if k.lower() != b"content-length"]
+                existing_keys = {k.lower() for k, _ in filtered}
+                if b"x-content-type-options" not in existing_keys:
+                    filtered.append((b"x-content-type-options", b"nosniff"))
+                if b"x-frame-options" not in existing_keys:
+                    filtered.append((b"x-frame-options", b"DENY"))
+                if b"referrer-policy" not in existing_keys:
+                    filtered.append((b"referrer-policy", b"strict-origin-when-cross-origin"))
+                message = {**message, "headers": filtered}
+            await send(message)
+
+        await self.app(scope, receive, _send_wrapper)
+
+app_api.add_middleware(_SecurityHeadersPureASGI)
 
 @app_api.get("/favicon.ico")
 async def favicon_endpoint():
