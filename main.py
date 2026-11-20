@@ -2665,7 +2665,7 @@ def ask_ai_strategic_consultant(user_query: str, branch_id: int, user_id: int = 
         f"Data Finansial & Operasional Cabang {branch_id}:\n"
         f"- Total Transaksi: {len(df_sales)} | Omset: Rp {omset:,.0f} | HPP: Rp {hpp:,.0f} | Pengeluaran: Rp {exp:,.0f} | Laba Bersih: Rp {net:,.0f}\n"
         f"- Top 5 Produk Terlaris: {top_prod}\n"
-        f"- Stok Produk: {df_prod.to_dict(orient='records') if not df_prod.empty else 'Kosong'}\n"
+        f"- Stok Produk (maks 25 SKU): {df_prod.head(25).to_dict(orient='records') if not df_prod.empty else 'Kosong'}\n"
         f"- Riwayat Chat Sebelumnya:\n{get_memory_context(user_id)}\n"
     )
     try:
@@ -8265,13 +8265,70 @@ async def voice_message_handler(update: Update, context: ContextTypes.DEFAULT_TY
     voice = update.message.voice or update.message.audio
     if not voice:
         return
+    await _send_typing_once(update)
     vfile = await voice.get_file()
     vbytes = bytes(await vfile.download_asbytearray())
-    tr = await asyncio.to_thread(call_gemini_ai, "Transkripsikan voice note ini ke teks Bahasa Indonesia yang jelas. Balas hanya teks transkripsinya.", "gemini-3.5-flash-lite", audio_data=vbytes)
+    tr = await _run_with_typing(update, call_gemini_ai, "Transkripsikan voice note ini ke teks Bahasa Indonesia yang jelas. Balas hanya teks transkripsinya.", "gemini-3.5-flash-lite", audio_data=vbytes)
     transcript = (tr.text or "").strip()
     if not transcript:
         return await update.message.reply_text("⚠️ Suara tidak terdengar jelas.")
     await handle_text_message_core(update, transcript)
+
+from telegram.constants import ChatAction
+
+async def _send_typing_once(update: Update):
+    try:
+        if update and update.effective_chat:
+            await update.effective_chat.send_action(action=ChatAction.TYPING)
+    except Exception:
+        pass
+
+async def _run_with_typing(update: Update, coro_or_fn, *args, **kwargs):
+    stop_event = asyncio.Event()
+
+    async def _typing_pulse():
+        while not stop_event.is_set():
+            await _send_typing_once(update)
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=3.5)
+            except asyncio.TimeoutError:
+                pass
+
+    pulse_task = asyncio.create_task(_typing_pulse())
+    try:
+        if asyncio.iscoroutine(coro_or_fn):
+            return await coro_or_fn
+        return await asyncio.to_thread(coro_or_fn, *args, **kwargs)
+    finally:
+        stop_event.set()
+        try:
+            await pulse_task
+        except Exception:
+            pass
+
+def fast_route_business_intent(user_text: str):
+    t = (user_text or "").strip().lower()
+    if not t:
+        return None
+    if any(k in t for k in ["cek stok", "lihat stok", "stok barang", "daftar produk", "inventaris", "sisa stok", "barang habis", "stok menipis"]):
+        return {"intent": "CHECK_STOCK", "branch_hint": t}
+    if any(k in t for k in ["forecast", "prediksi stok", "ramal stok", "estimasi habis", "reorder"]):
+        return {"intent": "FORECAST", "branch_hint": t}
+    if any(k in t for k in ["cek pajak", "laporan pajak", "ppn", "pajak"]):
+        return {"intent": "TAX_REPORT", "branch_hint": t}
+    if any(k in t for k in ["balancing", "rekomendasi transfer", "transfer stok"]):
+        return {"intent": "STOCK_BALANCING", "branch_hint": t}
+    if any(k in t for k in ["dead stock", "dead-stock", "bundling", "tidak laku", "cuci gudang"]):
+        return {"intent": "DEAD_STOCK", "branch_hint": t}
+    if any(k in t for k in ["kesehatan sistem", "health", "status server", "status bot"]):
+        return {"intent": "SYSTEM_HEALTH", "branch_hint": t}
+    if any(k in t for k in ["simulasi", "what if", "what-if", "bagaimana jika", "kalau saya naikkan", "buka cabang", "hitung bep", "bep"]):
+        return {"intent": "WHAT_IF", "branch_hint": t}
+    if any(k in t for k in ["briefing pagi", "morning briefing"]):
+        return {"intent": "MORNING_BRIEFING", "branch_hint": t}
+    if any(k in t for k in ["ranking", "peringkat", "terlaris", "top produk", "berapa omset", "total omset", "laba berapa", "pengeluaran berapa", "hutang berapa", "piutang berapa"]):
+        return {"intent": "TEXT_TO_SQL", "branch_hint": t}
+    return None
 
 async def handle_text_message_core(update: Update, text: str):
     user_id = update.effective_user.id
@@ -8380,34 +8437,44 @@ async def handle_text_message_core(update: Update, text: str):
         msg_wa = f"Halo {cust_n}, pengingat tagihan/piutang dari {get_brand_name()}. Mohon konfirmasi pembayarannya ya. Terima kasih."
         return await update.message.reply_text(await asyncio.to_thread(send_whatsapp_message, ph_n, msg_wa), parse_mode="Markdown")
 
-    # Intent & AI analyst
-    parsed = await asyncio.to_thread(parse_intent_with_ai, clean_text)
+    await _send_typing_once(update)
+
+    parsed = fast_route_business_intent(clean_text)
+    if parsed is None:
+        parsed = await _run_with_typing(update, parse_intent_with_ai, clean_text)
     intent = (parsed.get("intent") or "OTHER").upper()
-    target_b = extract_branch_id_from_hint(parsed.get("branch_hint"), branch_id) if role == "owner" else branch_id
+    target_b = extract_branch_id_from_hint(parsed.get("branch_hint") or clean_text, branch_id) if role == "owner" else branch_id
 
     if intent == "CHECK_STOCK":
-        return await update.message.reply_text(db_get_branch_stock_report(target_b)[:4000], parse_mode="Markdown")
+        rep = await _run_with_typing(update, db_get_branch_stock_report, target_b)
+        return await update.message.reply_text(rep[:4000], parse_mode="Markdown")
     if intent == "FORECAST":
         if role == "cashier": return await update.message.reply_text("⛔ Akses ditolak.")
-        return await update.message.reply_text(db_get_stock_forecasting(target_b)[:4000], parse_mode="Markdown")
+        rep = await _run_with_typing(update, db_get_stock_forecasting, target_b)
+        return await update.message.reply_text(rep[:4000], parse_mode="Markdown")
     if intent == "TAX_REPORT":
         if role not in ("owner", "manager"): return await update.message.reply_text("⛔ Akses ditolak.")
-        return await update.message.reply_text(db_get_tax_compliance_report(target_b)[:4000], parse_mode="Markdown")
+        rep = await _run_with_typing(update, db_get_tax_compliance_report, target_b)
+        return await update.message.reply_text(rep[:4000], parse_mode="Markdown")
     if intent == "STOCK_BALANCING":
         if role not in ("owner", "manager", "staff_gudang"): return await update.message.reply_text("⛔ Akses ditolak.")
-        return await update.message.reply_text(db_get_stock_balancing_recommendation()[:4000], parse_mode="Markdown")
+        rep = await _run_with_typing(update, db_get_stock_balancing_recommendation)
+        return await update.message.reply_text(rep[:4000], parse_mode="Markdown")
     if intent == "DEAD_STOCK":
         if role not in ("owner", "manager"): return await update.message.reply_text("⛔ Akses ditolak.")
-        return await update.message.reply_text(await asyncio.to_thread(db_get_dead_stock_bundling, target_b), parse_mode="Markdown")
+        rep = await _run_with_typing(update, db_get_dead_stock_bundling, target_b)
+        return await update.message.reply_text(rep[:4000], parse_mode="Markdown")
     if intent == "SYSTEM_HEALTH":
         if role != "owner": return await update.message.reply_text("⛔ Khusus Owner.")
-        return await update.message.reply_text(get_system_health_report()[:4000], parse_mode="Markdown")
+        rep = await _run_with_typing(update, get_system_health_report)
+        return await update.message.reply_text(rep[:4000], parse_mode="Markdown")
     if intent == "WHAT_IF":
         if role not in ("owner", "manager"): return await update.message.reply_text("⛔ Khusus Owner/Manager.")
-        return await update.message.reply_text(await asyncio.to_thread(run_ai_what_if_simulator, clean_text, target_b), parse_mode="Markdown")
+        rep = await _run_with_typing(update, run_ai_what_if_simulator, clean_text, target_b)
+        return await update.message.reply_text(rep[:4000], parse_mode="Markdown")
     if intent == "MORNING_BRIEFING":
         if role != "owner": return await update.message.reply_text("⛔ Khusus Owner.")
-        ap, sc = await asyncio.to_thread(generate_morning_ceo_briefing)
+        ap, sc = await _run_with_typing(update, generate_morning_ceo_briefing)
         if os.path.exists(ap):
             with open(ap, 'rb') as v:
                 await update.message.reply_voice(voice=v, caption=f"🌅 **MORNING CEO BRIEFING**\n\n{sc[:800]}", parse_mode="Markdown")
@@ -8415,10 +8482,11 @@ async def handle_text_message_core(update: Update, text: str):
         return
     if intent == "TEXT_TO_SQL":
         if role not in ("owner", "manager"): return await update.message.reply_text("⛔ Khusus Owner/Manager.")
-        return await update.message.reply_text(await asyncio.to_thread(ask_ai_text_to_sql, clean_text, target_b, role), parse_mode="Markdown")
+        rep = await _run_with_typing(update, ask_ai_text_to_sql, clean_text, target_b, role)
+        return await update.message.reply_text(rep[:4000], parse_mode="Markdown")
 
     if role in ("owner", "manager"):
-        ans = await asyncio.to_thread(ask_ai_strategic_consultant, clean_text, target_b, user_id)
+        ans = await _run_with_typing(update, ask_ai_strategic_consultant, clean_text, target_b, user_id)
         return await update.message.reply_text(ans[:4000], parse_mode="Markdown")
     return await update.message.reply_text("ℹ️ Ketik /start untuk membuka menu sesuai peran Anda.")
 
