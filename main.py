@@ -3707,8 +3707,6 @@ def authenticate_web_user(name_input: str, pin_input: str):
     clean_pin = (pin_input or "").strip()
     if not clean_name or not clean_pin:
         return None, "Username dan PIN wajib diisi."
-    if re.fullmatch(r'\d+', clean_name):
-        return None, "Login menggunakan ID angka mentah dinonaktifkan demi keamanan. Gunakan Username resmi Anda."
 
     conn = get_db_connection()
     cur = conn.cursor()
@@ -3718,19 +3716,29 @@ def authenticate_web_user(name_input: str, pin_input: str):
                 "INSERT INTO users (telegram_id, display_name, role, branch_id, shift_pin, status) VALUES (%s, %s, 'owner', 1, %s, 'ACTIVE') ON CONFLICT (telegram_id) DO NOTHING;",
                 (admin_id, f"Owner_{admin_id}", DEFAULT_INITIAL_PIN)
             )
-        cur.execute("""
-            SELECT telegram_id, COALESCE(NULLIF(TRIM(display_name), ''), 'User_' || telegram_id::text), role, branch_id, shift_pin
-            FROM users
-            WHERE status = 'ACTIVE'
-              AND (
-                  LOWER(TRIM(COALESCE(display_name, ''))) = LOWER(%s)
-                  OR ('user_' || telegram_id::text) = LOWER(%s)
-                  OR ('owner_' || telegram_id::text) = LOWER(%s)
-              )
-            ORDER BY CASE WHEN LOWER(TRIM(COALESCE(display_name, ''))) = LOWER(%s) THEN 0 ELSE 1 END
-            LIMIT 1;
-        """, (clean_name, clean_name, clean_name, clean_name))
-        row = cur.fetchone()
+        is_numeric_id = bool(re.fullmatch(r'\d+', clean_name))
+        if is_numeric_id:
+            cur.execute("""
+                SELECT telegram_id, COALESCE(NULLIF(TRIM(display_name), ''), 'User_' || telegram_id::text), role, branch_id, shift_pin
+                FROM users
+                WHERE status = 'ACTIVE' AND telegram_id = %s
+                LIMIT 1;
+            """, (int(clean_name),))
+            row = cur.fetchone()
+        else:
+            cur.execute("""
+                SELECT telegram_id, COALESCE(NULLIF(TRIM(display_name), ''), 'User_' || telegram_id::text), role, branch_id, shift_pin
+                FROM users
+                WHERE status = 'ACTIVE'
+                  AND (
+                      LOWER(TRIM(COALESCE(display_name, ''))) = LOWER(%s)
+                      OR ('user_' || telegram_id::text) = LOWER(%s)
+                      OR ('owner_' || telegram_id::text) = LOWER(%s)
+                  )
+                ORDER BY CASE WHEN LOWER(TRIM(COALESCE(display_name, ''))) = LOWER(%s) THEN 0 ELSE 1 END
+                LIMIT 1;
+            """, (clean_name, clean_name, clean_name, clean_name))
+            row = cur.fetchone()
 
         if not row:
             cur.execute("""
@@ -4331,7 +4339,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
       <form id="loginForm" class="space-y-3" autocomplete="off">
         <div>
           <label class="block text-[11px] font-medium text-slate-300 mb-1">Username</label>
-          <input id="loginName" type="text" required placeholder="Username" autocomplete="off" data-lpignore="true" data-form-type="other"
+          <input id="loginName" type="text" required placeholder="Username atau ID Akun" autocomplete="off" data-lpignore="true" data-form-type="other"
             class="w-full px-3.5 py-2 rounded-xl bg-slate-900/90 border border-slate-700/80 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 transition" />
         </div>
         <div>
