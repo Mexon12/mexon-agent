@@ -8306,10 +8306,88 @@ async def _run_with_typing(update: Update, coro_or_fn, *args, **kwargs):
         except Exception:
             pass
 
+def _extract_amount_from_text(raw: str, default_val: float = 0.0) -> float:
+    s = str(raw or "")
+    m_jt = re.search(r'(\d+(?:[.,]\d+)?)\s*(?:jt|juta)\b', s, re.IGNORECASE)
+    if m_jt:
+        return float(m_jt.group(1).replace(",", ".")) * 1_000_000.0
+    m_rb = re.search(r'(\d+(?:[.,]\d+)?)\s*(?:rb|ribu|k)\b', s, re.IGNORECASE)
+    if m_rb:
+        return float(m_rb.group(1).replace(",", ".")) * 1_000.0
+    nums = re.findall(r'\d[\d.,]{2,}', s)
+    if nums:
+        clean_num = nums[-1].replace(".", "").replace(",", ".")
+        try:
+            return float(clean_num)
+        except Exception:
+            pass
+    nums_any = re.findall(r'\d+(?:[.,]\d+)?', s)
+    if nums_any:
+        try:
+            return float(nums_any[-1].replace(",", "."))
+        except Exception:
+            pass
+    return float(default_val)
+
+def _extract_pdf_request_params(user_text: str, recent_history: str = ""):
+    combined = (recent_history or "") + "\n" + (user_text or "")
+    low = combined.lower()
+    if not any(k in low for k in ["pdf", "purchase order", "po ", " po", "invoice", "struk"]):
+        return None
+
+    doc_type = "po"
+    if "invoice" in low or "tagihan" in low or "piutang" in low:
+        doc_type = "invoice"
+    elif "struk" in low or "receipt" in low:
+        doc_type = "receipt"
+    elif "purchase order" in low or "po" in low:
+        doc_type = "po"
+
+    amount = _extract_amount_from_text(user_text, 0.0)
+    if amount <= 0:
+        amount = _extract_amount_from_text(recent_history, 100000.0)
+    if amount <= 0:
+        amount = 100000.0
+
+    qty = 1
+    m_qty = re.search(r'\b(\d{1,5})\s*(?:pcs|unit|buah|box|kg|liter|pack|item)\b', combined, re.IGNORECASE)
+    if m_qty:
+        qty = max(int(m_qty.group(1)), 1)
+
+    party = "Mitra Utama"
+    m_toko = re.search(r'(?:untuk|kepada|to|ke|pelanggan|customer|supplier|vendor)\s+([A-Za-z0-9 ._-]{2,40}?)(?=\s+(?:senilai|sebesar|rp|total|qty|\d)|$)', combined, re.IGNORECASE)
+    if m_toko:
+        cand = m_toko.group(1).strip(" .,:-")
+        if cand and cand.lower() not in ("pdf", "nya", "format pdf", "dokumen pdf"):
+            party = cand.title()
+
+    product = "Produk / Barang Pesanan"
+    m_prod = re.search(r'(?:produk|barang|item)\s+([A-Za-z0-9 ._-]{2,40}?)(?=\s+(?:untuk|kepada|senilai|sebesar|rp|total|qty|\d)|$)', combined, re.IGNORECASE)
+    if m_prod:
+        cand_p = m_prod.group(1).strip(" .,:-")
+        if cand_p:
+            product = cand_p.title()
+
+    sale_id = 0
+    m_sid = re.search(r'(?:trx|transaksi|struk|sale)[-_#\s]*(\d+)', combined, re.IGNORECASE)
+    if m_sid:
+        sale_id = int(m_sid.group(1))
+
+    return {
+        "doc_type": doc_type,
+        "party": party,
+        "product": product,
+        "qty": qty,
+        "amount": amount,
+        "sale_id": sale_id,
+    }
+
 def fast_route_business_intent(user_text: str):
     t = (user_text or "").strip().lower()
     if not t:
         return None
+    if any(k in t for k in ["format pdf", "file pdf", "cetak pdf", "buatkan pdf", "kirim pdf", "unduh pdf", "download pdf"]) or any(k in t for k in ["purchase order", "invoice b2b", "cetak struk"]):
+        return {"intent": "EXPORT_PDF", "branch_hint": t}
     if any(k in t for k in ["cek stok", "lihat stok", "stok barang", "daftar produk", "inventaris", "sisa stok", "barang habis", "stok menipis"]):
         return {"intent": "CHECK_STOCK", "branch_hint": t}
     if any(k in t for k in ["forecast", "prediksi stok", "ramal stok", "estimasi habis", "reorder"]):
@@ -8480,11 +8558,41 @@ async def handle_text_message_core(update: Update, text: str):
                 await update.message.reply_voice(voice=v, caption=f"🌅 **MORNING CEO BRIEFING**\n\n{sc[:800]}", parse_mode="Markdown")
             safe_remove_file(ap)
         return
+    if intent == "EXPORT_PDF" or any(k in low for k in ["format pdf", "file pdf", "cetak pdf", "buatkan pdf", "kirim pdf"]):
+        if role not in ("owner", "manager", "staff_gudang"):
+            return await update.message.reply_text("⛔ Akses cetak PDF khusus Owner/Manager/Staff Gudang.")
+        pdf_params = _extract_pdf_request_params(clean_text, get_memory_context(user_id)) or {
+            "doc_type": "po", "party": "Mitra Utama", "product": "Produk Pesanan", "qty": 1, "amount": 100000.0, "sale_id": 0
+        }
+        try:
+            if pdf_params["doc_type"] == "invoice":
+                pdf_path = await _run_with_typing(update, generate_invoice_pdf, pdf_params["party"], pdf_params["amount"], target_b)
+                cap_txt = f"📄 **INVOICE B2B PDF** — {pdf_params['party']} (Rp {pdf_params['amount']:,.0f})"
+            elif pdf_params["doc_type"] == "receipt":
+                pdf_path = await _run_with_typing(update, generate_receipt_pdf, pdf_params["sale_id"], target_b)
+                cap_txt = f"🧾 **STRUK PEMBAYARAN PDF** — Cabang {target_b}"
+            else:
+                pdf_path = await _run_with_typing(update, generate_po_pdf, pdf_params["party"], pdf_params["product"], pdf_params["qty"], pdf_params["amount"], target_b)
+                cap_txt = f"📦 **PURCHASE ORDER PDF** — {pdf_params['party']} ({pdf_params['qty']}x {pdf_params['product']} | Rp {pdf_params['amount']:,.0f})"
+
+            if pdf_path and os.path.exists(pdf_path):
+                with open(pdf_path, "rb") as f_pdf:
+                    await update.message.reply_document(document=InputFile(f_pdf, filename=os.path.basename(pdf_path)), caption=cap_txt[:1024], parse_mode="Markdown")
+                safe_remove_file(pdf_path)
+                return
+        except Exception as pdf_ex:
+            logger.warning(f"Fallback PDF generation: {pdf_ex}")
+            fallback_pdf = await _run_with_typing(update, generate_po_pdf, pdf_params["party"], pdf_params["product"], pdf_params["qty"], pdf_params["amount"], target_b)
+            if fallback_pdf and os.path.exists(fallback_pdf):
+                with open(fallback_pdf, "rb") as f_pdf:
+                    await update.message.reply_document(document=InputFile(f_pdf, filename=os.path.basename(fallback_pdf)), caption=f"📄 **DOKUMEN PDF** — {pdf_params['party']}", parse_mode="Markdown")
+                safe_remove_file(fallback_pdf)
+                return
+
     if intent == "TEXT_TO_SQL":
         if role not in ("owner", "manager"): return await update.message.reply_text("⛔ Khusus Owner/Manager.")
         rep = await _run_with_typing(update, ask_ai_text_to_sql, clean_text, target_b, role)
         return await update.message.reply_text(rep[:4000], parse_mode="Markdown")
-
     if role in ("owner", "manager"):
         ans = await _run_with_typing(update, ask_ai_strategic_consultant, clean_text, target_b, user_id)
         return await update.message.reply_text(ans[:4000], parse_mode="Markdown")
