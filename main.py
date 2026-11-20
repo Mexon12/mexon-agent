@@ -468,11 +468,11 @@ def generate_receipt_pdf(sale_id: int, branch_id: int) -> str:
     pdf.add_page()
     pdf.set_font("Helvetica", "", 10)
     pdf.set_x(12)
-    pdf.cell(0, 7, f"No. Transaksi : TRX-{sid}", ln=True)
+    pdf.cell(0, 7, f"No. Transaksi : TRX-{sid}")
     pdf.set_x(12)
-    pdf.cell(0, 7, f"Waktu         : {created_at}", ln=True)
+    pdf.cell(0, 7, f"Waktu         : {created_at}")
     pdf.set_x(12)
-    pdf.cell(0, 7, f"Metode Bayar  : {safe_pdf_text(str(pm))}", ln=True)
+    pdf.cell(0, 7, f"Metode Bayar  : {safe_pdf_text(str(pm))}")
     pdf.ln(4)
     pdf.set_fill_color(15, 23, 42)
     pdf.set_text_color(255, 255, 255)
@@ -480,19 +480,19 @@ def generate_receipt_pdf(sale_id: int, branch_id: int) -> str:
     pdf.set_x(12)
     pdf.cell(96, 9, "Item", fill=True)
     pdf.cell(24, 9, "Qty", fill=True, align="C")
-    pdf.cell(66, 9, "Total", fill=True, align="R", ln=True)
+    pdf.cell(66, 9, "Total", fill=True, align="R")
     pdf.set_text_color(30, 41, 59)
     pdf.set_font("Helvetica", "", 9.5)
     pdf.set_x(12)
     pdf.cell(96, 9, safe_pdf_text(str(pname)), border="B")
     pdf.cell(24, 9, f"{qty} pcs", border="B", align="C")
-    pdf.cell(66, 9, f"Rp {float(rev):,.0f}", border="B", align="R", ln=True)
+    pdf.cell(66, 9, f"Rp {float(rev):,.0f}", border="B", align="R")
     pdf.ln(4)
     pdf.set_x(12)
-    pdf.cell(0, 6, f"Diskon: Rp {float(disc or 0):,.0f} | PPN: Rp {float(tax_amt or 0):,.0f}", ln=True)
+    pdf.cell(0, 6, f"Diskon: Rp {float(disc or 0):,.0f} | PPN: Rp {float(tax_amt or 0):,.0f}")
     pdf.set_font("Helvetica", "B", 11)
     pdf.set_x(12)
-    pdf.cell(0, 8, f"TOTAL BAYAR: Rp {float(rev):,.0f}", ln=True)
+    pdf.cell(0, 8, f"TOTAL BAYAR: Rp {float(rev):,.0f}")
     fname = make_temp_path(f"Struk_TRX_{sid}_{int(time.time())}.pdf")
     pdf.output(fname)
     return fname
@@ -674,6 +674,8 @@ def is_valid_pin_format(pin: str) -> bool:
 # --- 2. RESILIENT AI CALLS (TENACITY + DUAL SDK COMPATIBILITY) ---
 @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10))
 def call_gemini_ai(prompt, model_name="gemini-3.5-flash-lite", image_data=None, audio_data=None):
+    if not GEMINI_API_KEY:
+        raise RuntimeError("GEMINI_API_KEY belum disetel di environment variables.")
     if _HAS_NEW_GENAI:
         client = gemini_client or _new_genai.Client(api_key=GEMINI_API_KEY)
         if image_data:
@@ -682,8 +684,19 @@ def call_gemini_ai(prompt, model_name="gemini-3.5-flash-lite", image_data=None, 
             contents = [prompt, _new_genai_types.Part.from_bytes(data=audio_data, mime_type="audio/ogg")]
         else:
             contents = prompt
-        return client.models.generate_content(model=model_name, contents=contents)
+        resp = client.models.generate_content(model=model_name, contents=contents)
+        if getattr(resp, "text", None) is None:
+            try:
+                cands = getattr(resp, "candidates", None) or []
+                parts = getattr(getattr(cands[0], "content", None), "parts", None) or []
+                joined = "".join([str(getattr(p, "text", "") or "") for p in parts]).strip()
+                setattr(resp, "text", joined)
+            except Exception:
+                setattr(resp, "text", "")
+        return resp
 
+    if _legacy_genai is None:
+        raise RuntimeError("SDK Gemini tidak tersedia di environment ini.")
     _legacy_genai.configure(api_key=GEMINI_API_KEY)
     model = _legacy_genai.GenerativeModel(model_name)
     if image_data:
@@ -1609,22 +1622,22 @@ class MexonExecutivePDF(FPDF):
         self.set_text_color(255, 255, 255)
         self.set_font("Helvetica", "B", 14)
         self.set_xy(32, 8)
-        self.cell(105, 8, self.brand_label, ln=False)
+        self.cell(105, 8, self.brand_label)
 
         self.set_text_color(148, 163, 184)
         self.set_font("Helvetica", "", 8.5)
         self.set_xy(32, 16.5)
-        self.cell(105, 6, f"UNIT OPERASIONAL: {self.branch_label.upper()}", ln=False)
+        self.cell(105, 6, f"UNIT OPERASIONAL: {self.branch_label.upper()}")
 
         self.set_text_color(251, 191, 36)
         self.set_font("Helvetica", "B", 12)
         self.set_xy(125, 8.5)
-        self.cell(73, 7, self.doc_title, align="R", ln=True)
+        self.cell(73, 7, self.doc_title, align="R")
 
         self.set_text_color(203, 213, 225)
         self.set_font("Helvetica", "", 8.5)
         self.set_xy(125, 16)
-        self.cell(73, 6, self.doc_code, align="R", ln=True)
+        self.cell(73, 6, self.doc_code, align="R")
 
         self.ln(20)
         self.set_text_color(30, 41, 59)
@@ -1664,35 +1677,35 @@ def generate_po_pdf(supplier: str, product: str, qty: int, total_cost: float, br
     pdf.set_xy(16, top_y + 3)
     pdf.set_font("Helvetica", "B", 8)
     pdf.set_text_color(100, 116, 139)
-    pdf.cell(85, 5, "KEPADA SUPPLIER / VENDOR", ln=True)
+    pdf.cell(85, 5, "KEPADA SUPPLIER / VENDOR")
 
     pdf.set_x(16)
     pdf.set_font("Helvetica", "B", 11)
     pdf.set_text_color(15, 23, 42)
-    pdf.cell(85, 6, supp_clean, ln=True)
+    pdf.cell(85, 6, supp_clean)
 
     pdf.set_x(16)
     pdf.set_font("Helvetica", "", 8.5)
     pdf.set_text_color(71, 85, 105)
-    pdf.cell(85, 5, f"Cabang Tujuan: {b_name}", ln=True)
+    pdf.cell(85, 5, f"Cabang Tujuan: {b_name}")
 
     pdf.set_xy(115, top_y + 3)
     pdf.set_font("Helvetica", "B", 8)
     pdf.set_text_color(100, 116, 139)
-    pdf.cell(78, 5, "DETAIL DOKUMEN PO", ln=True)
+    pdf.cell(78, 5, "DETAIL DOKUMEN PO")
 
     pdf.set_x(115)
     pdf.set_font("Helvetica", "", 9)
     pdf.set_text_color(30, 41, 59)
-    pdf.cell(78, 5.5, f"Nomor PO : {po_no}", ln=True)
+    pdf.cell(78, 5.5, f"Nomor PO : {po_no}")
 
     pdf.set_x(115)
-    pdf.cell(78, 5.5, f"Tanggal  : {tgl_str}", ln=True)
+    pdf.cell(78, 5.5, f"Tanggal  : {tgl_str}")
 
     pdf.set_x(115)
     pdf.set_font("Helvetica", "B", 8.5)
     pdf.set_text_color(15, 118, 110)
-    pdf.cell(78, 5.5, "Status   : OFFICIAL ORDER", ln=True)
+    pdf.cell(78, 5.5, "Status   : OFFICIAL ORDER")
 
     pdf.set_y(top_y + 35)
 
@@ -1704,7 +1717,7 @@ def generate_po_pdf(supplier: str, product: str, qty: int, total_cost: float, br
     pdf.cell(78, 9, "Deskripsi Produk", fill=True, align="L")
     pdf.cell(22, 9, "Qty", fill=True, align="C")
     pdf.cell(37, 9, "Harga Satuan", fill=True, align="R")
-    pdf.cell(37, 9, "Subtotal", fill=True, align="R", ln=True)
+    pdf.cell(37, 9, "Subtotal", fill=True, align="R")
 
     pdf.set_fill_color(248, 250, 252)
     pdf.set_text_color(30, 41, 59)
@@ -1714,7 +1727,7 @@ def generate_po_pdf(supplier: str, product: str, qty: int, total_cost: float, br
     pdf.cell(78, 10, prod_clean, border="B", fill=True, align="L")
     pdf.cell(22, 10, f"{qty:,} pcs", border="B", fill=True, align="C")
     pdf.cell(37, 10, f"Rp {unit_price:,.0f}", border="B", fill=True, align="R")
-    pdf.cell(37, 10, f"Rp {float(total_cost):,.0f}", border="B", fill=True, align="R", ln=True)
+    pdf.cell(37, 10, f"Rp {float(total_cost):,.0f}", border="B", fill=True, align="R")
 
     pdf.ln(5)
 
@@ -1725,7 +1738,7 @@ def generate_po_pdf(supplier: str, product: str, qty: int, total_cost: float, br
     pdf.set_font("Helvetica", "B", 10.5)
     pdf.set_text_color(146, 64, 14)
     pdf.cell(52, 10, "TOTAL ESTIMASI PO", border=1, fill=True, align="L")
-    pdf.cell(44, 10, f"Rp {float(total_cost):,.0f}", border=1, fill=True, align="R", ln=True)
+    pdf.cell(44, 10, f"Rp {float(total_cost):,.0f}", border=1, fill=True, align="R")
 
     pdf.ln(10)
 
@@ -1733,7 +1746,7 @@ def generate_po_pdf(supplier: str, product: str, qty: int, total_cost: float, br
     pdf.set_x(12)
     pdf.set_font("Helvetica", "B", 9)
     pdf.set_text_color(15, 23, 42)
-    pdf.cell(110, 6, "Catatan & Ketentuan Pengiriman:", ln=True)
+    pdf.cell(110, 6, "Catatan & Ketentuan Pengiriman:")
     pdf.set_x(12)
     pdf.set_font("Helvetica", "", 8.5)
     pdf.set_text_color(71, 85, 105)
@@ -1747,7 +1760,7 @@ def generate_po_pdf(supplier: str, product: str, qty: int, total_cost: float, br
     pdf.set_xy(135, note_y)
     pdf.set_font("Helvetica", "B", 9)
     pdf.set_text_color(15, 23, 42)
-    pdf.cell(63, 6, "Disetujui Oleh,", align="C", ln=True)
+    pdf.cell(63, 6, "Disetujui Oleh,", align="C")
     pdf.ln(14)
     pdf.set_x(135)
     pdf.set_draw_color(100, 116, 139)
@@ -1785,35 +1798,35 @@ def generate_invoice_pdf(customer_name: str, amount: float, branch_id: int) -> s
     pdf.set_xy(16, top_y + 3)
     pdf.set_font("Helvetica", "B", 8)
     pdf.set_text_color(100, 116, 139)
-    pdf.cell(85, 5, "DITAGIHKAN KEPADA", ln=True)
+    pdf.cell(85, 5, "DITAGIHKAN KEPADA")
 
     pdf.set_x(16)
     pdf.set_font("Helvetica", "B", 11)
     pdf.set_text_color(15, 23, 42)
-    pdf.cell(85, 6.5, cust_clean, ln=True)
+    pdf.cell(85, 6.5, cust_clean)
 
     pdf.set_x(16)
     pdf.set_font("Helvetica", "", 8.5)
     pdf.set_text_color(71, 85, 105)
-    pdf.cell(85, 5, f"Unit Penagih: {b_name}", ln=True)
+    pdf.cell(85, 5, f"Unit Penagih: {b_name}")
 
     pdf.set_xy(115, top_y + 3)
     pdf.set_font("Helvetica", "B", 8)
     pdf.set_text_color(100, 116, 139)
-    pdf.cell(78, 5, "RINCIAN INVOICE", ln=True)
+    pdf.cell(78, 5, "RINCIAN INVOICE")
 
     pdf.set_x(115)
     pdf.set_font("Helvetica", "", 8.8)
     pdf.set_text_color(30, 41, 59)
-    pdf.cell(78, 5.2, f"No. Invoice : {inv_no}", ln=True)
+    pdf.cell(78, 5.2, f"No. Invoice : {inv_no}")
 
     pdf.set_x(115)
-    pdf.cell(78, 5.2, f"Tgl Terbit  : {tgl_terbit}", ln=True)
+    pdf.cell(78, 5.2, f"Tgl Terbit  : {tgl_terbit}")
 
     pdf.set_x(115)
     pdf.set_font("Helvetica", "B", 8.8)
     pdf.set_text_color(180, 83, 9)
-    pdf.cell(78, 5.2, f"Jatuh Tempo : {jatuh_tempo}", ln=True)
+    pdf.cell(78, 5.2, f"Jatuh Tempo : {jatuh_tempo}")
 
     pdf.set_y(top_y + 37)
 
@@ -1824,7 +1837,7 @@ def generate_invoice_pdf(customer_name: str, amount: float, branch_id: int) -> s
     pdf.cell(12, 9, "No", fill=True, align="C")
     pdf.cell(104, 9, "Uraian Tagihan / Layanan B2B", fill=True, align="L")
     pdf.cell(24, 9, "Termin", fill=True, align="C")
-    pdf.cell(46, 9, "Jumlah (IDR)", fill=True, align="R", ln=True)
+    pdf.cell(46, 9, "Jumlah (IDR)", fill=True, align="R")
 
     pdf.set_fill_color(248, 250, 252)
     pdf.set_text_color(30, 41, 59)
@@ -1833,7 +1846,7 @@ def generate_invoice_pdf(customer_name: str, amount: float, branch_id: int) -> s
     pdf.cell(12, 10, "1", border="B", fill=True, align="C")
     pdf.cell(104, 10, f"Tagihan Bisnis / Piutang - {cust_clean}", border="B", fill=True, align="L")
     pdf.cell(24, 10, "30 Hari", border="B", fill=True, align="C")
-    pdf.cell(46, 10, f"Rp {float(amount):,.0f}", border="B", fill=True, align="R", ln=True)
+    pdf.cell(46, 10, f"Rp {float(amount):,.0f}", border="B", fill=True, align="R")
 
     pdf.ln(5)
 
@@ -1841,11 +1854,11 @@ def generate_invoice_pdf(customer_name: str, amount: float, branch_id: int) -> s
     pdf.set_font("Helvetica", "", 9)
     pdf.set_text_color(71, 85, 105)
     pdf.cell(52, 7, "Subtotal Tagihan", border="B", align="L")
-    pdf.cell(44, 7, f"Rp {float(amount):,.0f}", border="B", align="R", ln=True)
+    pdf.cell(44, 7, f"Rp {float(amount):,.0f}", border="B", align="R")
 
     pdf.set_x(102)
     pdf.cell(52, 7, "Info Referensi PPN (11%)", border="B", align="L")
-    pdf.cell(44, 7, f"Rp {ppn_est:,.0f}", border="B", align="R", ln=True)
+    pdf.cell(44, 7, f"Rp {ppn_est:,.0f}", border="B", align="R")
 
     pdf.set_x(102)
     pdf.set_fill_color(254, 243, 199)
@@ -1854,7 +1867,7 @@ def generate_invoice_pdf(customer_name: str, amount: float, branch_id: int) -> s
     pdf.set_font("Helvetica", "B", 10.5)
     pdf.set_text_color(146, 64, 14)
     pdf.cell(52, 10, "TOTAL TAGIHAN", border=1, fill=True, align="L")
-    pdf.cell(44, 10, f"Rp {float(amount):,.0f}", border=1, fill=True, align="R", ln=True)
+    pdf.cell(44, 10, f"Rp {float(amount):,.0f}", border=1, fill=True, align="R")
 
     pdf.ln(10)
 
@@ -1867,7 +1880,7 @@ def generate_invoice_pdf(customer_name: str, amount: float, branch_id: int) -> s
     pdf.set_xy(16, box_y + 3)
     pdf.set_font("Helvetica", "B", 9)
     pdf.set_text_color(15, 23, 42)
-    pdf.cell(178, 5.5, "Instruksi Pembayaran & Konfirmasi", ln=True)
+    pdf.cell(178, 5.5, "Instruksi Pembayaran & Konfirmasi")
     pdf.set_x(16)
     pdf.set_font("Helvetica", "", 8.5)
     pdf.set_text_color(71, 85, 105)
@@ -6568,6 +6581,8 @@ def save_idempotency_key(idem_key: str, endpoint: str, response_payload: dict):
 @app_api.middleware("http")
 async def add_web_security_headers(request: Request, call_next):
     response = await call_next(request)
+    if "content-length" in response.headers:
+        del response.headers["content-length"]
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
@@ -6581,9 +6596,26 @@ async def favicon_endpoint():
 async def health_check():
     return {"status": "ok", "brand": get_brand_name(), "uptime_sec": int(time.time() - APP_START_TIME), "offline_queue": get_offline_queue_count()}
 
+from fastapi.responses import Response as _FastAPIResponse
+
+def _utf8_json_response(payload: dict, status_code: int = 200) -> _FastAPIResponse:
+    raw_bytes = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
+    return _FastAPIResponse(
+        content=raw_bytes,
+        status_code=status_code,
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Length": str(len(raw_bytes))},
+    )
+
 @app_api.get("/dashboard", response_class=HTMLResponse)
 async def serve_enterprise_dashboard():
-    return HTMLResponse(content=render_enterprise_dashboard_html(get_brand_name()))
+    html_bytes = render_enterprise_dashboard_html(get_brand_name()).encode("utf-8")
+    return _FastAPIResponse(
+        content=html_bytes,
+        status_code=200,
+        media_type="text/html; charset=utf-8",
+        headers={"Content-Length": str(len(html_bytes))},
+    )
 
 def get_active_qris_for_display(branch_id: int) -> dict:
     brand = get_brand_name()
@@ -6826,7 +6858,7 @@ async def web_dashboard_data(branch_id: int = None, period: str = "all", x_web_t
     if not sess:
         raise HTTPException(status_code=401, detail="Sesi login berakhir atau tidak valid.")
     payload = await asyncio.to_thread(build_role_dashboard_payload, sess, branch_id, period)
-    return JSONResponse(content=payload)
+    return _utf8_json_response(payload)
 
 
 @app_api.get("/api/web/events")
