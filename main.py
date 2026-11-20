@@ -82,7 +82,54 @@ QRIS_MERCHANT_ID = os.getenv("QRIS_MERCHANT_ID", "MEXON-QRIS-DEMO")
 # White-Label Default Brand Name & PIN Awal Seragam User/Karyawan Baru
 DEFAULT_BRAND_NAME = os.getenv("BRAND_NAME", "AI Agent Mexon")
 DEFAULT_INITIAL_PIN = re.sub(r'[^0-9]', '', os.getenv("DEFAULT_INITIAL_PIN", "0000")) or "0000"
-BRAND_CACHE = {"brand_name": DEFAULT_BRAND_NAME}
+BRAND_CACHE = {"brand_name": DEFAULT_BRAND_NAME, "qris_static": os.getenv("QRIS_STATIC_PAYLOAD", "").strip()}
+
+def get_static_qris_payload() -> str:
+    return (BRAND_CACHE.get("qris_static") or "").strip()
+
+def _qris_crc16_ccitt(data: str) -> str:
+    crc = 0xFFFF
+    for ch in data.encode("utf-8"):
+        crc ^= (ch << 8)
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+    return f"{crc:04X}"
+
+def convert_static_qris_to_dynamic(static_qris: str, amount: float) -> str:
+    raw = (static_qris or "").strip()
+    if not raw or len(raw) < 20 or "6304" not in raw:
+        return ""
+    # Strip existing CRC (6304XXXX) at the end
+    crc_idx = raw.rfind("6304")
+    base = raw[:crc_idx]
+    # Change Point of Initiation Method from static (010211) to dynamic (010212)
+    if "010211" in base:
+        base = base.replace("010211", "010212", 1)
+    # Remove any existing Tag 54 (Transaction Amount) before injecting new amount
+    base = re.sub(r'54\d{2}\d+', '', base, count=1) if re.search(r'5802ID', base) and re.search(r'54\d{2}\d+5802ID', base) else base
+    amt_str = str(int(round(float(amount))))
+    tag54 = f"54{len(amt_str):02d}{amt_str}"
+    if "5802ID" in base:
+        pos = base.find("5802ID")
+        base_with_amt = base[:pos] + tag54 + base[pos:]
+    else:
+        base_with_amt = base + tag54
+    payload_no_crc = base_with_amt + "6304"
+    return payload_no_crc + _qris_crc16_ccitt(payload_no_crc)
+
+def build_qris_payload_and_url(total_amount: float, order_id: str) -> tuple:
+    static_raw = get_static_qris_payload()
+    if static_raw:
+        dyn = convert_static_qris_to_dynamic(static_raw, total_amount)
+        if dyn:
+            qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=420x420&data={quote(dyn)}"
+            return dyn, qr_url, True
+    demo_payload = f"00020101021226300014ID.MEXON.QRIS0215{QRIS_MERCHANT_ID}540{int(total_amount)}5802ID5914{safe_pdf_text(get_brand_name())[:14]}6215{order_id}"
+    qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=420x420&data={quote(demo_payload)}"
+    return demo_payload, qr_url, False
 
 # Secret token untuk verifikasi Webhook Telegram
 _raw_secret = os.getenv("WEBHOOK_SECRET") or ERP_API_KEY or "mexon_secret_token"
@@ -320,12 +367,41 @@ def load_brand_cache():
     conn = get_db_connection()
     cur = conn.cursor()
     try:
-        cur.execute("SELECT setting_value FROM company_settings WHERE setting_key = 'brand_name';")
-        row = cur.fetchone()
-        if row and row[0]:
-            BRAND_CACHE["brand_name"] = row[0]
+        cur.execute("SELECT setting_key, setting_value FROM company_settings WHERE setting_key IN ('brand_name', 'qris_static_payload');")
+        for k, v in cur.fetchall():
+            if k == "brand_name" and v:
+                BRAND_CACHE["brand_name"] = v
+            elif k == "qris_static_payload":
+                BRAND_CACHE["qris_static"] = (v or "").strip()
     except Exception as e:
         logger.error(f"Gagal memuat cache white-label: {e}")
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+def db_set_qris_static(admin_id: int, raw_qris: str, branch_id: int) -> str:
+    clean = (raw_qris or "").strip()
+    if clean.upper() in ("RESET", "HAPUS", "CLEAR", "DEMO"):
+        clean = ""
+    elif len(clean) < 25 or not clean.startswith("000201") or "6304" not in clean:
+        return "⚠️ Format QRIS statis tidak valid! Pastikan string QRIS dimulai dengan `000201...` dan diakhiri checksum `6304XXXX` (hasil scan/decode QRIS toko Anda)."
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("""
+            INSERT INTO company_settings (setting_key, setting_value)
+            VALUES ('qris_static_payload', %s)
+            ON CONFLICT (setting_key) DO UPDATE SET setting_value = EXCLUDED.setting_value, updated_at = CURRENT_TIMESTAMP;
+        """, (clean,))
+        conn.commit()
+        BRAND_CACHE["qris_static"] = clean
+        mode_lbl = "LIVE (QRIS Statis Toko -> Dinamis Otomatis)" if clean else "DEMO"
+        log_audit_action(admin_id, "UPDATE_QRIS_CONFIG", f"Update konfigurasi QRIS ke mode {mode_lbl}", branch_id)
+        if clean:
+            return "✅ **QRIS STATIS TOKO BERHASIL DISIMPAN!**\n• Mode Aktif: `LIVE DYNAMIC QRIS`\n• Setiap transaksi QRIS di Web POS, Customer Display (`/qris-display`), dan Telegram kini otomatis menyisipkan nominal pas ke QRIS toko Anda."
+        return "ℹ️ **QRIS DIKEMBALIKAN KE MODE DEMO.**"
+    except Exception as e:
+        return f"❌ Gagal menyimpan QRIS statis: {e}"
     finally:
         cur.close()
         release_db_connection(conn)
@@ -744,18 +820,19 @@ def db_create_web_qris_pos(telegram_id: int, branch_id: int, product_name: str, 
             (order_id, telegram_id, branch_id, total_amount, use_tax, json.dumps(snapshot))
         )
         conn.commit()
-        qr_payload = f"00020101021226300014ID.MEXON.QRIS0215{QRIS_MERCHANT_ID}540{int(total_amount)}5802ID5914{safe_pdf_text(get_brand_name())[:14]}6215{order_id}"
-        qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=360x360&data={quote(qr_payload)}"
+        qr_payload, qr_url, is_live_qris = build_qris_payload_and_url(total_amount, order_id)
+        mode_txt = "LIVE QRIS TOKO" if is_live_qris else "MODE DEMO"
         return {
             "ok": True,
             "order_id": order_id,
             "qr_url": qr_url,
+            "is_live": is_live_qris,
             "amount": total_amount,
             "product_name": p_name,
             "qty": int(qty),
             "discount": disc_amt,
             "tax": tax_amt,
-            "message": f"💳 Dynamic QRIS dibuat ({order_id}) — Total Bayar Pas: Rp {total_amount:,.0f}. Silakan scan QR di layar lalu konfirmasi pelunasan."
+            "message": f"💳 Dynamic QRIS dibuat ({order_id} | {mode_txt}) — Total Bayar Pas: Rp {total_amount:,.0f}. Silakan scan QR di layar kasir/pelanggan lalu konfirmasi pelunasan."
         }
     except Exception as e:
         return {"ok": False, "message": f"❌ Gagal membuat QRIS Web: {e}"}
@@ -1399,8 +1476,7 @@ def cart_checkout_qris(telegram_id: int, branch_id: int, use_tax: bool = False):
         )
         conn.commit()
 
-        qr_payload = f"00020101021226300014ID.MEXON.QRIS0215{QRIS_MERCHANT_ID}540{int(total_amount)}5802ID5914{safe_pdf_text(get_brand_name())[:14]}6215{order_id}"
-        qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=360x360&data={quote(qr_payload)}"
+        qr_payload, qr_url, _is_live = build_qris_payload_and_url(total_amount, order_id)
         caption = (
             f"💳 **DYNAMIC QRIS ({get_brand_name().upper()})**\n"
             f"• Order ID: `{order_id}`\n"
@@ -3330,6 +3406,7 @@ def build_role_dashboard_payload(session_info: dict, requested_branch: int = Non
 
     return {
         "brand": brand,
+        "qris_configured": bool(get_static_qris_payload()),
         "user": {
             "masked_id": _mask_tg_id(session_info["telegram_id"]),
             "name": _safe_web_display_name(session_info["name"], session_info["telegram_id"]),
@@ -3663,7 +3740,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
   <div id="qrisModal" class="hidden fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
     <div class="w-full max-w-sm glass-card rounded-2xl p-6 gold-border text-center space-y-4">
       <div>
-        <p class="text-[10px] uppercase tracking-widest text-amber-400 font-semibold">Dynamic QRIS Payment</p>
+        <p id="qrisModeBadge" class="text-[10px] uppercase tracking-widest text-amber-400 font-semibold">Dynamic QRIS Payment</p>
         <h3 id="qrisModalTitle" class="text-base font-bold text-white mt-0.5">Scan QRIS untuk Membayar</h3>
         <p id="qrisOrderIdLabel" class="text-[11px] text-slate-400 mt-1 font-mono">-</p>
       </div>
@@ -4448,6 +4525,16 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
                 <input name="brand_name" required placeholder="Nama Brand White-Label Baru" class="flex-1 px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
                 <button type="submit" class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 text-xs font-bold cursor-pointer">Set Brand</button>
               </form>
+              <form onsubmit="requestConfirmAction(event, 'set_qris_web', 'Konfirmasi QRIS Statis Toko', 'Simpan string QRIS statis toko agar sistem otomatis membuat Dynamic QRIS dengan nominal pas? (Ketik RESET untuk kembali ke mode demo)')" class="glass-card rounded-2xl p-4 space-y-2">
+                <div class="flex items-center justify-between">
+                  <span class="text-xs font-bold text-white">Setting QRIS Statis Toko (Dynamic QRIS)</span>
+                  <span class="text-[10px] font-bold px-2 py-0.5 rounded-full ${{dashData.qris_configured ? 'bg-emerald-500/15 text-emerald-300' : 'bg-amber-500/15 text-amber-300'}}">${{dashData.qris_configured ? 'LIVE QRIS AKTIF' : 'MODE DEMO'}}</span>
+                </div>
+                <div class="flex gap-2 items-center">
+                  <input name="qris_static" required placeholder="Tempel string QRIS statis (000201...6304XXXX) atau ketik RESET" class="flex-1 px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                  <button type="submit" class="px-3.5 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Simpan QRIS</button>
+                </div>
+              </form>
             </div>
           </div>
           <div class="glass-card rounded-2xl p-6">
@@ -4486,7 +4573,10 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
           <div id="webActionBanner" class="hidden p-3.5 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-xs text-emerald-200 whitespace-pre-line"></div>
           <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <form onsubmit="requestConfirmAction(event, 'pos_checkout', 'Konfirmasi POS Checkout', 'Transaksi penjualan akan diproses, stok & bahan baku BOM otomatis terpotong. Lanjutkan?')" class="glass-card rounded-2xl p-5 space-y-3">
-              <h3 class="text-sm font-bold text-white">Terminal POS Kasir (Web Checkout)</h3>
+              <div class="flex items-center justify-between gap-2 flex-wrap">
+                <h3 class="text-sm font-bold text-white">Terminal POS Kasir (Web Checkout)</h3>
+                <a href="/qris-display?branch_id=${{dashData.user.branch_id}}" target="_blank" class="px-2.5 py-1 rounded-lg bg-teal-500/15 hover:bg-teal-500/25 border border-teal-500/40 text-[11px] font-semibold text-teal-300 transition">📺 Buka Layar Pelanggan (QRIS Display)</a>
+              </div>
               <div class="grid grid-cols-2 gap-2">
                 <select name="product_name" required class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white">
                   ${{(dashData.products || []).map(p => `<option value="${{escapeHtml(p.product_name)}}">${{escapeHtml(p.product_name)}} (Stok: ${{p.stok}})</option>`).join("") || '<option value="">Belum ada produk</option>'}}
@@ -4714,6 +4804,11 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
     function openQrisModal(qrisData) {{
       activeQrisOrderId = qrisData.order_id || "";
       document.getElementById("qrisOrderIdLabel").textContent = activeQrisOrderId;
+      const modeEl = document.getElementById("qrisModeBadge");
+      if (modeEl) {{
+        modeEl.textContent = qrisData.is_live ? "LIVE DYNAMIC QRIS (TOKO ASLI)" : "DYNAMIC QRIS (MODE DEMO)";
+        modeEl.className = "text-[10px] uppercase tracking-widest font-semibold " + (qrisData.is_live ? "text-emerald-400" : "text-amber-400");
+      }}
       document.getElementById("qrisImgEl").src = qrisData.qr_url || "";
       document.getElementById("qrisItemLabel").textContent = `${{qrisData.qty}}x ${{qrisData.product_name}}`;
       document.getElementById("qrisAmountLabel").textContent = fmtRp(qrisData.amount);
@@ -4917,6 +5012,212 @@ async def health_check():
 @app_api.get("/dashboard", response_class=HTMLResponse)
 async def serve_enterprise_dashboard():
     return HTMLResponse(content=render_enterprise_dashboard_html(get_brand_name()))
+
+def get_active_qris_for_display(branch_id: int) -> dict:
+    brand = get_brand_name()
+    b_name = BRANCH_CACHE.get(branch_id, f"Cabang {branch_id}")
+    branches_list = [{"id": k, "name": v} for k, v in sorted(BRANCH_CACHE.items())] or [{"id": 1, "name": "Cabang Pusat"}]
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        # Cek transaksi PENDING terbaru (15 menit terakhir)
+        cur.execute("""
+            SELECT order_id, amount, cart_snapshot, status, created_at
+            FROM qris_payments
+            WHERE branch_id = %s AND status = 'PENDING' AND created_at >= NOW() - INTERVAL '15 minutes'
+            ORDER BY created_at DESC LIMIT 1;
+        """, (branch_id,))
+        row = cur.fetchone()
+        if row:
+            oid, amt, snap_str, st, _ = row
+            items = json.loads(snap_str or "[]")
+            item_summary = ", ".join([f"{it.get('qty', 1)}x {it.get('product_name', 'Item')}" for it in items]) or "Pesanan"
+            _, qr_url, is_live = build_qris_payload_and_url(float(amt), oid)
+            return {
+                "state": "PENDING",
+                "brand": brand,
+                "branch_id": branch_id,
+                "branch_name": b_name,
+                "branches": branches_list,
+                "order_id": oid,
+                "amount": float(amt),
+                "items_text": item_summary,
+                "qr_url": qr_url,
+                "is_live": is_live,
+            }
+        # Cek apakah ada transaksi yang baru saja LUNAS dalam 8 detik terakhir (untuk layar terima kasih)
+        cur.execute("""
+            SELECT order_id, amount, cart_snapshot
+            FROM qris_payments
+            WHERE branch_id = %s AND status = 'PAID' AND created_at >= NOW() - INTERVAL '2 minutes'
+            ORDER BY created_at DESC LIMIT 1;
+        """, (branch_id,))
+        prow = cur.fetchone()
+        return {
+            "state": "IDLE",
+            "brand": brand,
+            "branch_id": branch_id,
+            "branch_name": b_name,
+            "branches": branches_list,
+            "last_paid_order_id": prow[0] if prow else "",
+            "last_paid_amount": float(prow[1]) if prow else 0.0,
+        }
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+@app_api.get("/api/public/qris-display")
+async def public_qris_display_api(branch_id: int = 1):
+    data = await asyncio.to_thread(get_active_qris_for_display, int(branch_id or 1))
+    return JSONResponse(content=data)
+
+@app_api.get("/qris-display", response_class=HTMLResponse)
+async def serve_customer_qris_display(branch_id: int = 1):
+    safe_b = get_brand_name().replace("<", "&lt;").replace(">", "&gt;")
+    b_id_init = int(branch_id or 1)
+    html = f"""<!DOCTYPE html>
+<html lang="id" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{safe_b} — Layar Pembayaran QRIS Pelanggan</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&display=swap" rel="stylesheet">
+  <style>
+    body {{
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      background-color: #050811;
+      background-image:
+        radial-gradient(ellipse 70% 50% at 15% 10%, rgba(20, 184, 166, 0.16), transparent 60%),
+        radial-gradient(ellipse 65% 50% at 85% 10%, rgba(245, 158, 11, 0.16), transparent 60%);
+      color: #f8fafc;
+    }}
+    .glass {{
+      background: linear-gradient(160deg, rgba(17, 25, 46, 0.90) 0%, rgba(8, 13, 25, 0.96) 100%);
+      border: 1px solid rgba(245, 158, 11, 0.28);
+      box-shadow: 0 24px 50px -18px rgba(0, 0, 0, 0.85);
+    }}
+  </style>
+</head>
+<body class="min-h-screen flex flex-col items-center justify-center p-4 select-none">
+  <div class="w-full max-w-md glass rounded-3xl p-7 text-center space-y-5">
+    <div class="flex items-center justify-between border-b border-slate-800 pb-4">
+      <div class="text-left">
+        <div id="dispBrand" class="text-lg font-extrabold text-white tracking-tight">{safe_b}</div>
+        <div id="dispBranch" class="text-xs text-amber-400 font-semibold">Cabang #{b_id_init}</div>
+      </div>
+      <select id="dispBranchSel" onchange="changeDisplayBranch()" class="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-slate-200"></select>
+    </div>
+
+    <!-- STANDBY VIEW -->
+    <div id="viewIdle" class="py-10 space-y-4">
+      <div class="w-20 h-20 mx-auto rounded-2xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-4xl">💳</div>
+      <h2 class="text-xl font-bold text-white">Siap Menerima Pembayaran</h2>
+      <p class="text-xs text-slate-400 leading-relaxed">QRIS beserta nominal pas akan muncul otomatis di layar ini saat kasir memproses pesanan Anda.</p>
+      <div class="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-[11px] text-emerald-300 font-medium">
+        <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span> Terhubung Real-Time
+      </div>
+    </div>
+
+    <!-- PENDING QRIS VIEW -->
+    <div id="viewPending" class="hidden space-y-4">
+      <div>
+        <div id="dispModeBadge" class="inline-block px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-amber-500/15 text-amber-300 mb-1">Scan QRIS</div>
+        <div id="dispItems" class="text-xs text-slate-300 font-medium">-</div>
+        <div id="dispAmount" class="text-3xl font-extrabold text-amber-300 mt-1 tracking-tight">Rp 0</div>
+      </div>
+      <div class="bg-white p-4 rounded-2xl inline-block shadow-xl">
+        <img id="dispQrImg" src="" alt="QRIS Payment" class="w-64 h-64 object-contain mx-auto" />
+      </div>
+      <div class="text-[11px] text-slate-400 font-mono" id="dispOrderId">-</div>
+      <p class="text-xs text-slate-300">Scan menggunakan GoPay, OVO, DANA, ShopeePay, atau Mobile Banking Anda.</p>
+    </div>
+
+    <!-- PAID SUCCESS VIEW -->
+    <div id="viewPaid" class="hidden py-10 space-y-4">
+      <div class="w-20 h-20 mx-auto rounded-full bg-emerald-500/20 border-2 border-emerald-400 flex items-center justify-center text-4xl text-emerald-300">✓</div>
+      <h2 class="text-2xl font-extrabold text-emerald-300">Pembayaran Lunas!</h2>
+      <div id="dispPaidAmount" class="text-lg font-bold text-white">Rp 0</div>
+      <p class="text-xs text-slate-400">Terima kasih telah berbelanja di <span id="dispPaidBrand">{safe_b}</span>.</p>
+    </div>
+  </div>
+
+  <script>
+    let activeBranch = {b_id_init};
+    let currentPendingOrderId = "";
+    let paidTimer = null;
+
+    function fmtRp(n) {{
+      return "Rp " + Number(n || 0).toLocaleString("id-ID", {{ maximumFractionDigits: 0 }});
+    }}
+
+    function changeDisplayBranch() {{
+      const sel = document.getElementById("dispBranchSel");
+      if (sel && sel.value) {{
+        activeBranch = Number(sel.value);
+        currentPendingOrderId = "";
+        pollQrisDisplay();
+      }}
+    }}
+
+    async function pollQrisDisplay() {{
+      try {{
+        const res = await fetch(`/api/public/qris-display?branch_id=${{activeBranch}}`);
+        if (!res.ok) return;
+        const d = await res.json();
+        document.getElementById("dispBrand").textContent = d.brand;
+        document.getElementById("dispPaidBrand").textContent = d.brand;
+        document.getElementById("dispBranch").textContent = d.branch_name;
+
+        const sel = document.getElementById("dispBranchSel");
+        if (sel && d.branches && sel.options.length !== d.branches.length) {{
+          sel.innerHTML = d.branches.map(b => `<option value="${{b.id}}" ${{b.id === activeBranch ? "selected" : ""}}>${{b.name}}</option>`).join("");
+        }}
+
+        const vIdle = document.getElementById("viewIdle");
+        const vPend = document.getElementById("viewPending");
+        const vPaid = document.getElementById("viewPaid");
+
+        if (d.state === "PENDING") {{
+          if (paidTimer) {{ clearTimeout(paidTimer); paidTimer = null; }}
+          currentPendingOrderId = d.order_id;
+          document.getElementById("dispItems").textContent = d.items_text;
+          document.getElementById("dispAmount").textContent = fmtRp(d.amount);
+          document.getElementById("dispOrderId").textContent = d.order_id;
+          const badge = document.getElementById("dispModeBadge");
+          badge.textContent = d.is_live ? "QRIS RESMI — NOMINAL OTOMATIS" : "QRIS MODE DEMO";
+          badge.className = "inline-block px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider mb-1 " + (d.is_live ? "bg-emerald-500/15 text-emerald-300" : "bg-amber-500/15 text-amber-300");
+          const img = document.getElementById("dispQrImg");
+          if (img.src !== d.qr_url) img.src = d.qr_url;
+          vIdle.classList.add("hidden");
+          vPaid.classList.add("hidden");
+          vPend.classList.remove("hidden");
+        }} else {{
+          if (currentPendingOrderId && d.last_paid_order_id === currentPendingOrderId) {{
+            currentPendingOrderId = "";
+            document.getElementById("dispPaidAmount").textContent = fmtRp(d.last_paid_amount);
+            vIdle.classList.add("hidden");
+            vPend.classList.add("hidden");
+            vPaid.classList.remove("hidden");
+            paidTimer = setTimeout(() => {{
+              vPaid.classList.add("hidden");
+              vIdle.classList.remove("hidden");
+            }}, 6000);
+          }} else if (!paidTimer) {{
+            vPend.classList.add("hidden");
+            vPaid.classList.add("hidden");
+            vIdle.classList.remove("hidden");
+          }}
+        }}
+      }} catch (e) {{}}
+    }}
+
+    pollQrisDisplay();
+    setInterval(pollQrisDisplay, 2000);
+  </script>
+</body>
+</html>"""
+    return HTMLResponse(content=html)
 
 @app_api.post("/api/web/login")
 async def web_login_endpoint(request: Request):
@@ -5243,6 +5544,12 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None)):
         if role != "owner":
             raise HTTPException(status_code=403, detail="Khusus Owner.")
         res = await asyncio.to_thread(db_set_brand_name, uid, str(body.get("brand_name") or "").strip(), b_id)
+        return {"status": "ok", "message": res}
+
+    if act == "set_qris_web":
+        if role != "owner":
+            raise HTTPException(status_code=403, detail="Khusus Owner.")
+        res = await asyncio.to_thread(db_set_qris_static, uid, str(body.get("qris_static") or "").strip(), b_id)
         return {"status": "ok", "message": res}
 
     if act == "add_branch_web":
@@ -5784,6 +6091,13 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
             return await update.message.reply_text("⛔ Hanya Owner yang dapat mengubah nama brand White-Label.")
         new_brand = full_text[len("set brand"):].strip()
         msg = db_set_brand_name(user_id, new_brand, branch_id)
+        return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
+
+    if user_text.startswith("set qris"):
+        if role != 'owner':
+            return await update.message.reply_text("⛔ Hanya Owner yang dapat mengatur QRIS statis toko.")
+        raw_qris = full_text[len("set qris"):].strip()
+        msg = db_set_qris_static(user_id, raw_qris, branch_id)
         return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
 
     if user_text.startswith("wa tagih"):
