@@ -7311,755 +7311,339 @@ async def menu_callback_handler(update: Update, context: ContextTypes.DEFAULT_TY
         await query.message.reply_text(db_get_stock_balancing_recommendation()[:4000], parse_mode="Markdown")
     elif data == "menu_deadstock":
         if role not in ('owner', 'manager'): return await query.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
-        msg = await asyncio.to_thread(db_get_dead_stock_bundling, branch_id)
-        await query.message.reply_text(msg[:4000], parse_mode="Markdown")
-    elif data == "menu_morning":
-        if role not in ('owner', 'manager'): return await query.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
-        audio_path, script = await asyncio.to_thread(generate_morning_ceo_briefing)
-        if os.path.exists(audio_path):
-            with open(audio_path, 'rb') as voice:
-                await query.message.reply_voice(voice=voice, caption=f"🌅 **MORNING CEO BRIEFING ({get_brand_name()})**\n\n{script[:900]}", parse_mode="Markdown")
-            safe_remove_file(audio_path)
-    elif data == "menu_health":
-        if role != 'owner': return await query.message.reply_text("⛔ Khusus Owner.")
-        await query.message.reply_text(get_system_health_report()[:4000], parse_mode="Markdown")
+        await query.message.reply_text(db_get_dead_stock_bundling(branch_id)[:4000], parse_mode="Markdown")
     elif data == "menu_credit":
         if role not in ('owner', 'manager'): return await query.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
         await query.message.reply_text(db_manage_credit_ledger("LIST", branch_id, "", 0)[:4000], parse_mode="Markdown")
-    elif data == "menu_excel":
-        if role not in ('owner', 'manager'): return await query.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
-        path = await asyncio.to_thread(db_export_excel, branch_id)
-        with open(path, 'rb') as doc:
-            await query.message.reply_document(document=InputFile(doc, filename=os.path.basename(path)), caption="📁 Excel Pro siap!")
-        safe_remove_file(path)
-    elif data == "menu_voice":
-        if role not in ('owner', 'manager'): return await query.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
-        audio, text = await asyncio.to_thread(db_generate_gtts_audio, branch_id)
-        if os.path.exists(audio):
-            with open(audio, 'rb') as voice:
-                await query.message.reply_voice(voice=voice, caption=f"🎙️ {text[:1024]}")
-            os.remove(audio)
-    elif data == "menu_master":
-        if role == 'owner': await query.message.reply_text(db_get_master_consolidation()[:4000], parse_mode="Markdown")
-        else: await query.message.reply_text("⛔ Hanya Owner.")
     elif data == "menu_payable":
         if role not in ('owner', 'manager'): return await query.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
         await query.message.reply_text(db_manage_supplier_payable("LIST", branch_id, "", 0)[:4000], parse_mode="Markdown")
     elif data == "menu_hr_slip":
         if role not in ('owner', 'manager'): return await query.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
-        await query.message.reply_text(db_hr_manage("SLIP", branch_id, "", query.from_user.id)[:4000], parse_mode="Markdown")
+        await query.message.reply_text(db_hr_manage("SLIP", branch_id, "", user_id)[:4000], parse_mode="Markdown")
     elif data == "menu_bom":
         if role not in ('owner', 'manager', 'staff_gudang'): return await query.message.reply_text("⛔ Akses ditolak.")
         await query.message.reply_text(db_manage_bom_and_materials("LIST", branch_id, "")[:4000], parse_mode="Markdown")
     elif data == "menu_audit":
         if role != 'owner': return await query.message.reply_text("⛔ Khusus Owner.")
         await query.message.reply_text(db_get_audit_and_approvals(branch_id)[:4000], parse_mode="Markdown")
-
-async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    role, _ = get_user_context(update.effective_user.id)
-    if role != 'owner':
-        await query.message.reply_text("⛔ Hanya Owner yang berwenang menyetujui atau menolak permintaan ini.")
-        return
-    parts = query.data.split("_")
-    approval_id = int(parts[2])
-    if parts[0] == "app":
-        _, msg = execute_approved_expense(approval_id)
-        await query.edit_message_text(text=f"✅ **DISETUJUI**\n{msg[:4000]}")
-    elif parts[0] == "rej":
-        conn = get_db_connection()
-        cur = conn.cursor()
-        try:
-            cur.execute("UPDATE pending_approvals SET status = 'REJECTED' WHERE id = %s;", (approval_id,))
-            conn.commit()
-        finally:
-            cur.close()
-            release_db_connection(conn)
-        await query.edit_message_text(text="❌ Ditolak.")
-
-async def handle_location(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    role, branch_id = get_user_context(user_id)
-    if not role:
-        await update.message.reply_text(unauthorized_msg(user_id), parse_mode="Markdown")
-        return
-    loc = update.message.location
-    conn = get_db_connection()
-    cur = conn.cursor()
-    try:
-        cur.execute("UPDATE shifts SET checkin_lat = %s, checkin_lon = %s WHERE telegram_id = %s AND branch_id = %s AND status = 'OPEN';",
-                    (loc.latitude, loc.longitude, user_id, branch_id))
-        conn.commit()
-        log_audit_action(user_id, "SHIFT_LOCATION_CHECKIN", f"Lat: {loc.latitude}, Lon: {loc.longitude}", branch_id)
-        await update.message.reply_text(f"📍 **ABSENSI LOKASI SHIFT TERCATAT**\n• Koordinat: `{loc.latitude:.5f}, {loc.longitude:.5f}`", parse_mode="Markdown")
-    finally:
-        cur.close()
-        release_db_connection(conn)
-
-async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    if not check_rate_limit(user_id) or update.message.sticker: return
-    role, branch_id = get_user_context(user_id)
-    if not role:
-        await update.message.reply_text(unauthorized_msg(user_id), parse_mode="Markdown")
-        return
-
-    caption = (update.message.caption or "").lower()
-    photo_file = await update.message.photo[-1].get_file()
-    photo_bytes = bytes(await photo_file.download_as_bytearray())
-
-    if any(w in caption for w in ["laci", "kas", "setor", "shift"]):
-        await update.message.reply_text("👁️ **Visual Audit AI**: Memeriksa foto laci kasir / setoran...")
-        msg = await asyncio.to_thread(process_visual_audit, user_id, branch_id, "CASH_DRAWER", photo_bytes)
-        await update.message.reply_text(msg[:4000], parse_mode="Markdown")
-        return
-
-    if any(w in caption for w in ["rak", "gudang", "stok"]):
-        await update.message.reply_text("👁️ **Visual Audit AI**: Memeriksa kondisi rak & stok gudang...")
-        msg = await asyncio.to_thread(process_visual_audit, user_id, branch_id, "WAREHOUSE_SHELF", photo_bytes)
-        await update.message.reply_text(msg[:4000], parse_mode="Markdown")
-        return
-
-    if role == 'staff_gudang':
-        await update.message.reply_text("⛔ Staff Gudang tidak diizinkan scan nota (tambahkan caption `rak` untuk Visual Audit gudang).", parse_mode="Markdown")
-        return
-    await update.message.reply_text("📸 **OCR Vision Multi-Item Scanner**: Menganalisa nota...")
-    try:
-        prompt = 'Analisis gambar nota ini. Balas HANYA JSON valid: {"invoice_no": "nomor", "description": "nama toko", "amount": angka_total, "items": [{"name": "nama barang", "qty": 1, "unit_price": 10000}]}'
-        res = await asyncio.to_thread(call_gemini_ai, prompt, "gemini-3.5-flash-lite", photo_bytes)
-        match = re.search(r'```(?:json)?(.*?)```', res.text, re.DOTALL)
-        data = json.loads(match.group(1).strip() if match else res.text.strip())
-        msg = db_process_ocr_expense(user_id, branch_id, str(data.get("invoice_no", "-")), data.get("description", "Nota"), float(data.get("amount", 0)), data.get("items", []))
-        await update.message.reply_text(msg[:4000], parse_mode="Markdown")
-    except Exception as e:
-        logger.error(f"OCR ERROR: {e}")
-        await update.message.reply_text("❌ Gagal OCR nota.")
-
-async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYPE, full_text: str):
-    user_id = update.effective_user.id
-    if not check_rate_limit(user_id): return
-    role, branch_id = get_user_context(user_id)
-    if not role:
-        await update.message.reply_text(unauthorized_msg(user_id), parse_mode="Markdown")
-        return
-
-    add_to_memory(user_id, "User", full_text)
-    user_text = full_text.lower()
-
-    if user_text.strip() in ("list user", "daftar akun", "list akun"):
-        if role != "owner":
-            return await update.message.reply_text("⛔ Khusus Owner.")
-        return await update.message.reply_text(db_list_active_users()[:4000], parse_mode="Markdown")
-
-    if user_text.startswith("hr "):
-        if role not in ('owner', 'manager'):
-            return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
-        rest = full_text[3:].strip()
-        rest_low = rest.lower()
-        if rest_low.startswith("tambah "):
-            msg = db_hr_manage("ADD_EMP", branch_id, rest[7:].strip(), user_id)
-        elif rest_low.startswith("kasbon "):
-            msg = db_hr_manage("KASBON", branch_id, rest[7:].strip(), user_id)
-        elif rest_low.startswith("lembur "):
-            msg = db_hr_manage("LEMBUR", branch_id, rest[7:].strip(), user_id)
-        elif rest_low.startswith("absen "):
-            msg = db_hr_manage("ABSEN", branch_id, rest[6:].strip(), user_id)
-        elif rest_low.startswith("slip") or rest_low.startswith("gaji"):
-            msg = db_hr_manage("SLIP", branch_id, "", user_id)
-        else:
-            msg = "⚠️ Format HR: `hr tambah [Nama] | [Jabatan] | [Gaji]`, `hr kasbon [Nama] [Nominal]`, `hr lembur [Nama] [Jam]`, `hr absen [Nama] [Hari]`, `hr slip`"
-        return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
-
-    if user_text.startswith("hutang "):
-        if role not in ('owner', 'manager'):
-            return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
-        rest = full_text[7:].strip()
-        rest_low = rest.lower()
-        if rest_low.startswith("list"):
-            msg = db_manage_supplier_payable("LIST", branch_id, "", 0)
-        elif rest_low.startswith("tambah ") or rest_low.startswith("bayar "):
-            act = "ADD" if rest_low.startswith("tambah ") else "PAY"
-            sub_txt = rest[7:].strip()
-            nums = re.findall(r'\d+(?:[.,]\d+)?', sub_txt.replace('.', '').replace(',', ''))
-            amt = float(nums[-1]) if nums else 0.0
-            supp_n = re.sub(r'\b\d+(?:[.,]\d+)?\b', '', sub_txt).strip() or "Supplier"
-            msg = db_manage_supplier_payable(act, branch_id, supp_n, amt)
-        else:
-            msg = "⚠️ Format: `hutang tambah [Supplier] [Nominal]`, `hutang bayar [Supplier] [Nominal]`, `hutang list`"
-        return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
-
-    if user_text.startswith("bahan "):
-        if role not in ('owner', 'manager', 'staff_gudang'):
-            return await update.message.reply_text("⛔ Akses ditolak.")
-        rest = full_text[6:].strip()
-        if rest.lower().startswith("tambah "):
-            msg = db_manage_bom_and_materials("ADD_MAT", branch_id, rest[7:].strip())
-        else:
-            msg = db_manage_bom_and_materials("LIST", branch_id, "")
-        return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
-
-    if user_text.startswith("bom "):
-        if role not in ('owner', 'manager', 'staff_gudang'):
-            return await update.message.reply_text("⛔ Akses ditolak.")
-        rest = full_text[4:].strip()
-        if rest.lower().startswith("set "):
-            msg = db_manage_bom_and_materials("ADD_BOM", branch_id, rest[4:].strip())
-        else:
-            msg = db_manage_bom_and_materials("LIST", branch_id, "")
-        return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
-
-    if user_text.startswith("opname "):
-        if role not in ('owner', 'manager', 'staff_gudang'):
-            return await update.message.reply_text("⛔ Akses ditolak.")
-        rest = full_text[7:].strip()
-        nums = re.findall(r'\d+', rest)
-        if not nums:
-            return await update.message.reply_text("⚠️ Format: `opname [Produk] [StokFisik] [Alasan]`\nContoh: `opname Kopi Susu 18 Rusak 2`", parse_mode="Markdown")
-        phys_qty = int(nums[0])
-        reason_part = re.search(r'\b' + re.escape(nums[0]) + r'\b(.*)', rest)
-        reason_txt = (reason_part.group(1).strip() if reason_part else "") or "Opname Fisik"
-        prod_part = rest.split(nums[0], 1)[0].strip() or rest
-        msg = db_stock_opname(user_id, branch_id, prod_part, phys_qty, reason_txt)
-        return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
-
-    if user_text.startswith("audit log") or user_text.startswith("cek approval"):
-        if role != 'owner':
-            return await update.message.reply_text("⛔ Khusus Owner.")
-        return await update.message.reply_text(db_get_audit_and_approvals(branch_id)[:4000], parse_mode="Markdown")
-
-    if user_text.startswith("tambah cabang"):
-        if role != 'owner':
-            return await update.message.reply_text("⛔ Hanya Owner yang dapat menambah cabang baru.")
-        new_b_name = full_text[len("tambah cabang"):].strip()
-        return await update.message.reply_text(db_add_branch(user_id, new_b_name)[:4000], parse_mode="Markdown")
-
-    if user_text.startswith("set brand"):
-        if role != 'owner':
-            return await update.message.reply_text("⛔ Hanya Owner yang dapat mengubah nama brand White-Label.")
-        new_brand = full_text[len("set brand"):].strip()
-        msg = db_set_brand_name(user_id, new_brand, branch_id)
-        return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
-
-    if user_text.startswith("set qris"):
-        if role != 'owner':
-            return await update.message.reply_text("⛔ Hanya Owner yang dapat mengatur QRIS statis toko.")
-        raw_qris = full_text[len("set qris"):].strip()
-        msg = db_set_qris_static(user_id, raw_qris, branch_id)
-        return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
-
-    if user_text.startswith("set sn"):
-        if role != 'owner':
-            return await update.message.reply_text("⛔ Hanya Owner yang dapat mengatur mode SN/Asset klien.")
-        rest_sn = full_text[len("set sn"):].strip()
-        parts_sn = rest_sn.split(None, 1)
-        if not parts_sn:
-            return await update.message.reply_text("⚠️ Format: `set sn on [Label]` atau `set sn off`", parse_mode="Markdown")
-        en_sn = _parse_bool_flag(parts_sn[0], False)
-        lbl_sn = parts_sn[1].strip() if len(parts_sn) > 1 else get_serial_label()
-        msg = db_set_serial_config(user_id, en_sn, lbl_sn, branch_id)
-        return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
-
-    if user_text.startswith("cek sn") or user_text.startswith("cek asset"):
-        sn_query = re.sub(r'^(?:cek\s+(?:sn|asset))\s*', '', full_text, flags=re.IGNORECASE).strip()
-        return await update.message.reply_text(db_lookup_serial_history(branch_id, sn_query)[:4000], parse_mode="Markdown")
-
-    if user_text.startswith("import produk"):
-        if role not in ('owner', 'manager', 'staff_gudang'):
-            return await update.message.reply_text("⛔ Akses import produk khusus Owner/Manager/Staff Gudang.")
-        raw_imp = full_text[len("import produk"):].strip()
-        return await update.message.reply_text(db_bulk_import_products(user_id, branch_id, raw_imp)[:4000], parse_mode="Markdown")
-
-    if user_text.startswith("wa tagih"):
-        if role not in ('owner', 'manager'):
-            return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
-        m_phone = re.search(r'([0-9+]{9,})', full_text)
-        if not m_phone:
-            return await update.message.reply_text("⚠️ Format: `wa tagih [Nama Pelanggan] [NoHP]`\nContoh: `wa tagih PT Maju Jaya 08123456789`", parse_mode="Markdown")
-        phone = m_phone.group(1)
-        cust_name = re.sub(r'wa tagih|' + re.escape(phone), '', full_text, flags=re.IGNORECASE).strip()
-        conn = get_db_connection()
-        cur = conn.cursor()
-        try:
-            cur.execute("SELECT customer_name, (total_credit - paid_amount), due_date FROM credit_ledger WHERE LOWER(customer_name) LIKE LOWER(%s) AND status = 'UNPAID' AND branch_id = %s LIMIT 1;", (f"%{cust_name}%", branch_id))
-            row = cur.fetchone()
-        finally:
-            cur.close()
-            release_db_connection(conn)
-        if not row:
-            return await update.message.reply_text(f"⚠️ Piutang aktif untuk '{cust_name}' tidak ditemukan.")
-        c_name, sisa, due = row
-        wa_text = f"Halo {c_name}, ini pengingat tagihan dari {get_brand_name()}. Sisa tagihan Anda sebesar Rp {float(sisa):,.0f} jatuh tempo pada {due}. Mohon konfirmasi jika sudah melakukan pembayaran. Terima kasih."
-        res_wa = await asyncio.to_thread(send_whatsapp_message, phone, wa_text)
-        return await update.message.reply_text(res_wa[:4000], parse_mode="Markdown", disable_web_page_preview=True)
-
-    if user_text.startswith("wa kirim"):
-        if role not in ('owner', 'manager'):
-            return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
-        match = re.search(r'wa kirim\s+([0-9+]+)\s+(.+)', full_text, flags=re.IGNORECASE)
-        if match:
-            res_wa = await asyncio.to_thread(send_whatsapp_message, match.group(1), match.group(2))
-            return await update.message.reply_text(res_wa[:4000], parse_mode="Markdown", disable_web_page_preview=True)
-        return await update.message.reply_text("⚠️ Format: `wa kirim [NoHP] [Pesan]`", parse_mode="Markdown")
-
-    if user_text.startswith("konfirmasi qris"):
-        if role not in ('owner', 'manager'):
-            return await update.message.reply_text("⛔ Hanya Owner/Manager yang bisa verifikasi QRIS manual.")
-        parts = full_text.split()
-        if len(parts) >= 3:
-            _, msg = settle_qris_order(parts[2].strip(), actor_id=user_id)
-            return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
-        return await update.message.reply_text("⚠️ Format: `konfirmasi qris [ORDER_ID]`", parse_mode="Markdown")
-
-    if user_text.startswith("pdf po"):
-        if role not in ('owner', 'manager', 'staff_gudang'):
-            return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager/Gudang).")
-        try:
-            body = full_text[len("pdf po"):].strip()
-            parts = body.split()
-            if len(parts) >= 4:
-                supp = parts[0]
-                cost_raw = re.sub(r'(?i)^rp\s*', '', parts[-1]).replace('.', '').replace(',', '')
-                cost = float(cost_raw)
-                qty = int(re.sub(r'[^0-9]', '', parts[-2]))
-                prod = " ".join(parts[1:-2]).strip()
-                if prod and qty > 0:
-                    pdf_path = await asyncio.to_thread(generate_po_pdf, supp, prod, qty, cost, branch_id)
-                    with open(pdf_path, 'rb') as doc:
-                        await update.message.reply_document(
-                            document=InputFile(doc, filename=pdf_path),
-                            caption=f"📄 **PDF Purchase Order ({get_brand_name()}) Siap!**",
-                            parse_mode="Markdown"
-                        )
-                    safe_remove_file(pdf_path)
-                    return
-        except Exception as e:
-            logger.error(f"PDF PO PARSE ERROR: {e}")
-        await update.message.reply_text("⚠️ Format: `pdf po [Supplier] [Produk] [Qty] [TotalHarga]`", parse_mode="Markdown")
-        return
-
-    if user_text.startswith("pdf invoice"):
-        if role not in ('owner', 'manager'):
-            return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
-        try:
-            nums = re.findall(r'\d+', user_text.replace('.', '').replace(',', ''))
-            amt = float(nums[-1]) if nums else 0
-            cust = re.sub(r'pdf invoice|\b\d+\b', '', full_text, flags=re.IGNORECASE).strip() or "Pelanggan B2B"
-            pdf_path = await asyncio.to_thread(generate_invoice_pdf, cust, amt, branch_id)
-            with open(pdf_path, 'rb') as doc:
-                await update.message.reply_document(document=InputFile(doc, filename=pdf_path), caption=f"📄 **PDF Invoice B2B ({get_brand_name()}) Siap!**", parse_mode="Markdown")
-            safe_remove_file(pdf_path)
-            return
-        except: pass
-        await update.message.reply_text("⚠️ Format: `pdf invoice [NamaPelanggan] [Nominal]`", parse_mode="Markdown")
-        return
-
-    if user_text.startswith("transfer stok"):
-        if role not in ('owner', 'manager', 'staff_gudang'):
-            return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager/Gudang).")
-        match = re.search(r'transfer stok\s+(.*?)\s+(\d+)\s+dari\s+(.*?)\s+ke\s+(.*)', user_text)
-        if match:
-            msg = db_initiate_inter_branch_transfer(match.group(1).strip(), int(match.group(2)), extract_branch_id_from_hint(match.group(3), 1), extract_branch_id_from_hint(match.group(4), 2))
-            await update.message.reply_text(msg[:4000], parse_mode="Markdown")
-            return
-        await update.message.reply_text("⚠️ Format: `transfer stok Kopi Susu 10 dari Pusat ke Lahat`", parse_mode="Markdown")
-        return
-
-    if user_text.startswith("terima transfer"):
-        if role not in ('owner', 'manager', 'staff_gudang'):
-            return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager/Gudang).")
-        nums = re.findall(r'\d+', user_text)
-        if nums:
-            _, msg = db_confirm_inter_branch_transfer(int(nums[0]), branch_id)
-            await update.message.reply_text(msg[:4000], parse_mode="Markdown")
-            return
-        await update.message.reply_text("⚠️ Format: `terima transfer 1`", parse_mode="Markdown")
-        return
-
-    if user_text.startswith("konversi"):
-        if role not in ('owner', 'manager'):
-            return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
-        match = re.search(r'konversi\s+(\d+(?:[.,]\d+)?)\s+([a-z]+)', user_text)
-        if match:
-            await update.message.reply_text(db_convert_currency(float(match.group(1).replace(',', '.')), match.group(2))[:4000], parse_mode="Markdown")
-            return
-        await update.message.reply_text("⚠️ Format: `konversi 150 usd`", parse_mode="Markdown")
-        return
-
-    if user_text.startswith("match vendor"):
-        if role not in ('owner', 'manager'):
-            return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
-        parts = full_text.split()
-        if len(parts) >= 5:
-            await update.message.reply_text(db_match_vendor_invoice(parts[2], parts[3], float(parts[4].replace('.', '').replace(',', '')), branch_id)[:4000], parse_mode="Markdown")
-            return
-        await update.message.reply_text("⚠️ Format: `match vendor SupplierUtama INV-01 1500000`", parse_mode="Markdown")
-        return
-
-    if user_text.startswith("member"):
-        if "daftar" in user_text:
-            match = re.search(r'member daftar\s+([0-9+]+)\s+(.+)', full_text, flags=re.IGNORECASE)
-            if match:
-                await update.message.reply_text(db_manage_loyalty("REGISTER", match.group(1), match.group(2))[:4000], parse_mode="Markdown")
-                return
-        elif "belanja" in user_text:
-            nums = re.findall(r'\d+', user_text)
-            m_phone = re.search(r'([0-9+]{10,})', full_text)
-            if m_phone and nums:
-                await update.message.reply_text(db_manage_loyalty("ADD_SPEND", m_phone.group(1), "", float(nums[-1]))[:4000], parse_mode="Markdown")
-                return
-        await update.message.reply_text("⚠️ Format: `member daftar 0812xxx Budi` atau `member belanja 0812xxx 250000`", parse_mode="Markdown")
-        return
-
-    if user_text.startswith("reset pin"):
-        if role != 'owner':
-            return await update.message.reply_text("⛔ Hanya Owner yang dapat mereset PIN user/role.")
-        parts = full_text.split()
-        if len(parts) >= 4:
-            msg = db_reset_pin_for_user_or_role(user_id, parts[2], parts[3], branch_id)
-            return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
-        return await update.message.reply_text("⚠️ Format: `reset pin [Role/TelegramID] [PIN_Angka]`\nContoh: `reset pin cashier 0000`", parse_mode="Markdown")
-
-    if user_text.startswith("set username"):
-        new_uname = full_text[len("set username"):].strip()
-        ok, msg = web_change_own_username(user_id, new_uname, branch_id)
-        return await update.message.reply_text(("✅ " if ok else "⚠️ ") + msg)
-
-    if user_text.startswith("set pin"):
-        match = re.search(r'set pin\s+(.+)', full_text)
-        if match:
-            new_pin = match.group(1).strip()
-            if not is_valid_pin_format(new_pin):
-                return await update.message.reply_text("⚠️ Format PIN tidak valid. Masukkan 4–8 digit angka (contoh: `set pin 4321`).", parse_mode="Markdown")
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute("UPDATE users SET shift_pin = %s WHERE telegram_id = %s;", (pwd_context.hash(new_pin), user_id))
-            conn.commit()
-            cur.close()
-            release_db_connection(conn)
-            log_audit_action(user_id, "SET_PIN", "Update PIN pribadi", branch_id)
-            await update.message.reply_text("✅ PIN pribadi Anda berhasil diperbarui dan terenkripsi.")
-            return
-
-    if user_text.startswith("set role"):
-        if role == 'owner':
-            match = re.search(r'set role\s+(\d+)\s+([a-zA-Z_]+)\s+(\d+)(?:\s+(.+))?', full_text.strip(), flags=re.IGNORECASE)
-            if match:
-                extra_name = match.group(4).strip() if match.group(4) else None
-                await update.message.reply_text(
-                    db_set_user_role_branch(user_id, int(match.group(1)), match.group(2).lower(), int(match.group(3)), custom_name=extra_name)[:4000],
-                    parse_mode="Markdown"
-                )
-                return
-        else:
-            await update.message.reply_text("⛔ Hanya Owner.")
-        return
-
-    if user_text.startswith("remove user") or user_text.startswith("hapus user"):
-        if role == 'owner':
-            match = re.search(r'(?:remove|hapus)\s+user\s+(\d+)', user_text)
-            if match:
-                target_id = int(match.group(1))
-                conn = get_db_connection()
-                cur = conn.cursor()
-                cur.execute("UPDATE users SET status = 'INACTIVE' WHERE telegram_id = %s;", (target_id,))
-                conn.commit()
-                cur.close()
-                release_db_connection(conn)
-                log_audit_action(user_id, "REMOVE_USER", f"Hapus user {target_id}", branch_id)
-                await update.message.reply_text(f"✅ User ID `{target_id}` dinonaktifkan (Soft Delete).", parse_mode="Markdown")
-                return
-        else:
-            await update.message.reply_text("⛔ Hanya Owner.")
-        return
-
-    if user_text.startswith("piutang"):
-        if role not in ('owner', 'manager'):
-            return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
-        if "list" in user_text:
-            await update.message.reply_text(db_manage_credit_ledger("LIST", branch_id, "", 0)[:4000], parse_mode="Markdown")
-            return
-        elif "tambah" in user_text or "bayar" in user_text:
-            act = "ADD" if "tambah" in user_text else "PAY"
-            nums = re.findall(r'\d+(?:[.,]\d+)?', user_text.replace('.', '').replace(',', ''))
-            amt = float(nums[0]) if nums else 0
-            cust = re.sub(r'piutang|tambah|bayar|\b\d+\b', '', full_text, flags=re.IGNORECASE).strip()
-            await update.message.reply_text(db_manage_credit_ledger(act, branch_id, cust, amt)[:4000], parse_mode="Markdown")
-            return
-
-    if user_text.startswith("retur"):
-        m_sn_ret = re.search(r'(?:sn|asset)\s*[:=]?\s*(.+)$', full_text, flags=re.IGNORECASE)
-        sn_ret_str = m_sn_ret.group(1).strip() if m_sn_ret else ""
-        base_ret_txt = re.sub(r'(?:sn|asset)\s*[:=]?\s*.+$', '', full_text, flags=re.IGNORECASE).strip()
-        nums = re.findall(r'\d+', base_ret_txt)
-        if len(nums) >= 2:
-            reason = re.sub(r'retur|\b\d+\b', '', base_ret_txt, flags=re.IGNORECASE).strip() or "Retur Pelanggan"
-            await update.message.reply_text(db_process_return(user_id, branch_id, int(nums[0]), int(nums[1]), reason, sn_ret_str)[:4000], parse_mode="Markdown")
-            return
-
-    if role == 'staff_gudang' and any(w in user_text for w in ["checkout", "keranjang", "void", "batalkan", "shift"]):
-        await update.message.reply_text("⛔ Akses ditolak.")
-        return
-
-    if "batalkan" in user_text or "void" in user_text:
-        if role == 'cashier':
-            aid, detail = request_approval_for_void(user_id, branch_id)
-            if not aid:
-                return await update.message.reply_text(detail)
-            kb = [[InlineKeyboardButton("✅ Setujui Void", callback_data=f"app_void_{aid}"), InlineKeyboardButton("❌ Tolak", callback_data=f"rej_void_{aid}")]]
-            for admin_id in ADMIN_IDS:
-                await context.bot.send_message(chat_id=admin_id, text=f"⚠️ **Persetujuan VOID Transaksi**\n• Kasir ID: `{user_id}` | Cabang {branch_id}\n• Transaksi: {detail}", reply_markup=InlineKeyboardMarkup(kb), parse_mode="Markdown")
-            return await update.message.reply_text("⏳ Permintaan VOID transaksi telah dikirim ke Owner untuk persetujuan.")
-        await update.message.reply_text(db_void_last_sale_direct(user_id, branch_id)[:4000], parse_mode="Markdown")
-        return
-
-    if "buka shift" in user_text or "tutup shift" in user_text:
-        is_open = "buka shift" in user_text
-        match_pin = re.search(r'pin\s+(\d+)', user_text)
-        if not verify_user_shift_pin(user_id, match_pin.group(1) if match_pin else DEFAULT_INITIAL_PIN):
-            await update.message.reply_text("⛔ **PIN Shift Salah!**")
-            return
-        cleaned = re.sub(r'pin\s+\d+', '', user_text).replace('buka shift', '').replace('tutup shift', '').strip()
-        nums = re.findall(r'\d+(?:[.,]\d+)?', cleaned.replace('.', '').replace(',', ''))
-        cash = float(nums[0]) if nums else 0.0
-        await update.message.reply_text(db_manage_shift_advanced(user_id, branch_id, "OPEN" if is_open else "CLOSE", cash)[:4000])
-        return
-
-    if "tambah produk" in user_text or "buat produk" in user_text:
-        if role == 'cashier': return await update.message.reply_text("⛔ Kasir tidak diizinkan.")
-        try:
-            nums = [float(n.replace('.', '').replace(',', '')) for n in re.findall(r'\d+(?:[.,]\d+)?', user_text)]
-            match = re.search(r'(?:tambah|buat)\s+produk\s+(.*?)(?=\s+dengan|\s+harga|$)', full_text, flags=re.IGNORECASE)
-            await update.message.reply_text(db_add_product(user_id, branch_id, match.group(1).strip().title() if match else "Produk", nums[-3], nums[-2], int(nums[-1]))[:4000], parse_mode="Markdown")
-            return
-        except: pass
-
-    if "tambah keranjang" in user_text or "masuk keranjang" in user_text:
-        msgs = []
-        for line in full_text.split("\n"):
-            if "keranjang" in line.lower():
-                nums = re.findall(r'\d+', line.replace('.', '').replace(',', ''))
-                msgs.append(cart_add_item_smart(user_id, branch_id, line, int(nums[0]) if nums else 1))
-        if msgs:
-            await update.message.reply_text("\n".join(msgs)[:4000], parse_mode="Markdown")
-            return
-
-    if "checkout qris" in user_text or "bayar qris" in user_text:
-        use_tax = "pajak" in user_text or "ppn" in user_text
-        order_id, caption, qr_url = cart_checkout_qris(user_id, branch_id, use_tax=use_tax)
-        if qr_url:
-            try:
-                await update.message.reply_photo(photo=qr_url, caption=caption[:1024], parse_mode="Markdown")
-            except Exception:
-                await update.message.reply_text(caption[:4000], parse_mode="Markdown")
-        else:
-            await update.message.reply_text(caption[:4000], parse_mode="Markdown")
-        return
-
-    if "checkout" in user_text or "bayar keranjang" in user_text:
-        pm_tg = "TRANSFER" if "transfer" in user_text else "CASH"
-        disc_tg = 0.0
-        m_disc = re.search(r'diskon\s+(\d+(?:[.,]\d+)?)', user_text)
-        if m_disc:
-            disc_tg = float(m_disc.group(1).replace('.', '').replace(',', ''))
-        m_sn_chk = re.search(r'(?:sn|asset)\s*[:=]?\s*(.+)$', full_text, flags=re.IGNORECASE)
-        sn_chk_str = m_sn_chk.group(1).strip() if m_sn_chk else ""
-        await update.message.reply_text(cart_checkout(user_id, branch_id, use_tax=("pajak" in user_text or "ppn" in user_text), payment_method=pm_tg, discount=disc_tg, serial_numbers=sn_chk_str)[:4000], parse_mode="Markdown")
-        return
-
-    if "pembelian" in user_text or "supplier" in user_text:
-        if role not in ('owner', 'manager', 'staff_gudang'):
-            return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager/Gudang).")
-        try:
-            nums = re.findall(r'\d+', user_text.replace('.', '').replace(',', ''))
-            cost, qty = float(nums[-1]), (float(nums[-2]) if len(nums) >= 2 else 1)
-            m_sn_po = re.search(r'(?:sn|asset)\s*[:=]?\s*(.+)$', full_text, flags=re.IGNORECASE)
-            sn_po_str = m_sn_po.group(1).strip() if m_sn_po else ""
-            supp = re.search(r'supplier\s+([a-zA-Z0-9\s]+?)(?=\s+untuk|\s+produk|$)', user_text)
-            prod = re.search(r'produk\s+([a-zA-Z0-9\s]+?)(?=\s+sebanyak|$)', user_text)
-            await update.message.reply_text(db_add_purchase(user_id, branch_id, supp.group(1).strip().title() if supp else "Umum", prod.group(1).strip().title() if prod else "Barang", int(qty), cost, sn_po_str)[:4000], parse_mode="Markdown")
-            return
-        except: pass
-
-    if any(w in user_text for w in ["catat", "pengeluaran", "beli", "bayar"]) and "keranjang" not in user_text:
-        if role == 'staff_gudang': return await update.message.reply_text("⛔ Akses ditolak.")
-        nums = re.findall(r'\d+', user_text.replace('.', '').replace(',', ''))
-        if nums:
-            amount = float(nums[0])
-            desc = re.sub(r'catat|pengeluaran|beli|bayar|\b\d+\b', '', full_text, flags=re.IGNORECASE).strip().title() or "Pengeluaran Operasional"
-            if amount > 100000 and role == 'cashier':
-                aid = request_approval_for_expense(user_id, branch_id, desc, amount)
-                kb = [[InlineKeyboardButton("✅ Setujui", callback_data=f"app_exp_{aid}"), InlineKeyboardButton("❌ Tolak", callback_data=f"rej_exp_{aid}")]]
-                for admin_id in ADMIN_IDS:
-                    await context.bot.send_message(chat_id=admin_id, text=f"⚠️ **Persetujuan Pengeluaran**\nCabang {branch_id}: {desc} (Rp {amount:,.0f})", reply_markup=InlineKeyboardMarkup(kb))
-                await update.message.reply_text("⏳ Pengeluaran > Rp 100rb menunggu persetujuan Owner.")
-                return
-            try:
-                conn = get_db_connection()
-                cur = conn.cursor()
-                cur.execute("INSERT INTO expenses (telegram_id, invoice_no, description, amount, branch_id) VALUES (%s, '-', %s, %s, %s);", (user_id, desc, amount, branch_id))
-                conn.commit()
-                cur.close()
-                release_db_connection(conn)
-                log_audit_action(user_id, "ADD_EXPENSE", f"Pengeluaran {desc} Rp {amount}", branch_id)
-            except Exception:
-                log_offline_action("EXPENSE", {"telegram_id": user_id, "description": desc, "amount": amount, "branch_id": branch_id})
-            await update.message.reply_text(f"✅ Pengeluaran dicatat: {desc} (Rp {amount:,.0f})", parse_mode="Markdown")
-            return
-
-    nlu_res = await asyncio.to_thread(parse_intent_with_ai, full_text)
-    intent = nlu_res.get("intent", "OTHER")
-    target_b_id = extract_branch_id_from_hint(nlu_res.get("branch_hint"), branch_id) if role == 'owner' else branch_id
-
-    if intent == "WHAT_IF":
-        if role not in ('owner', 'manager'): return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
-        sim_res = await asyncio.to_thread(run_ai_what_if_simulator, full_text, target_b_id)
-        return await update.message.reply_text(sim_res[:4000])
-    if intent == "MORNING_BRIEFING":
-        if role not in ('owner', 'manager'): return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
+    elif data == "menu_health":
+        if role != 'owner': return await query.message.reply_text("⛔ Khusus Owner.")
+        await query.message.reply_text(get_system_health_report()[:4000], parse_mode="Markdown")
+    elif data == "menu_master":
+        if role != 'owner': return await query.message.reply_text("⛔ Khusus Owner.")
+        await query.message.reply_text(db_get_master_consolidation()[:4000], parse_mode="Markdown")
+    elif data == "menu_excel":
+        if role not in ('owner', 'manager'): return await query.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
+        path = await asyncio.to_thread(db_export_excel, branch_id)
+        if os.path.exists(path):
+            with open(path, 'rb') as doc:
+                await query.message.reply_document(document=InputFile(doc, filename=os.path.basename(path)), caption=f"📁 **LAPORAN EXCEL ({get_brand_name()})**", parse_mode="Markdown")
+            safe_remove_file(path)
+    elif data == "menu_voice":
+        if role not in ('owner', 'manager'): return await query.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
+        audio_path, script = await asyncio.to_thread(db_generate_gtts_audio, branch_id)
+        if os.path.exists(audio_path):
+            with open(audio_path, 'rb') as voice:
+                await query.message.reply_voice(voice=voice, caption=f"🎙️ **VOICE BRIEFING ({get_brand_name()})**\n\n{script[:800]}", parse_mode="Markdown")
+            safe_remove_file(audio_path)
+    elif data == "menu_morning":
+        if role != 'owner': return await query.message.reply_text("⛔ Khusus Owner.")
         audio_path, script = await asyncio.to_thread(generate_morning_ceo_briefing)
         if os.path.exists(audio_path):
             with open(audio_path, 'rb') as voice:
-                await update.message.reply_voice(voice=voice, caption=f"🌅 **MORNING CEO BRIEFING ({get_brand_name()})**\n\n{script[:900]}", parse_mode="Markdown")
+                await query.message.reply_voice(voice=voice, caption=f"🌅 **MORNING CEO BRIEFING ({get_brand_name()})**\n\n{script[:800]}", parse_mode="Markdown")
             safe_remove_file(audio_path)
-        return
-    if intent == "CHECK_STOCK":
-        return await update.message.reply_text(db_get_branch_stock_report(target_b_id)[:4000], parse_mode="Markdown")
-    if intent == "FORECAST":
-        if role == 'cashier': return await update.message.reply_text("⛔ Akses ditolak.")
-        return await update.message.reply_text(db_get_stock_forecasting(target_b_id)[:4000], parse_mode="Markdown")
-    if intent == "DEAD_STOCK":
-        if role not in ('owner', 'manager'): return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
-        msg = await asyncio.to_thread(db_get_dead_stock_bundling, target_b_id)
-        return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
-    if intent == "SYSTEM_HEALTH":
-        if role != 'owner': return await update.message.reply_text("⛔ Khusus Owner.")
-        return await update.message.reply_text(get_system_health_report()[:4000], parse_mode="Markdown")
-    if intent == "TAX_REPORT":
-        if role not in ('owner', 'manager'): return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
-        return await update.message.reply_text(db_get_tax_compliance_report(target_b_id)[:4000], parse_mode="Markdown")
-    if intent == "STOCK_BALANCING":
-        if role not in ('owner', 'manager', 'staff_gudang'): return await update.message.reply_text("⛔ Akses ditolak.")
-        return await update.message.reply_text(db_get_stock_balancing_recommendation()[:4000], parse_mode="Markdown")
-    if intent == "DOWNLOAD_EXCEL":
-        if role not in ('owner', 'manager'): return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
-        excel_path = await asyncio.to_thread(db_export_excel, target_b_id)
-        with open(excel_path, 'rb') as doc:
-            await update.message.reply_document(document=InputFile(doc, filename=os.path.basename(excel_path)), caption="📁 **Excel Pro siap!**", parse_mode="Markdown")
-        safe_remove_file(excel_path)
-        return
-    if intent == "PURCHASE_ORDER":
-        if role not in ('owner', 'manager', 'staff_gudang'): return await update.message.reply_text("⛔ Akses ditolak.")
-        qty = int(nlu_res.get("qty") or 10)
-        return await update.message.reply_text(db_add_purchase(user_id, target_b_id, nlu_res.get("supplier") or "Supplier Umum", nlu_res.get("product") or "Barang", qty, qty * 15000)[:4000], parse_mode="Markdown")
-    if intent == "ANALYTICS":
-        if role not in ('owner', 'manager'): return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
-        msg, chart_path = await asyncio.to_thread(db_get_sales_analytics, target_b_id)
-        if chart_path and os.path.exists(chart_path):
-            with open(chart_path, 'rb') as photo:
-                await update.message.reply_photo(photo=photo, caption=msg[:1024], parse_mode="Markdown")
-            safe_remove_file(chart_path)
+    elif data and (data.startswith("app_po_") or data.startswith("rej_po_") or data.startswith("app_exp_") or data.startswith("rej_exp_")):
+        if role != 'owner': return await query.message.reply_text("⛔ Khusus Owner.")
+        parts = data.split("_")
+        dec_mode, aid = parts[0], int(parts[-1])
+        if dec_mode == "app":
+            _, msg = await asyncio.to_thread(execute_approved_expense, aid)
+            await query.message.reply_text(f"✅ {msg}")
         else:
-            await update.message.reply_text(msg[:4000])
+            conn = get_db_connection()
+            cur = conn.cursor()
+            try:
+                cur.execute("UPDATE pending_approvals SET status = 'REJECTED' WHERE id = %s;", (aid,))
+                conn.commit()
+            finally:
+                cur.close()
+                release_db_connection(conn)
+            await query.message.reply_text(f"❌ Permintaan #{aid} ditolak.")
+
+async def location_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    role, branch_id = get_user_context(user_id)
+    if not role:
+        return await update.message.reply_text(unauthorized_msg(user_id), parse_mode="Markdown")
+    loc = update.message.location
+    if not loc:
+        return
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "UPDATE shifts SET checkin_lat = %s, checkin_lon = %s WHERE telegram_id = %s AND status = 'OPEN';",
+            (float(loc.latitude), float(loc.longitude), user_id)
+        )
+        conn.commit()
+        log_audit_action(user_id, "SHIFT_LOCATION_CHECKIN", f"Lokasi {loc.latitude:.6f}, {loc.longitude:.6f}", branch_id)
+    finally:
+        cur.close()
+        release_db_connection(conn)
+    await update.message.reply_text(f"📍 **ABSENSI LOKASI TERCATAT**\n• Koordinat: `{loc.latitude:.6f}, {loc.longitude:.6f}`", parse_mode="Markdown")
+
+async def photo_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    role, branch_id = get_user_context(user_id)
+    if not role:
+        return await update.message.reply_text(unauthorized_msg(user_id), parse_mode="Markdown")
+    if not update.message.photo:
+        return
+    photo_file = await update.message.photo[-1].get_file()
+    photo_bytes = bytes(await photo_file.download_asbytearray())
+    cap = (update.message.caption or "").strip().lower()
+    if any(k in cap for k in ("laci", "kasir", "setoran")):
+        if role not in ("owner", "manager", "cashier"):
+            return await update.message.reply_text("⛔ Akses ditolak.")
+        ans = await asyncio.to_thread(process_visual_audit, user_id, branch_id, "CASH_DRAWER", photo_bytes)
+        return await update.message.reply_text(ans[:4000], parse_mode="Markdown")
+    if any(k in cap for k in ("rak", "gudang", "stok")):
+        if role not in ("owner", "manager", "staff_gudang"):
+            return await update.message.reply_text("⛔ Akses ditolak.")
+        ans = await asyncio.to_thread(process_visual_audit, user_id, branch_id, "WAREHOUSE_SHELF", photo_bytes)
+        return await update.message.reply_text(ans[:4000], parse_mode="Markdown")
+    if role not in ("owner", "manager", "cashier"):
+        return await update.message.reply_text("⛔ Akses scan nota ditolak.")
+    prompt = 'Analisis gambar nota ini. Balas HANYA JSON valid: {"invoice_no": "nomor", "description": "nama toko", "amount": angka_total, "items": [{"name": "nama barang", "qty": 1, "unit_price": 10000}]}'
+    res = await asyncio.to_thread(call_gemini_ai, prompt, "gemini-3.5-flash-lite", photo_bytes)
+    match = re.search(r'```(?:json)?(.*?)```', res.text, re.DOTALL)
+    data = json.loads(match.group(1).strip() if match else res.text.strip())
+    msg = await asyncio.to_thread(
+        db_process_ocr_expense, user_id, branch_id,
+        str(data.get("invoice_no", "-")), data.get("description", "Nota Telegram"),
+        float(data.get("amount", 0)), data.get("items", [])
+    )
+    await update.message.reply_text(msg[:4000], parse_mode="Markdown")
+
+async def voice_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    role, branch_id = get_user_context(user_id)
+    if not role:
+        return await update.message.reply_text(unauthorized_msg(user_id), parse_mode="Markdown")
+    voice = update.message.voice or update.message.audio
+    if not voice:
+        return
+    vfile = await voice.get_file()
+    vbytes = bytes(await vfile.download_asbytearray())
+    tr = await asyncio.to_thread(call_gemini_ai, "Transkripsikan voice note ini ke teks Bahasa Indonesia yang jelas. Balas hanya teks transkripsinya.", "gemini-3.5-flash-lite", audio_data=vbytes)
+    transcript = (tr.text or "").strip()
+    if not transcript:
+        return await update.message.reply_text("⚠️ Suara tidak terdengar jelas.")
+    await handle_text_message_core(update, transcript)
+
+async def handle_text_message_core(update: Update, text: str):
+    user_id = update.effective_user.id
+    role, branch_id = get_user_context(user_id)
+    if not role:
+        return await update.message.reply_text(unauthorized_msg(user_id), parse_mode="Markdown")
+    if not check_rate_limit(user_id):
+        return
+    clean_text = (text or "").strip()
+    low = clean_text.lower()
+    add_to_memory(user_id, "TelegramUser", clean_text)
+
+    # Ganti PIN pribadi
+    m_pin = re.fullmatch(r'(?:set|ganti|ubah)\s+pin\s+(\d{4,8})', low)
+    if m_pin:
+        ok, msg = await asyncio.to_thread(web_change_own_pin, user_id, m_pin.group(1), branch_id)
+        return await update.message.reply_text(f"{'✅' if ok else '⚠️'} {msg}")
+
+    # Reset PIN oleh Owner
+    m_rpin = re.match(r'^reset\s+pin\s+(\S+)\s+(\d{4,8})$', low)
+    if m_rpin:
+        if role != 'owner':
+            return await update.message.reply_text("⛔ Khusus Owner.")
+        return await update.message.reply_text(await asyncio.to_thread(db_reset_pin_for_user_or_role, user_id, m_rpin.group(1), m_rpin.group(2), branch_id), parse_mode="Markdown")
+
+    # Set role / user oleh Owner
+    m_role = re.match(r'^set\s+role\s+(\d+)\s+(owner|manager|staff_gudang|cashier)(?:\s+(\d+))?(?:\s+(.+))?$', clean_text, re.IGNORECASE)
+    if m_role:
+        if role != 'owner':
+            return await update.message.reply_text("⛔ Khusus Owner.")
+        tid = int(m_role.group(1))
+        nrole = m_role.group(2).lower()
+        tbranch = int(m_role.group(3) or branch_id or 1)
+        cname = (m_role.group(4) or "").strip() or None
+        return await update.message.reply_text(await asyncio.to_thread(db_set_user_role_branch, user_id, tid, nrole, tbranch, cname), parse_mode="Markdown")
+
+    # List akun aktif
+    if low in ("list user", "daftar akun", "list akun"):
+        if role != 'owner':
+            return await update.message.reply_text("⛔ Khusus Owner.")
+        return await update.message.reply_text(await asyncio.to_thread(db_list_active_users), parse_mode="Markdown")
+
+    # Set white-label brand
+    if low.startswith("set brand "):
+        if role != 'owner':
+            return await update.message.reply_text("⛔ Khusus Owner.")
+        return await update.message.reply_text(await asyncio.to_thread(db_set_brand_name, user_id, clean_text[10:].strip(), branch_id), parse_mode="Markdown")
+
+    # Set preset industri
+    if low.startswith("set preset "):
+        if role != 'owner':
+            return await update.message.reply_text("⛔ Khusus Owner.")
+        return await update.message.reply_text(await asyncio.to_thread(db_apply_industry_preset, user_id, clean_text[11:].strip(), branch_id), parse_mode="Markdown")
+
+    # Reset data demo handover
+    if low in ("reset data demo", "bersihkan data demo", "handover reset"):
+        if role != 'owner':
+            return await update.message.reply_text("⛔ Khusus Owner.")
+        return await update.message.reply_text(await asyncio.to_thread(db_reset_demo_handover_data, user_id, branch_id), parse_mode="Markdown")
+
+    # Keranjang & checkout
+    if low.startswith(("tambah ", "masuk ", "keranjang ")):
+        if role not in ("owner", "manager", "cashier"):
+            return await update.message.reply_text("⛔ Akses keranjang khusus Owner/Manager/Kasir.")
+        nums = re.findall(r' \d+ ', low)
+        qty_v = int(nums[-1]) if nums else 1
+        return await update.message.reply_text(await asyncio.to_thread(cart_add_item_smart, user_id, branch_id, clean_text, qty_v), parse_mode="Markdown")
+
+    if low == "checkout qris":
+        if role not in ("owner", "manager", "cashier"):
+            return await update.message.reply_text("⛔ Akses checkout khusus Owner/Manager/Kasir.")
+        oid, cap, qurl = await asyncio.to_thread(cart_checkout_qris, user_id, branch_id, False)
+        if qurl:
+            return await update.message.reply_photo(photo=qurl, caption=cap[:1024], parse_mode="Markdown")
+        return await update.message.reply_text(cap[:4000], parse_mode="Markdown")
+
+    m_cqris = re.match(r'^konfirmasi\s+qris\s+(\S+)$', low)
+    if m_cqris:
+        if role not in ("owner", "manager", "cashier"):
+            return await update.message.reply_text("⛔ Akses ditolak.")
+        _, msg = await asyncio.to_thread(settle_qris_order, m_cqris.group(1).strip(), user_id)
+        return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
+
+    if low.startswith("checkout"):
+        if role not in ("owner", "manager", "cashier"):
+            return await update.message.reply_text("⛔ Akses checkout khusus Owner/Manager/Kasir.")
+        use_tx = "ppn" in low or "pajak" in low
+        pm_v = "QRIS" if "qris" in low else ("TRANSFER" if "transfer" in low else "CASH")
+        res_c = await asyncio.to_thread(cart_checkout, user_id, branch_id, use_tx, pm_v, 0.0, "")
+        return await update.message.reply_text(res_c[:4000], parse_mode="Markdown")
+
+    # Transfer stok antar cabang
+    m_trf = re.match(r'^terima\s+transfer\s+(\d+)$', low)
+    if m_trf:
+        if role not in ("owner", "manager", "staff_gudang"):
+            return await update.message.reply_text("⛔ Akses ditolak.")
+        _, msg = await asyncio.to_thread(db_confirm_inter_branch_transfer, int(m_trf.group(1)), branch_id)
+        return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
+
+    # WA Tagih
+    m_wa = re.match(r'^wa\s+tagih\s+(.+?)\s+(\+?\d{8,16})$', clean_text, re.IGNORECASE)
+    if m_wa:
+        if role not in ("owner", "manager"):
+            return await update.message.reply_text("⛔ Khusus Owner/Manager.")
+        cust_n, ph_n = m_wa.group(1).strip(), m_wa.group(2).strip()
+        msg_wa = f"Halo {cust_n}, pengingat tagihan/piutang dari {get_brand_name()}. Mohon konfirmasi pembayarannya ya. Terima kasih."
+        return await update.message.reply_text(await asyncio.to_thread(send_whatsapp_message, ph_n, msg_wa), parse_mode="Markdown")
+
+    # Intent & AI analyst
+    parsed = await asyncio.to_thread(parse_intent_with_ai, clean_text)
+    intent = (parsed.get("intent") or "OTHER").upper()
+    target_b = extract_branch_id_from_hint(parsed.get("branch_hint"), branch_id) if role == "owner" else branch_id
+
+    if intent == "CHECK_STOCK":
+        return await update.message.reply_text(db_get_branch_stock_report(target_b)[:4000], parse_mode="Markdown")
+    if intent == "FORECAST":
+        if role == "cashier": return await update.message.reply_text("⛔ Akses ditolak.")
+        return await update.message.reply_text(db_get_stock_forecasting(target_b)[:4000], parse_mode="Markdown")
+    if intent == "TAX_REPORT":
+        if role not in ("owner", "manager"): return await update.message.reply_text("⛔ Akses ditolak.")
+        return await update.message.reply_text(db_get_tax_compliance_report(target_b)[:4000], parse_mode="Markdown")
+    if intent == "STOCK_BALANCING":
+        if role not in ("owner", "manager", "staff_gudang"): return await update.message.reply_text("⛔ Akses ditolak.")
+        return await update.message.reply_text(db_get_stock_balancing_recommendation()[:4000], parse_mode="Markdown")
+    if intent == "DEAD_STOCK":
+        if role not in ("owner", "manager"): return await update.message.reply_text("⛔ Akses ditolak.")
+        return await update.message.reply_text(await asyncio.to_thread(db_get_dead_stock_bundling, target_b), parse_mode="Markdown")
+    if intent == "SYSTEM_HEALTH":
+        if role != "owner": return await update.message.reply_text("⛔ Khusus Owner.")
+        return await update.message.reply_text(get_system_health_report()[:4000], parse_mode="Markdown")
+    if intent == "WHAT_IF":
+        if role not in ("owner", "manager"): return await update.message.reply_text("⛔ Khusus Owner/Manager.")
+        return await update.message.reply_text(await asyncio.to_thread(run_ai_what_if_simulator, clean_text, target_b), parse_mode="Markdown")
+    if intent == "MORNING_BRIEFING":
+        if role != "owner": return await update.message.reply_text("⛔ Khusus Owner.")
+        ap, sc = await asyncio.to_thread(generate_morning_ceo_briefing)
+        if os.path.exists(ap):
+            with open(ap, 'rb') as v:
+                await update.message.reply_voice(voice=v, caption=f"🌅 **MORNING CEO BRIEFING**\n\n{sc[:800]}", parse_mode="Markdown")
+            safe_remove_file(ap)
         return
     if intent == "TEXT_TO_SQL":
-        if role not in ('owner', 'manager'): return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
-        ans = await asyncio.to_thread(ask_ai_text_to_sql, full_text, target_b_id, role)
+        if role not in ("owner", "manager"): return await update.message.reply_text("⛔ Khusus Owner/Manager.")
+        return await update.message.reply_text(await asyncio.to_thread(ask_ai_text_to_sql, clean_text, target_b, role), parse_mode="Markdown")
+
+    if role in ("owner", "manager"):
+        ans = await asyncio.to_thread(ask_ai_strategic_consultant, clean_text, target_b, user_id)
         return await update.message.reply_text(ans[:4000], parse_mode="Markdown")
-    if intent == "CONSULTANT" or any(w in user_text for w in ["saran", "strategi", "evaluasi", "bagaimana", "pendapat", "konsul"]):
-        if role not in ('owner', 'manager'): return await update.message.reply_text("⛔ Akses ditolak (Khusus Owner/Manager).")
-        reply = await asyncio.to_thread(ask_ai_strategic_consultant, full_text, target_b_id, user_id)
-        add_to_memory(user_id, "AI", reply)
-        return await update.message.reply_text(reply[:4000])
+    return await update.message.reply_text("ℹ️ Ketik /start untuk membuka menu sesuai peran Anda.")
 
-    try:
-        res = await asyncio.to_thread(call_gemini_ai, f"Kamu adalah {get_brand_name()} CFO Enterprise. Riwayat:\n{get_memory_context(user_id)}\nUser: {full_text}\nJawab ringkas & profesional.")
-        add_to_memory(user_id, "AI", res.text)
-        await update.message.reply_text(res.text[:4000])
-    except Exception as e:
-        logger.error(f"GEMINI API ERROR: {e}")
-        await update.message.reply_text("Ketik /start untuk membuka menu utama.")
-
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await process_text_command(update, context, update.message.text)
-
-async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    if not check_rate_limit(user_id): return
-    role, _ = get_user_context(user_id)
-    if not role:
-        await update.message.reply_text(unauthorized_msg(user_id), parse_mode="Markdown")
+async def text_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.message.text:
         return
-    await update.message.reply_text("🎙️ **Voice Intelligence**: Mendengarkan...")
-    try:
-        voice_file = await update.message.voice.get_file()
-        voice_bytes = await voice_file.download_as_bytearray()
-        res = await asyncio.to_thread(call_gemini_ai, "Transkrip audio perintah bisnis ini ke Bahasa Indonesia secara akurat.", "gemini-3.5-flash-lite", None, bytes(voice_bytes))
-        transcribed = res.text.strip()
-        await update.message.reply_text(f"📝 *Transkrip*: \"{transcribed[:1024]}\"", parse_mode="Markdown")
-        await process_text_command(update, context, transcribed)
-    except Exception as e:
-        logger.error(f"VOICE ERROR: {e}")
-        await update.message.reply_text("❌ Gagal proses suara.")
+    await handle_text_message_core(update, update.message.text)
 
-# --- 17. MAIN RUNNER (PORT CONFLICT FIXED) ---
+# --- 17. ENTRYPOINT & RUNNER ---
+def build_telegram_application():
+    if not TELEGRAM_TOKEN:
+        return None
+    app = Application.builder().token(TELEGRAM_TOKEN).build()
+    app.add_handler(CommandHandler("start", start_command))
+    app.add_handler(CommandHandler("test_role", test_role_command))
+    app.add_handler(CommandHandler("test_fraud", test_fraud_command))
+    app.add_handler(CommandHandler("test_restock", test_restock_command))
+    app.add_handler(CommandHandler("test_briefing", test_briefing_command))
+    app.add_handler(CallbackQueryHandler(menu_callback_handler))
+    app.add_handler(MessageHandler(filters.LOCATION, location_handler))
+    app.add_handler(MessageHandler(filters.PHOTO, photo_message_handler))
+    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, voice_message_handler))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_message_handler))
+    app.add_error_handler(telegram_error_handler)
+    return app
+
 def main():
     global telegram_app
-    if not TELEGRAM_TOKEN or not GEMINI_API_KEY or not DATABASE_URL or not ERP_API_KEY:
-        logger.error("❌ Environment belum lengkap!")
-        return
-
-    init_db()
     init_local_sqlite()
-    init_connection_pool()
-    cleanup_stale_temp_files(3600)
-
-    telegram_app = Application.builder().token(TELEGRAM_TOKEN).build()
+    if DATABASE_URL:
+        init_connection_pool()
+        init_db()
 
     scheduler = BackgroundScheduler()
-    scheduler.add_job(lambda: telegram_app.job_queue.run_once(send_morning_ceo_briefing_job, 0), 'cron', hour=7, minute=0)
-    scheduler.add_job(lambda: telegram_app.job_queue.run_once(check_and_trigger_autonomous_restock, 0), 'cron', hour=9, minute=0)
-    scheduler.add_job(lambda: telegram_app.job_queue.run_once(scheduled_background_tasks, 0), 'cron', hour=21, minute=0)
-    scheduler.start()
+    if telegram_app is None:
+        telegram_app = build_telegram_application()
 
-    telegram_app.add_handler(CommandHandler("start", start_command))
-    telegram_app.add_handler(CommandHandler("test_role", test_role_command))
-    telegram_app.add_handler(CommandHandler("test_fraud", test_fraud_command))
-    telegram_app.add_handler(CommandHandler("test_restock", test_restock_command))
-    telegram_app.add_handler(CommandHandler("test_briefing", test_briefing_command))
-    telegram_app.add_handler(CallbackQueryHandler(menu_callback_handler, pattern="^menu_"))
-    telegram_app.add_handler(CallbackQueryHandler(button_callback_handler, pattern="^(app|rej)_"))
-    telegram_app.add_handler(MessageHandler(filters.LOCATION, handle_location))
-    telegram_app.add_handler(MessageHandler(filters.PHOTO | filters.Sticker.ALL, handle_photo))
-    telegram_app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
-    telegram_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
-    telegram_app.add_error_handler(telegram_error_handler)
+    if telegram_app and telegram_app.job_queue:
+        scheduler.add_job(
+            lambda: asyncio.run_coroutine_threadsafe(scheduled_background_tasks(telegram_app), asyncio.get_event_loop()) if False else None,
+            "interval", minutes=60, id="noop_placeholder"
+        )
 
-    if WEBHOOK_URL:
-        logger.info(f"🚀 Menjalankan {get_brand_name()} FastAPI + Telegram Webhook (Secret Verified)...")
+    if WEBHOOK_URL and telegram_app:
         run_fastapi_server()
     else:
-        threading.Thread(target=run_fastapi_server, daemon=True).start()
-        logger.info(f"✅ {get_brand_name()} v19.0 Berjalan (Polling + FastAPI)!")
-        try:
-            requests.post(
-                f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/deleteWebhook",
-                json={"drop_pending_updates": False},
-                timeout=(3, 6)
-            )
-        except Exception:
-            pass
-        while True:
-            try:
-                telegram_app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
-                break
-            except Exception as poll_ex:
-                if "Conflict" in str(poll_ex):
-                    logger.warning("⚠️ Conflict getUpdates terdeteksi saat polling; mencoba ulang dalam 8 detik...")
-                    time.sleep(8)
-                else:
-                    logger.error(f"⚠️ Polling terganggu: {poll_ex}; mencoba ulang dalam 5 detik...")
-                    time.sleep(5)
+        api_thread = threading.Thread(target=run_fastapi_server, daemon=True)
+        api_thread.start()
+        if telegram_app:
+            logger.info("🤖 Menjalankan Telegram Bot (Polling Mode) + FastAPI Web Server...")
+            telegram_app.run_polling(allowed_updates=Update.ALL_TYPES)
+        else:
+            logger.warning("⚠️ TELEGRAM_TOKEN tidak disetel; menjalankan FastAPI Web Server saja.")
+            while True:
+                time.sleep(60)
 
 if __name__ == "__main__":
     main()
