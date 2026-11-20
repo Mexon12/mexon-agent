@@ -3045,6 +3045,14 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
     </div>
   </div>
 
+  <!-- SESSION BOOTSTRAP / INITIAL LOADING OVERLAY -->
+  <div id="bootLoadingScreen" class="hidden min-h-screen flex items-center justify-center p-4">
+    <div class="glass-card rounded-2xl p-6 gold-border flex items-center gap-3.5">
+      <div class="w-5 h-5 rounded-full border-2 border-amber-400 border-t-transparent animate-spin"></div>
+      <div class="text-xs text-slate-200 font-medium">Memuat data command center...</div>
+    </div>
+  </div>
+
   <!-- MAIN DASHBOARD -->
   <div id="dashboardApp" class="hidden min-h-screen flex flex-col lg:flex-row">
     <!-- SIDEBAR -->
@@ -3091,11 +3099,18 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         </div>
         <div class="flex items-center gap-3">
           <select id="branchSelector" onchange="loadDashboardData()" class="hidden px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs font-medium text-white focus:outline-none focus:border-amber-400"></select>
-          <button onclick="loadDashboardData()" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-amber-300 transition cursor-pointer">
-            Refresh Data
+          <button id="refreshDataBtn" onclick="loadDashboardData()" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-amber-300 transition cursor-pointer flex items-center gap-2">
+            <span id="refreshSpinner" class="hidden w-3.5 h-3.5 rounded-full border-2 border-amber-300 border-t-transparent animate-spin"></span>
+            <span id="refreshBtnLabel">Refresh Data</span>
           </button>
         </div>
       </header>
+
+      <!-- DATA LOADING / SYNC STATUS BAR -->
+      <div id="dataLoadingBanner" class="hidden glass-card rounded-xl px-4 py-3 border border-amber-500/30 flex items-center gap-3 text-xs text-amber-200">
+        <div class="w-4 h-4 rounded-full border-2 border-amber-400 border-t-transparent animate-spin shrink-0"></div>
+        <span id="dataLoadingText">Memuat data terbaru dari server...</span>
+      </div>
 
       <!-- KPI GRID -->
       <section id="kpiGrid" class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4"></section>
@@ -3163,12 +3178,55 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         .replace(/'/g, "&#39;");
     }}
 
+    function setDataLoadingState(isLoading, text = "Memuat data terbaru dari server...") {{
+      const banner = document.getElementById("dataLoadingBanner");
+      const bannerText = document.getElementById("dataLoadingText");
+      const refreshBtn = document.getElementById("refreshDataBtn");
+      const refreshSpinner = document.getElementById("refreshSpinner");
+      const refreshLabel = document.getElementById("refreshBtnLabel");
+      if (bannerText) bannerText.textContent = text;
+      if (banner) banner.classList.toggle("hidden", !isLoading);
+      if (refreshBtn) refreshBtn.disabled = isLoading;
+      if (refreshSpinner) refreshSpinner.classList.toggle("hidden", !isLoading);
+      if (refreshLabel) refreshLabel.textContent = isLoading ? "Memuat..." : "Refresh Data";
+    }}
+
+    function renderSkeletonPlaceholders() {{
+      const kpiGrid = document.getElementById("kpiGrid");
+      const tabContent = document.getElementById("tabContent");
+      if (kpiGrid) {{
+        kpiGrid.innerHTML = [1, 2, 3, 4].map(() => `
+          <div class="glass-card rounded-2xl p-5 border border-slate-800/80 animate-pulse space-y-2.5">
+            <div class="h-3 w-24 rounded bg-slate-800"></div>
+            <div class="h-7 w-36 rounded bg-slate-700/80"></div>
+          </div>
+        `).join("");
+      }}
+      if (tabContent) {{
+        tabContent.innerHTML = `
+          <div class="glass-card rounded-2xl p-6 space-y-3 animate-pulse">
+            <div class="h-4 w-48 rounded bg-slate-800"></div>
+            <div class="h-44 w-full rounded-xl bg-slate-900/80"></div>
+          </div>
+        `;
+      }}
+    }}
+
     document.getElementById("loginForm").addEventListener("submit", async (e) => {{
       e.preventDefault();
       const errEl = document.getElementById("loginError");
+      const loginBtn = document.getElementById("loginBtn");
+      const nameInp = document.getElementById("loginName");
+      const pinInp = document.getElementById("loginPin");
       errEl.classList.add("hidden");
-      const nameVal = document.getElementById("loginName").value.trim();
-      const pinVal = document.getElementById("loginPin").value.trim();
+
+      const nameVal = nameInp.value.trim();
+      const pinVal = pinInp.value.trim();
+
+      loginBtn.disabled = true;
+      loginBtn.textContent = "Memverifikasi...";
+      nameInp.disabled = true;
+      pinInp.disabled = true;
 
       try {{
         const res = await fetch("/api/web/login", {{
@@ -3184,16 +3242,23 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         }}
         authToken = json.token;
         localStorage.setItem("mexon_web_token", authToken);
-        await loadDashboardData();
+        await loadDashboardData(true);
       }} catch (err) {{
         errEl.textContent = "Terjadi kesalahan koneksi ke server.";
         errEl.classList.remove("hidden");
+      }} finally {{
+        loginBtn.disabled = false;
+        loginBtn.textContent = "Masuk";
+        nameInp.disabled = false;
+        pinInp.disabled = false;
       }}
     }});
 
     function logoutWeb() {{
       authToken = "";
+      dashData = null;
       localStorage.removeItem("mexon_web_token");
+      document.getElementById("bootLoadingScreen").classList.add("hidden");
       document.getElementById("dashboardApp").classList.add("hidden");
       document.getElementById("loginScreen").classList.remove("hidden");
       document.getElementById("loginPin").value = "";
@@ -3212,54 +3277,87 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
     async function submitNewPin() {{
       const pin = document.getElementById("newPinInput").value.trim();
       const msgEl = document.getElementById("pinModalMsg");
-      const res = await fetch("/api/web/change-pin", {{
-        method: "POST",
-        headers: {{ "Content-Type": "application/json", "X-Web-Token": authToken }},
-        body: JSON.stringify({{ new_pin: pin }})
-      }});
-      const json = await res.json();
-      msgEl.textContent = json.message || json.detail;
-      msgEl.className = "text-xs mb-3 " + (res.ok ? "text-emerald-400" : "text-rose-400");
-      msgEl.classList.remove("hidden");
-      if (res.ok) {{
-        setTimeout(closePinModal, 900);
+      setDataLoadingState(true, "Menyimpan perubahan PIN...");
+      try {{
+        const res = await fetch("/api/web/change-pin", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json", "X-Web-Token": authToken }},
+          body: JSON.stringify({{ new_pin: pin }})
+        }});
+        const json = await res.json();
+        msgEl.textContent = json.message || json.detail;
+        msgEl.className = "text-xs mb-3 " + (res.ok ? "text-emerald-400" : "text-rose-400");
+        msgEl.classList.remove("hidden");
+        if (res.ok) {{
+          setTimeout(closePinModal, 900);
+        }}
+      }} finally {{
+        setDataLoadingState(false);
       }}
     }}
 
-    async function loadDashboardData() {{
+    async function loadDashboardData(isInitialBoot = false) {{
       if (!authToken) return;
-      const sel = document.getElementById("branchSelector");
-      const bParam = sel && sel.value ? `?branch_id=${{sel.value}}` : "";
-      const res = await fetch(`/api/web/dashboard${{bParam}}`, {{
-        headers: {{ "X-Web-Token": authToken }}
-      }});
-      if (res.status === 401) {{
-        logoutWeb();
-        return;
-      }}
-      dashData = await res.json();
-      document.getElementById("loginScreen").classList.add("hidden");
-      document.getElementById("dashboardApp").classList.remove("hidden");
+      const bootEl = document.getElementById("bootLoadingScreen");
+      const loginEl = document.getElementById("loginScreen");
+      const appEl = document.getElementById("dashboardApp");
 
-      document.getElementById("sideBrandName").textContent = dashData.brand;
-      document.getElementById("sideUserName").textContent = dashData.user.name;
-      document.getElementById("sideRoleBadge").textContent = dashData.user.role.toUpperCase();
-      document.getElementById("sideBranchLabel").textContent = `${{dashData.user.branch_name}} (ID: ${{dashData.user.branch_id}})`;
-
-      if (dashData.user.role === "owner" && dashData.branches.length > 0) {{
-        sel.classList.remove("hidden");
-        sel.innerHTML = dashData.branches.map(b => `<option value="${{b.id}}" ${{b.id === dashData.user.branch_id ? "selected" : ""}}>${{escapeHtml(b.name)}}</option>`).join("");
+      if (isInitialBoot && !dashData) {{
+        loginEl.classList.add("hidden");
+        bootEl.classList.remove("hidden");
       }} else {{
-        sel.classList.add("hidden");
+        setDataLoadingState(true, "Memuat data terbaru dari server...");
+        if (!dashData) renderSkeletonPlaceholders();
       }}
 
-      if (!dashData.modules.includes(currentTab)) {{
-        currentTab = dashData.modules[0];
-      }}
+      try {{
+        const sel = document.getElementById("branchSelector");
+        const bParam = sel && sel.value ? `?branch_id=${{sel.value}}` : "";
+        const res = await fetch(`/api/web/dashboard${{bParam}}`, {{
+          headers: {{ "X-Web-Token": authToken }}
+        }});
+        if (res.status === 401) {{
+          logoutWeb();
+          return;
+        }}
+        if (!res.ok) {{
+          setDataLoadingState(true, "Gagal memuat data. Klik Refresh Data untuk mencoba lagi.");
+          return;
+        }}
+        dashData = await res.json();
+        bootEl.classList.add("hidden");
+        loginEl.classList.add("hidden");
+        appEl.classList.remove("hidden");
 
-      renderSidebarNav();
-      renderKpis();
-      renderActiveTab();
+        document.getElementById("sideBrandName").textContent = dashData.brand;
+        document.getElementById("sideUserName").textContent = dashData.user.name;
+        document.getElementById("sideRoleBadge").textContent = dashData.user.role.toUpperCase();
+        document.getElementById("sideBranchLabel").textContent = `${{dashData.user.branch_name}} (ID: ${{dashData.user.branch_id}})`;
+
+        if (dashData.user.role === "owner" && dashData.branches.length > 0) {{
+          sel.classList.remove("hidden");
+          sel.innerHTML = dashData.branches.map(b => `<option value="${{b.id}}" ${{b.id === dashData.user.branch_id ? "selected" : ""}}>${{escapeHtml(b.name)}}</option>`).join("");
+        }} else {{
+          sel.classList.add("hidden");
+        }}
+
+        if (!dashData.modules.includes(currentTab)) {{
+          currentTab = dashData.modules[0];
+        }}
+
+        renderSidebarNav();
+        renderKpis();
+        renderActiveTab();
+      }} catch (err) {{
+        bootEl.classList.add("hidden");
+        if (!dashData) {{
+          loginEl.classList.remove("hidden");
+        }} else {{
+          setDataLoadingState(true, "Koneksi terputus sementara saat memuat data.");
+        }}
+      }} finally {{
+        setDataLoadingState(false);
+      }}
     }}
 
     function renderSidebarNav() {{
@@ -3373,7 +3471,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
               <span class="text-[11px] text-teal-300 font-medium">Role: ${{escapeHtml(dashData.user.role.toUpperCase())}}</span>
             </div>
             <div id="webChatMessages" class="h-80 overflow-y-auto p-4 rounded-xl bg-slate-950/60 border border-slate-800 space-y-3 text-xs">
-              <div class="text-slate-400">Memuat riwayat chat...</div>
+              <div class="text-slate-400 animate-pulse">Memuat riwayat chat...</div>
             </div>
             <form onsubmit="sendWebChatDirect(event)" class="flex gap-2">
               <input id="webChatInput" required placeholder="Tanya strategi, simulasi, cek stok, atau ketik 'list user'..."
@@ -3819,20 +3917,35 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
       if (sel && sel.value) payload.branch_id = Number(sel.value);
 
       openConfirmModal(title, message, async () => {{
-        const res = await fetch("/api/web/action", {{
-          method: "POST",
-          headers: {{ "Content-Type": "application/json", "X-Web-Token": authToken }},
-          body: JSON.stringify(payload)
-        }});
-        const json = await res.json();
-        await loadDashboardData();
-        const banner = document.getElementById("webActionBanner");
-        if (banner) {{
-          banner.textContent = (json.message || json.detail || "Diproses.");
-          banner.className = "p-3.5 rounded-xl text-xs whitespace-pre-line " + (res.ok ? "bg-emerald-500/15 border border-emerald-500/40 text-emerald-200" : "bg-rose-500/15 border border-rose-500/40 text-rose-200");
-          banner.classList.remove("hidden");
+        const submitBtn = formEl.querySelector("button[type='submit']");
+        const origLabel = submitBtn ? submitBtn.textContent : "";
+        if (submitBtn) {{
+          submitBtn.disabled = true;
+          submitBtn.textContent = "Menyimpan...";
         }}
-        if (res.ok) formEl.reset();
+        setDataLoadingState(true, "Menyimpan data & memperbarui dashboard...");
+        try {{
+          const res = await fetch("/api/web/action", {{
+            method: "POST",
+            headers: {{ "Content-Type": "application/json", "X-Web-Token": authToken }},
+            body: JSON.stringify(payload)
+          }});
+          const json = await res.json();
+          await loadDashboardData();
+          const banner = document.getElementById("webActionBanner");
+          if (banner) {{
+            banner.textContent = (json.message || json.detail || "Diproses.");
+            banner.className = "p-3.5 rounded-xl text-xs whitespace-pre-line " + (res.ok ? "bg-emerald-500/15 border border-emerald-500/40 text-emerald-200" : "bg-rose-500/15 border border-rose-500/40 text-rose-200");
+            banner.classList.remove("hidden");
+          }}
+          if (res.ok) formEl.reset();
+        }} finally {{
+          if (submitBtn) {{
+            submitBtn.disabled = false;
+            submitBtn.textContent = origLabel;
+          }}
+          setDataLoadingState(false);
+        }}
       }});
     }}
 
@@ -3842,18 +3955,23 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         "Konfirmasi Approval",
         `Apakah Anda yakin ingin ${{label}} permintaan approval #${{approvalId}}?`,
         async () => {{
-          const res = await fetch("/api/web/action", {{
-            method: "POST",
-            headers: {{ "Content-Type": "application/json", "X-Web-Token": authToken }},
-            body: JSON.stringify({{ action: "approval_decision", approval_id: approvalId, decision: decision }})
-          }});
-          const json = await res.json();
-          await loadDashboardData();
-          const banner = document.getElementById("webActionBanner");
-          if (banner) {{
-            banner.textContent = (json.message || json.detail || "Diproses.");
-            banner.className = "p-3.5 rounded-xl text-xs whitespace-pre-line " + (res.ok ? "bg-emerald-500/15 border border-emerald-500/40 text-emerald-200" : "bg-rose-500/15 border border-rose-500/40 text-rose-200");
-            banner.classList.remove("hidden");
+          setDataLoadingState(true, "Memproses keputusan approval...");
+          try {{
+            const res = await fetch("/api/web/action", {{
+              method: "POST",
+              headers: {{ "Content-Type": "application/json", "X-Web-Token": authToken }},
+              body: JSON.stringify({{ action: "approval_decision", approval_id: approvalId, decision: decision }})
+            }});
+            const json = await res.json();
+            await loadDashboardData();
+            const banner = document.getElementById("webActionBanner");
+            if (banner) {{
+              banner.textContent = (json.message || json.detail || "Diproses.");
+              banner.className = "p-3.5 rounded-xl text-xs whitespace-pre-line " + (res.ok ? "bg-emerald-500/15 border border-emerald-500/40 text-emerald-200" : "bg-rose-500/15 border border-rose-500/40 text-rose-200");
+              banner.classList.remove("hidden");
+            }}
+          }} finally {{
+            setDataLoadingState(false);
           }}
         }}
       );
@@ -3891,7 +4009,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
     }}
 
     if (authToken) {{
-      loadDashboardData();
+      loadDashboardData(true);
     }}
   </script>
 </body>
