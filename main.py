@@ -27,7 +27,7 @@ import threading
 import uvicorn
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Header, Request
-from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
+from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, StreamingResponse
 from starlette.background import BackgroundTask
 import base64
 
@@ -1109,6 +1109,14 @@ def init_db():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS idempotency_keys (
+                idem_key VARCHAR(128) PRIMARY KEY,
+                endpoint VARCHAR(80) NOT NULL,
+                response_json TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
         cur.execute("CREATE TABLE IF NOT EXISTS audit_logs (id SERIAL PRIMARY KEY, telegram_id BIGINT NOT NULL, action VARCHAR(100) NOT NULL, details TEXT NOT NULL, branch_id INTEGER, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);")
         cur.execute("""
             CREATE TABLE IF NOT EXISTS rate_limit_events (
@@ -2000,6 +2008,7 @@ def settle_qris_order(order_id: str, actor_id: int = 0):
         cur.execute("UPDATE qris_payments SET status = 'PAID' WHERE order_id = %s;", (order_id,))
         conn.commit()
         log_audit_action(actor_id or tg_id, "QRIS_SETTLED", f"Pelunasan QRIS {order_id} Rp {float(amount):,.0f}", branch_id)
+        broadcast_sse_event("qris_settled", branch_id, {"order_id": order_id, "amount": float(amount)})
         summary += f"\n💰 **Total Diterima: Rp {float(amount):,.0f}**"
         return True, summary
     except Exception as e:
@@ -5955,8 +5964,70 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
       );
     }}
 
+    function genIdemKey() {{
+      return "idem_" + Date.now() + "_" + Math.random().toString(36).slice(2, 10);
+    }}
+
+    function showToast(message, isSuccess = true) {{
+      let container = document.getElementById("mexonToastContainer");
+      if (!container) {{
+        container = document.createElement("div");
+        container.id = "mexonToastContainer";
+        container.className = "fixed bottom-5 right-5 z-[80] flex flex-col gap-2 max-w-sm pointer-events-none";
+        document.body.appendChild(container);
+      }}
+      const el = document.createElement("div");
+      el.className = "pointer-events-auto px-4 py-3 rounded-xl text-xs font-medium shadow-2xl border backdrop-blur-md transition-all duration-300 " +
+        (isSuccess
+          ? "bg-slate-900/95 border-emerald-500/50 text-emerald-200"
+          : "bg-slate-900/95 border-rose-500/50 text-rose-200");
+      el.textContent = String(message || "").replace(/\*\*/g, "").slice(0, 220);
+      container.appendChild(el);
+      setTimeout(() => {{
+        el.style.opacity = "0";
+        setTimeout(() => el.remove(), 300);
+      }}, 3800);
+    }}
+
+    let sseSource = null;
+    function connectLiveSseStream() {{
+      if (!authToken || typeof EventSource === "undefined") return;
+      if (sseSource) {{
+        try {{ sseSource.close(); }} catch (_) {{}}
+      }}
+      sseSource = new EventSource(`/api/web/events?token=${{encodeURIComponent(authToken)}}`);
+      sseSource.onmessage = (ev) => {{
+        try {{
+          const msg = JSON.parse(ev.data || "{{}}");
+          if (msg.type === "qris_settled") {{
+            showToast(`QRIS Lunas: ${{msg.data?.order_id || ''}}`, true);
+            loadDashboardData(false, true);
+          }} else if (msg.type === "data_updated") {{
+            loadDashboardData(false, true);
+          }}
+        }} catch (_) {{}}
+      }};
+    }}
+
+    const _origShowBanner = showWebActionBanner;
+    showWebActionBanner = function(text, isOk) {{
+      _origShowBanner(text, isOk);
+      showToast(text, isOk);
+    }};
+
+    const _origFetch = window.fetch.bind(window);
+    window.fetch = function(url, opts = {{}}) {{
+      if (typeof url === "string" && url.startsWith("/api/web/action")) {{
+        opts.headers = Object.assign({{}}, opts.headers || {{}});
+        if (!opts.headers["X-Idempotency-Key"]) {{
+          opts.headers["X-Idempotency-Key"] = genIdemKey();
+        }}
+      }}
+      return _origFetch(url, opts);
+    }};
+
     if (authToken) {{
-      loadDashboardData(true);
+      loadDashboardData(true).then(() => connectLiveSseStream());
     }}
   </script>
 </body>
@@ -5978,6 +6049,67 @@ async def fastapi_lifespan(app: FastAPI):
         await telegram_app.shutdown()
 
 app_api = FastAPI(title="AI Agent Mexon Enterprise API Bridge", version="19.0", lifespan=fastapi_lifespan)
+
+# --- 14A. REAL-TIME SSE BROADCAST & IDEMPOTENCY ENGINE ---
+SSE_SUBSCRIBERS = set()
+SSE_LOCK = threading.Lock()
+
+def broadcast_sse_event(event_type: str, branch_id: int = 0, payload: dict = None):
+    msg_obj = {
+        "type": event_type,
+        "branch_id": int(branch_id or 0),
+        "ts": int(time.time()),
+        "data": payload or {},
+    }
+    data_str = f"data: {json.dumps(msg_obj)}\n\n"
+    with SSE_LOCK:
+        dead = []
+        for loop, q in list(SSE_SUBSCRIBERS):
+            try:
+                loop.call_soon_threadsafe(q.put_nowait, data_str)
+            except Exception:
+                dead.append((loop, q))
+        for item in dead:
+            SSE_SUBSCRIBERS.discard(item)
+
+def check_idempotency_key(idem_key: str, endpoint: str):
+    clean_k = (idem_key or "").strip()[:128]
+    if not clean_k:
+        return None
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "SELECT response_json FROM idempotency_keys WHERE idem_key = %s AND endpoint = %s;",
+            (clean_k, endpoint)
+        )
+        row = cur.fetchone()
+        if row and row[0]:
+            return json.loads(row[0])
+        return None
+    except Exception:
+        return None
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+def save_idempotency_key(idem_key: str, endpoint: str, response_payload: dict):
+    clean_k = (idem_key or "").strip()[:128]
+    if not clean_k:
+        return
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "INSERT INTO idempotency_keys (idem_key, endpoint, response_json) VALUES (%s, %s, %s) ON CONFLICT (idem_key) DO NOTHING;",
+            (clean_k, endpoint, json.dumps(response_payload))
+        )
+        conn.commit()
+    except Exception:
+        pass
+    finally:
+        cur.close()
+        release_db_connection(conn)
 
 @app_api.middleware("http")
 async def add_web_security_headers(request: Request, call_next):
@@ -6242,6 +6374,39 @@ async def web_dashboard_data(branch_id: int = None, period: str = "all", x_web_t
     payload = await asyncio.to_thread(build_role_dashboard_payload, sess, branch_id, period)
     return JSONResponse(content=payload)
 
+
+@app_api.get("/api/web/events")
+async def web_sse_events(request: Request, token: str = None, x_web_token: str = Header(None)):
+    sess = _get_web_session(x_web_token or token or "")
+    if not sess:
+        raise HTTPException(status_code=401, detail="Sesi login berakhir atau tidak valid.")
+    loop = asyncio.get_running_loop()
+    q = asyncio.Queue(maxsize=50)
+    entry = (loop, q)
+    with SSE_LOCK:
+        SSE_SUBSCRIBERS.add(entry)
+
+    async def event_stream():
+        try:
+            yield f"data: {json.dumps({'type': 'connected', 'ts': int(time.time())})}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    msg = await asyncio.wait_for(q.get(), timeout=20.0)
+                    yield msg
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            with SSE_LOCK:
+                SSE_SUBSCRIBERS.discard(entry)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+    )
+
 @app_api.post("/api/web/change-username")
 @app_api.post("/api/web/update-username")
 async def web_change_username_endpoint(request: Request, x_web_token: str = Header(None)):
@@ -6332,13 +6497,18 @@ async def web_scan_code_endpoint(request: Request, x_web_token: str = Header(Non
     return {"status": "ok", "item": info}
 
 @app_api.post("/api/web/action")
-async def web_execute_action(request: Request, x_web_token: str = Header(None)):
+async def web_execute_action(request: Request, x_web_token: str = Header(None), x_idempotency_key: str = Header(None)):
     sess = _get_web_session(x_web_token or "")
     if not sess:
         raise HTTPException(status_code=401, detail="Sesi login berakhir atau tidak valid.")
-    if not check_web_api_rate_limit(f"action:{sess['telegram_id']}", cooldown_sec=0.5):
+    if not check_web_api_rate_limit(f"action:{sess['telegram_id']}", cooldown_sec=0.35):
         raise HTTPException(status_code=429, detail="Terlalu cepat melakukan aksi. Tunggu sebentar.")
     body = await request.json()
+    idem_k = (x_idempotency_key or str(body.get("idempotency_key") or "")).strip()
+    if idem_k:
+        cached_resp = await asyncio.to_thread(check_idempotency_key, idem_k, "/api/web/action")
+        if cached_resp is not None:
+            return cached_resp
     act = str(body.get("action") or "").strip().lower()
     role = sess["role"]
     uid = int(sess["telegram_id"])
@@ -6355,6 +6525,8 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None)):
             int(body.get("stok") or 0),
             str(body.get("serial_numbers") or "").strip()
         )
+        broadcast_sse_event("data_updated", b_id, {"action": act})
+        save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
         return {"status": "ok", "message": res}
 
     if act == "stock_opname":
@@ -6366,6 +6538,8 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None)):
             int(body.get("physical_qty") or 0),
             str(body.get("reason") or "Opname via Web").strip()
         )
+        broadcast_sse_event("data_updated", b_id, {"action": act})
+        save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
         return {"status": "ok", "message": res}
 
     if act == "add_material":
@@ -6375,6 +6549,8 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None)):
         qty_m = float(body.get("qty") or 0)
         unit_m = str(body.get("unit") or "ml").strip()
         res = await asyncio.to_thread(db_manage_bom_and_materials, "ADD_MAT", b_id, f"{mname} {qty_m} {unit_m}")
+        broadcast_sse_event("data_updated", b_id, {"action": act})
+        save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
         return {"status": "ok", "message": res}
 
     if act == "set_bom":
@@ -6384,6 +6560,8 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None)):
         mname = str(body.get("material_name") or "").strip()
         takaran = float(body.get("qty_per_unit") or 0)
         res = await asyncio.to_thread(db_manage_bom_and_materials, "ADD_BOM", b_id, f"{pname} | {mname} | {takaran}")
+        broadcast_sse_event("data_updated", b_id, {"action": act})
+        save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
         return {"status": "ok", "message": res}
 
     if act == "add_expense":
@@ -6415,6 +6593,8 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None)):
             str(body.get("customer_name") or "").strip(),
             float(body.get("amount") or 0)
         )
+        broadcast_sse_event("data_updated", b_id, {"action": act})
+        save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
         return {"status": "ok", "message": res}
 
     if act == "add_payable":
@@ -6425,6 +6605,8 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None)):
             str(body.get("supplier_name") or "").strip(),
             float(body.get("amount") or 0)
         )
+        broadcast_sse_event("data_updated", b_id, {"action": act})
+        save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
         return {"status": "ok", "message": res}
 
     if act == "hr_add":
@@ -6434,6 +6616,8 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None)):
         jtitle = str(body.get("role_title") or "Kasir").strip()
         sal = float(body.get("base_salary") or 3000000)
         res = await asyncio.to_thread(db_hr_manage, "ADD_EMP", b_id, f"{ename} | {jtitle} | {sal}", uid)
+        broadcast_sse_event("data_updated", b_id, {"action": act})
+        save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
         return {"status": "ok", "message": res}
 
     if act == "approval_decision":
@@ -6507,6 +6691,8 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None)):
                 raise HTTPException(status_code=400, detail=qris_res.get("message", "Gagal membuat QRIS."))
             return {"status": "ok", "message": qris_res["message"], "qris": qris_res}
         res = await asyncio.to_thread(db_direct_pos_checkout, uid, b_id, p_name_val, qty_val, pm_val, disc_val, tax_val, sn_val)
+        broadcast_sse_event("data_updated", b_id, {"action": act})
+        save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
         return {"status": "ok", "message": res}
 
     if act == "confirm_qris_web":
@@ -6529,6 +6715,8 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None)):
             str(body.get("shift_action") or "OPEN").strip().upper(),
             float(body.get("cash") or 0)
         )
+        broadcast_sse_event("data_updated", b_id, {"action": act})
+        save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
         return {"status": "ok", "message": res}
 
     if act == "process_return":
@@ -6541,6 +6729,8 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None)):
             str(body.get("reason") or "Retur via Web").strip(),
             str(body.get("serial_numbers") or "").strip()
         )
+        broadcast_sse_event("data_updated", b_id, {"action": act})
+        save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
         return {"status": "ok", "message": res}
 
     if act == "edit_product":
@@ -6552,6 +6742,8 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None)):
             float(body.get("price") or 0),
             float(body.get("hpp") or 0)
         )
+        broadcast_sse_event("data_updated", b_id, {"action": act})
+        save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
         return {"status": "ok", "message": res}
 
     if act == "pay_credit":
@@ -6562,6 +6754,8 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None)):
             str(body.get("customer_name") or "").strip(),
             float(body.get("amount") or 0)
         )
+        broadcast_sse_event("data_updated", b_id, {"action": act})
+        save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
         return {"status": "ok", "message": res}
 
     if act == "pay_payable":
@@ -6572,6 +6766,8 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None)):
             str(body.get("supplier_name") or "").strip(),
             float(body.get("amount") or 0)
         )
+        broadcast_sse_event("data_updated", b_id, {"action": act})
+        save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
         return {"status": "ok", "message": res}
 
     if act == "hr_record":
@@ -6582,6 +6778,8 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None)):
         val_num = str(body.get("value") or "0").strip()
         note_txt = str(body.get("notes") or rtype).strip()
         res = await asyncio.to_thread(db_hr_manage, rtype, b_id, f"{emp_ref} {val_num} {note_txt}", uid)
+        broadcast_sse_event("data_updated", b_id, {"action": act})
+        save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
         return {"status": "ok", "message": res}
 
     if act == "set_role_web":
@@ -6594,6 +6792,8 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None)):
             int(body.get("target_branch") or 1),
             str(body.get("display_name") or "").strip() or None
         )
+        broadcast_sse_event("data_updated", b_id, {"action": act})
+        save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
         return {"status": "ok", "message": res}
 
     if act == "reset_pin_web":
@@ -6605,18 +6805,24 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None)):
             str(body.get("new_pin") or "0000").strip(),
             b_id
         )
+        broadcast_sse_event("data_updated", b_id, {"action": act})
+        save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
         return {"status": "ok", "message": res}
 
     if act == "set_brand_web":
         if role != "owner":
             raise HTTPException(status_code=403, detail="Khusus Owner.")
         res = await asyncio.to_thread(db_set_brand_name, uid, str(body.get("brand_name") or "").strip(), b_id)
+        broadcast_sse_event("data_updated", b_id, {"action": act})
+        save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
         return {"status": "ok", "message": res}
 
     if act == "set_qris_web":
         if role != "owner":
             raise HTTPException(status_code=403, detail="Khusus Owner.")
         res = await asyncio.to_thread(db_set_qris_static, uid, str(body.get("qris_static") or "").strip(), b_id)
+        broadcast_sse_event("data_updated", b_id, {"action": act})
+        save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
         return {"status": "ok", "message": res}
 
     if act == "set_serial_web":
@@ -6625,18 +6831,24 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None)):
         en_flag = _parse_bool_flag(str(body.get("track_serial") or "false"), False)
         lbl_str = str(body.get("serial_label") or get_serial_label()).strip()
         res = await asyncio.to_thread(db_set_serial_config, uid, en_flag, lbl_str, b_id)
+        broadcast_sse_event("data_updated", b_id, {"action": act})
+        save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
         return {"status": "ok", "message": res}
 
     if act == "add_branch_web":
         if role != "owner":
             raise HTTPException(status_code=403, detail="Khusus Owner.")
         res = await asyncio.to_thread(db_add_branch, uid, str(body.get("branch_name") or "").strip())
+        broadcast_sse_event("data_updated", b_id, {"action": act})
+        save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
         return {"status": "ok", "message": res}
 
     if act == "bulk_import_products":
         if role not in ("owner", "manager", "staff_gudang"):
             raise HTTPException(status_code=403, detail="Akses import produk khusus Owner/Manager/Staff Gudang.")
         res = await asyncio.to_thread(db_bulk_import_products, uid, b_id, str(body.get("rows_text") or ""))
+        broadcast_sse_event("data_updated", b_id, {"action": act})
+        save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
         return {"status": "ok", "message": res}
 
     raise HTTPException(status_code=400, detail="Aksi tidak dikenali.")
