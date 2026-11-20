@@ -4087,6 +4087,61 @@ def _run_web_ai_reply(uid: int, role: str, b_id: int, prompt_text: str) -> str:
     add_to_memory(uid, "WebAI", ans)
     return ans
 
+def db_get_branch_traffic_extremes(period: str = "all") -> dict:
+    date_filter = ""
+    if period == "today":
+        date_filter = " AND created_at >= CURRENT_DATE "
+    elif period == "7d":
+        date_filter = " AND created_at >= NOW() - INTERVAL '7 days' "
+    elif period == "30d":
+        date_filter = " AND created_at >= NOW() - INTERVAL '30 days' "
+
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT id, name FROM branches ORDER BY id ASC;")
+        branches = cur.fetchall()
+        if not branches:
+            branches = [(1, "Cabang Pusat"), (2, "Cabang Lahat")]
+
+        cur.execute(f"""
+            SELECT branch_id, COUNT(id) AS trx_count, COALESCE(SUM(qty), 0) AS total_qty, COALESCE(SUM(total_revenue), 0) AS total_omset
+            FROM sales_transactions
+            WHERE status = 'ACTIVE' {date_filter}
+            GROUP BY branch_id;
+        """)
+        sales_map = {
+            int(r[0]): {
+                "trx_count": int(r[1] or 0),
+                "total_qty": int(r[2] or 0),
+                "total_omset": float(r[3] or 0.0),
+            }
+            for r in cur.fetchall()
+        }
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+    rows = []
+    for bid, bname in branches:
+        st = sales_map.get(int(bid), {"trx_count": 0, "total_qty": 0, "total_omset": 0.0})
+        rows.append({
+            "branch_id": int(bid),
+            "branch_name": str(bname),
+            "trx_count": st["trx_count"],
+            "total_qty": st["total_qty"],
+            "total_omset": st["total_omset"],
+        })
+
+    ranked = sorted(rows, key=lambda x: (x["trx_count"], x["total_qty"], x["total_omset"]), reverse=True)
+    busiest = ranked[0] if ranked else None
+    quietest = ranked[-1] if ranked else None
+    return {
+        "busiest": busiest,
+        "quietest": quietest,
+        "ranking": ranked,
+    }
+
 def build_role_dashboard_payload(session_info: dict, requested_branch: int = None, period: str = 'all') -> dict:
     role = session_info["role"]
     default_b = int(session_info["branch_id"])
@@ -4202,8 +4257,10 @@ def build_role_dashboard_payload(session_info: dict, requested_branch: int = Non
                 "thp": max(base + lembur - kasbon, 0.0),
             })
 
+    branch_traffic = None
     if role == "owner":
         modules = ["overview", "cashier", "chat", "inventory", "finance", "hr_ap", "audit"]
+        branch_traffic = db_get_branch_traffic_extremes(period)
         kpis = [
             {"label": "Omset Aktif", "value": f"Rp {omset:,.0f}", "tone": "emerald"},
             {"label": "Laba Bersih", "value": f"Rp {net_profit:,.0f}", "tone": "amber" if net_profit >= 0 else "rose"},
@@ -4322,6 +4379,7 @@ def build_role_dashboard_payload(session_info: dict, requested_branch: int = Non
         ],
         "serials": df_serials.to_dict(orient="records") if not df_serials.empty else [],
         "web_cart": db_web_cart_list(int(session_info["telegram_id"]), active_b),
+        "branch_traffic": branch_traffic,
     }
 
 def render_enterprise_dashboard_html(brand_name: str) -> str:
@@ -5110,7 +5168,47 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
           </tr>
         `).join("");
 
+        const trafficHtml = (dashData.user.role === "owner" && dashData.branch_traffic && dashData.branch_traffic.busiest) ? (() => {{
+          const busy = dashData.branch_traffic.busiest;
+          const quiet = dashData.branch_traffic.quietest || busy;
+          const rankList = (dashData.branch_traffic.ranking || []).map((rk, idx) => `
+            <div class="flex items-center justify-between py-1.5 px-3 rounded-lg bg-slate-900/75 border border-slate-800/80 text-xs">
+              <span class="font-semibold text-slate-200">#${{idx + 1}} ${{escapeHtml(rk.branch_name)}}</span>
+              <span class="text-slate-400 num-tabular">${{Number(rk.trx_count).toLocaleString("id-ID")}} trx • ${{Number(rk.total_qty).toLocaleString("id-ID")}} pcs • ${{fmtRp(rk.total_omset)}}</span>
+            </div>
+          `).join("");
+          return `
+            <div class="glass-card rounded-2xl p-6 space-y-4 border border-amber-500/25">
+              <div class="flex items-center justify-between flex-wrap gap-2">
+                <div>
+                  <h3 class="text-sm font-bold text-white">Performa Keramaian Cabang (Owner)</h3>
+                  <p class="text-[11px] text-slate-400">Perbandingan transaksi aktif, unit terjual, dan omset antar cabang</p>
+                </div>
+              </div>
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-4 num-tabular">
+                <div class="p-4 rounded-xl bg-emerald-950/35 border border-emerald-500/35 space-y-1">
+                  <div class="text-[10px] uppercase tracking-wider font-bold text-emerald-300">Cabang Paling Ramai</div>
+                  <div class="text-lg font-extrabold text-white">${{escapeHtml(busy.branch_name)}}</div>
+                  <div class="text-xs text-emerald-200 font-semibold">${{Number(busy.trx_count).toLocaleString("id-ID")}} transaksi • ${{Number(busy.total_qty).toLocaleString("id-ID")}} unit terjual</div>
+                  <div class="text-xs text-emerald-300/90">Omset: ${{fmtRp(busy.total_omset)}}</div>
+                </div>
+                <div class="p-4 rounded-xl bg-amber-950/30 border border-amber-500/35 space-y-1">
+                  <div class="text-[10px] uppercase tracking-wider font-bold text-amber-300">Cabang Paling Sepi</div>
+                  <div class="text-lg font-extrabold text-white">${{escapeHtml(quiet.branch_name)}}</div>
+                  <div class="text-xs text-amber-200 font-semibold">${{Number(quiet.trx_count).toLocaleString("id-ID")}} transaksi • ${{Number(quiet.total_qty).toLocaleString("id-ID")}} unit terjual</div>
+                  <div class="text-xs text-amber-300/90">Omset: ${{fmtRp(quiet.total_omset)}}</div>
+                </div>
+              </div>
+              <div class="space-y-1.5">
+                <div class="text-[11px] font-semibold text-slate-400">Urutan Seluruh Cabang</div>
+                ${{rankList}}
+              </div>
+            </div>
+          `;
+        }})() : "";
+
         box.innerHTML = `
+          ${{trafficHtml}}
           <div class="grid grid-cols-1 xl:grid-cols-3 gap-6">
             <div class="xl:col-span-2 glass-card rounded-2xl p-6">
               <h3 class="text-sm font-bold text-white mb-4">Volume Penjualan per Produk</h3>
