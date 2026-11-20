@@ -4220,6 +4220,30 @@ def build_role_dashboard_payload(session_info: dict, requested_branch: int = Non
             "SELECT id, product_name, serial_number, status, COALESCE(notes, '') as notes, COALESCE(TO_CHAR(sold_at, 'YYYY-MM-DD HH24:MI'), '-') as sold_at FROM product_serials WHERE branch_id = %s ORDER BY id DESC LIMIT 60;",
             conn, params=(active_b,)
         ) if is_serial_tracking_enabled() else pd.DataFrame()
+        df_purchases = pd.read_sql_query(
+            "SELECT id, supplier_name, product_name, qty, total_cost, created_at FROM purchases WHERE branch_id = %s ORDER BY id DESC LIMIT 20;",
+            conn, params=(active_b,)
+        )
+        df_transfers = pd.read_sql_query(
+            "SELECT id, product_name, qty, from_branch, to_branch, status, created_at FROM inter_branch_transfers WHERE from_branch = %s OR to_branch = %s ORDER BY id DESC LIMIT 20;",
+            conn, params=(active_b, active_b)
+        )
+        df_loyalty = pd.read_sql_query(
+            "SELECT id, customer_phone, customer_name, points, tier, total_spend FROM customer_loyalty ORDER BY total_spend DESC LIMIT 30;",
+            conn
+        )
+        df_vendor_inv = pd.read_sql_query(
+            "SELECT id, supplier_name, invoice_number, billed_amount, matched_po_amount, status, created_at FROM vendor_invoices WHERE branch_id = %s ORDER BY id DESC LIMIT 15;",
+            conn, params=(active_b,)
+        )
+        df_visual_audits = pd.read_sql_query(
+            "SELECT id, audit_type, ai_findings, created_at FROM visual_audits WHERE branch_id = %s ORDER BY id DESC LIMIT 10;",
+            conn, params=(active_b,)
+        )
+        df_rates = pd.read_sql_query(
+            "SELECT currency_code, rate_to_idr FROM currency_rates ORDER BY currency_code;",
+            conn
+        )
     finally:
         release_db_connection(conn)
 
@@ -4380,6 +4404,31 @@ def build_role_dashboard_payload(session_info: dict, requested_branch: int = Non
         "serials": df_serials.to_dict(orient="records") if not df_serials.empty else [],
         "web_cart": db_web_cart_list(int(session_info["telegram_id"]), active_b),
         "branch_traffic": branch_traffic,
+        "purchases": [
+            {**r, "created_at": str(r.get("created_at", ""))} for r in (df_purchases.to_dict(orient="records") if not df_purchases.empty else [])
+        ],
+        "transfers": [
+            {
+                **r,
+                "from_branch_name": BRANCH_CACHE.get(int(r.get("from_branch") or 1), f"Cabang {r.get('from_branch')}"),
+                "to_branch_name": BRANCH_CACHE.get(int(r.get("to_branch") or 1), f"Cabang {r.get('to_branch')}"),
+                "created_at": str(r.get("created_at", "")),
+            }
+            for r in (df_transfers.to_dict(orient="records") if not df_transfers.empty else [])
+        ],
+        "loyalty_members": df_loyalty.to_dict(orient="records") if not df_loyalty.empty else [],
+        "vendor_invoices": [
+            {**r, "created_at": str(r.get("created_at", ""))} for r in (df_vendor_inv.to_dict(orient="records") if not df_vendor_inv.empty else [])
+        ],
+        "visual_audits": [
+            {**r, "created_at": str(r.get("created_at", ""))} for r in (df_visual_audits.to_dict(orient="records") if not df_visual_audits.empty else [])
+        ],
+        "currency_rates": df_rates.to_dict(orient="records") if not df_rates.empty else [],
+        "tax_summary": {
+            "omset": omset,
+            "tax_collected": tax,
+            "estimated_vat_11": omset * 0.11,
+        },
     }
 
 def render_enterprise_dashboard_html(brand_name: str) -> str:
@@ -5360,6 +5409,56 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
             </div>
             <button type="submit" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 text-xs font-bold cursor-pointer">Update Harga</button>
           </form>
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <form onsubmit="requestConfirmAction(event, 'purchase_order_web', 'Konfirmasi Purchase Order (PO)', 'Stok produk akan bertambah dan pembelian PO dicatat ke database. Lanjutkan?')" class="glass-card rounded-2xl p-5 space-y-3">
+              <h3 class="text-sm font-bold text-white">Catat Pembelian Stok / Purchase Order (PO)</h3>
+              <div class="grid grid-cols-2 gap-2">
+                <input name="supplier_name" required placeholder="Nama Supplier" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                <input name="product_name" required placeholder="Nama Produk" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              </div>
+              <div class="grid grid-cols-2 gap-2">
+                <input name="qty" type="number" min="1" required placeholder="Qty Pembelian" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                <input name="total_cost" type="number" min="1" required placeholder="Total Biaya PO (Rp)" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              </div>
+              ${{dashData.track_serial ? `<input name="serial_numbers" placeholder="${{escapeHtml(dashData.serial_label)}} masuk (pisahkan koma, opsional)" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />` : ''}}
+              <button type="submit" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Simpan PO & Tambah Stok</button>
+            </form>
+
+            <form onsubmit="submitWebPdfExport(event, 'po')" class="glass-card rounded-2xl p-5 space-y-3">
+              <h3 class="text-sm font-bold text-white">Cetak Dokumen PDF Purchase Order (PO)</h3>
+              <div class="grid grid-cols-2 gap-2">
+                <input name="supplier" required placeholder="Nama Supplier" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                <input name="product" required placeholder="Nama Produk" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              </div>
+              <div class="grid grid-cols-2 gap-2">
+                <input name="qty" type="number" min="1" value="10" required placeholder="Qty PO" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                <input name="amount" type="number" min="1" required placeholder="Total Estimasi PO (Rp)" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              </div>
+              <button type="submit" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-amber-500/40 text-amber-300 text-xs font-bold cursor-pointer">Unduh PDF Purchase Order</button>
+            </form>
+          </div>
+
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <form onsubmit="requestConfirmAction(event, 'inter_branch_transfer_web', 'Konfirmasi Transfer Stok Antar Cabang', 'Stok cabang asal akan dikurangi dan dikirim ke cabang tujuan. Lanjutkan?')" class="glass-card rounded-2xl p-5 space-y-3">
+              <h3 class="text-sm font-bold text-white">Transfer Stok Antar Cabang</h3>
+              <div class="grid grid-cols-3 gap-2">
+                <input name="product_name" required placeholder="Nama Produk" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                <input name="qty" type="number" min="1" required placeholder="Qty" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                <select name="to_branch" required class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white">
+                  ${{(dashData.branches || []).filter(b => b.id !== dashData.user.branch_id).map(b => `<option value="${{b.id}}">Ke: ${{escapeHtml(b.name)}}</option>`).join("") || '<option value="2">Ke: Cabang Tujuan</option>'}}
+                </select>
+              </div>
+              <button type="submit" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Kirim Transfer Stok</button>
+            </form>
+
+            <form onsubmit="requestConfirmAction(event, 'confirm_transfer_web', 'Konfirmasi Penerimaan Transfer', 'Konfirmasi penerimaan transfer stok masuk ke cabang ini?')" class="glass-card rounded-2xl p-5 space-y-3">
+              <h3 class="text-sm font-bold text-white">Validasi Penerimaan Transfer Stok</h3>
+              <div class="flex gap-2">
+                <input name="transfer_id" type="number" min="1" required placeholder="ID Transfer (mis. 1)" class="flex-1 px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                <button type="submit" class="px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-bold cursor-pointer">Terima Stok</button>
+              </div>
+            </form>
+          </div>
           <div class="glass-card rounded-2xl p-6">
             <h3 class="text-sm font-bold text-white mb-4">Stok Produk Jadi</h3>
             ${{tableHtml(["Produk", "HPP", "Harga Jual", "Stok"], prodRows)}}
@@ -5378,6 +5477,36 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
             <h3 class="text-sm font-bold text-white mb-4">Riwayat Stock Opname</h3>
             ${{tableHtml(["Produk", "Sistem → Fisik", "Selisih", "Alasan"], opRows)}}
           </div>
+          ${{(() => {{
+            const poRows = (dashData.purchases || []).map(po => `
+              <tr class="hover:bg-slate-800/35 transition">
+                <td class="py-2.5 px-4 font-medium text-white">${{escapeHtml(po.supplier_name)}}</td>
+                <td class="py-2.5 px-4 text-slate-300">${{escapeHtml(po.product_name)}}</td>
+                <td class="py-2.5 px-4 text-slate-300">${{escapeHtml(po.qty)}} pcs</td>
+                <td class="py-2.5 px-4 text-amber-300 font-semibold">${{fmtRp(po.total_cost)}}</td>
+              </tr>
+            `).join("");
+            const trfRows = (dashData.transfers || []).map(t => `
+              <tr class="hover:bg-slate-800/35 transition">
+                <td class="py-2.5 px-4 text-slate-400">#${{escapeHtml(t.id)}}</td>
+                <td class="py-2.5 px-4 font-medium text-white">${{escapeHtml(t.qty)}}x ${{escapeHtml(t.product_name)}}</td>
+                <td class="py-2.5 px-4 text-slate-300">${{escapeHtml(t.from_branch_name)}} → ${{escapeHtml(t.to_branch_name)}}</td>
+                <td class="py-2.5 px-4"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${{t.status === 'COMPLETED' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-amber-500/15 text-amber-300'}}">${{escapeHtml(t.status)}}</span></td>
+              </tr>
+            `).join("");
+            return `
+              <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <div class="glass-card rounded-2xl p-6">
+                  <h3 class="text-sm font-bold text-white mb-4">Riwayat Purchase Order (PO)</h3>
+                  ${{tableHtml(["Supplier", "Produk", "Qty", "Total Biaya"], poRows)}}
+                </div>
+                <div class="glass-card rounded-2xl p-6">
+                  <h3 class="text-sm font-bold text-white mb-4">Log Transfer Stok Antar Cabang</h3>
+                  ${{tableHtml(["ID", "Item", "Rute Cabang", "Status"], trfRows)}}
+                </div>
+              </div>
+            `;
+          }})()}}
           ${{dashData.track_serial ? (() => {{
             const snRows = (dashData.serials || []).map(sn => `
               <tr class="hover:bg-slate-800/35 transition">
@@ -5454,6 +5583,63 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
             <h3 class="text-sm font-bold text-white mb-4">Catatan Pengeluaran Operasional</h3>
             ${{tableHtml(["No. Nota", "Keterangan", "Nominal"], expRows)}}
           </div>
+          ${{(() => {{
+            const txSum = dashData.tax_summary || {{ omset: 0, tax_collected: 0, estimated_vat_11: 0 }};
+            const rateRows = (dashData.currency_rates || []).map(cr => `
+              <div class="flex items-center justify-between px-3 py-2 rounded-xl bg-slate-900/80 border border-slate-800 text-xs">
+                <span class="font-bold text-amber-300">1 ${{escapeHtml(cr.currency_code)}}</span>
+                <span class="text-white font-semibold">${{fmtRp(cr.rate_to_idr)}}</span>
+              </div>
+            `).join("");
+            const vInvRows = (dashData.vendor_invoices || []).map(vi => `
+              <tr class="hover:bg-slate-800/35 transition">
+                <td class="py-2.5 px-4 font-medium text-white">${{escapeHtml(vi.supplier_name)}}</td>
+                <td class="py-2.5 px-4 text-slate-400">${{escapeHtml(vi.invoice_number)}}</td>
+                <td class="py-2.5 px-4 text-amber-300">${{fmtRp(vi.billed_amount)}}</td>
+                <td class="py-2.5 px-4 text-slate-300">${{fmtRp(vi.matched_po_amount)}}</td>
+                <td class="py-2.5 px-4"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${{String(vi.status).includes('MATCHED') ? 'bg-emerald-500/15 text-emerald-300' : 'bg-rose-500/15 text-rose-300'}}">${{escapeHtml(vi.status)}}</span></td>
+              </tr>
+            `).join("");
+            return `
+              <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <div class="glass-card rounded-2xl p-5 space-y-3">
+                  <h3 class="text-sm font-bold text-white">Kepatuhan Pajak & PPN (11%)</h3>
+                  <div class="grid grid-cols-3 gap-2 text-xs num-tabular">
+                    <div class="p-3 rounded-xl bg-slate-900/80 border border-slate-800">
+                      <div class="text-slate-400 text-[10px]">Omset Bruto</div>
+                      <div class="font-bold text-white mt-1">${{fmtRp(txSum.omset)}}</div>
+                    </div>
+                    <div class="p-3 rounded-xl bg-slate-900/80 border border-slate-800">
+                      <div class="text-slate-400 text-[10px]">PPN Terkumpul</div>
+                      <div class="font-bold text-emerald-300 mt-1">${{fmtRp(txSum.tax_collected)}}</div>
+                    </div>
+                    <div class="p-3 rounded-xl bg-slate-900/80 border border-slate-800">
+                      <div class="text-slate-400 text-[10px]">Est. Kewajiban 11%</div>
+                      <div class="font-bold text-amber-300 mt-1">${{fmtRp(txSum.estimated_vat_11)}}</div>
+                    </div>
+                  </div>
+                  <div class="space-y-1.5 pt-1">
+                    <div class="text-[11px] font-semibold text-slate-400">Referensi Kurs Valuta Asing</div>
+                    <div class="grid grid-cols-2 gap-2">${{rateRows || '<div class="text-xs text-slate-500">-</div>'}}</div>
+                  </div>
+                </div>
+
+                <form onsubmit="requestConfirmAction(event, 'match_vendor_invoice_web', 'Konfirmasi Verifikasi Nota Supplier', 'Cocokkan nominal tagihan supplier dengan total PO yang tercatat di cabang ini?')" class="glass-card rounded-2xl p-5 space-y-3">
+                  <h3 class="text-sm font-bold text-white">Vendor Invoice Matching (Cek Tagihan vs PO)</h3>
+                  <div class="grid grid-cols-2 gap-2">
+                    <input name="supplier_name" required placeholder="Nama Supplier" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                    <input name="invoice_number" required placeholder="Nomor Nota / Invoice" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                  </div>
+                  <input name="billed_amount" type="number" min="1" required placeholder="Nominal Tagihan Supplier (Rp)" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                  <button type="submit" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Cocokkan Tagihan vs PO</button>
+                </form>
+              </div>
+              <div class="glass-card rounded-2xl p-6">
+                <h3 class="text-sm font-bold text-white mb-4">Hasil Verifikasi Invoice Supplier</h3>
+                ${{tableHtml(["Supplier", "No. Nota", "Tagihan", "Total PO", "Status"], vInvRows)}}
+              </div>
+            `;
+          }})()}}
         `;
       }} else if (currentTab === "hr_ap") {{
         const payRows = (dashData.payroll || []).map(p => `
@@ -5596,8 +5782,6 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
                   <button type="submit" class="px-3.5 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Simpan QRIS</button>
                 </div>
               </form>
-            </div>
-          </div>
               <form onsubmit="requestConfirmAction(event, 'set_serial_web', 'Konfirmasi Mode SN / Asset Klien', 'Ubah mode pelacakan Serial Number / Asset Number untuk klien ini?')" class="glass-card rounded-2xl p-4 space-y-2">
                 <div class="flex items-center justify-between">
                   <span class="text-xs font-bold text-white">Mode Serial Number / Asset Number (Per Klien)</span>
@@ -5626,6 +5810,29 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
             <h3 class="text-sm font-bold text-white mb-4">Jejak Aktivitas Audit (Audit Trail)</h3>
             ${{tableHtml(["Aksi", "Aktor", "Detail"], audRows)}}
           </div>
+          <form onsubmit="requestConfirmAction(event, 'reset_pin_web', 'Konfirmasi Reset PIN User / Role', 'PIN akun atau role target akan diatur ulang. Lanjutkan?')" class="glass-card rounded-2xl p-5 space-y-3">
+            <h3 class="text-sm font-bold text-white">Reset PIN Akun atau Role (Owner)</h3>
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <input name="target_spec" required placeholder="Role (cashier/manager/staff_gudang) atau ID" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              <input name="new_pin" type="text" inputmode="numeric" maxlength="8" required placeholder="PIN Baru (4-8 digit, mis. 0000)" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              <button type="submit" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Reset PIN</button>
+            </div>
+          </form>
+          ${{(() => {{
+            const vaRows = (dashData.visual_audits || []).map(v => `
+              <tr class="hover:bg-slate-800/35 transition">
+                <td class="py-2.5 px-4 font-semibold text-teal-300">${{escapeHtml(v.audit_type)}}</td>
+                <td class="py-2.5 px-4 text-slate-300 whitespace-pre-line">${{escapeHtml(v.ai_findings)}}</td>
+                <td class="py-2.5 px-4 text-slate-400">${{escapeHtml(v.created_at)}}</td>
+              </tr>
+            `).join("");
+            return `
+              <div class="glass-card rounded-2xl p-6">
+                <h3 class="text-sm font-bold text-white mb-4">Riwayat Visual Audit AI (Laci Kasir & Rak Gudang)</h3>
+                ${{tableHtml(["Jenis Audit", "Temuan AI", "Waktu"], vaRows)}}
+              </div>
+            `;
+          }})()}}
         `;
       }} else if (currentTab === "cashier") {{
         const shiftRows = (dashData.shifts || []).map(sh => `
@@ -5762,6 +5969,48 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
             <h3 class="text-sm font-bold text-white mb-4">Transaksi Kasir Terakhir</h3>
             ${{tableHtml(["Produk", "Qty", "Total", "Status"], salesRows)}}
           </div>
+          ${{(() => {{
+            const loyRows = (dashData.loyalty_members || []).slice(0, 10).map(m => `
+              <tr class="hover:bg-slate-800/35 transition">
+                <td class="py-2.5 px-4 font-medium text-white">${{escapeHtml(m.customer_name)}}</td>
+                <td class="py-2.5 px-4 text-slate-400">${{escapeHtml(m.customer_phone)}}</td>
+                <td class="py-2.5 px-4 text-amber-300 font-bold">${{Number(m.points || 0).toLocaleString("id-ID")}} pts</td>
+                <td class="py-2.5 px-4"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-teal-500/15 text-teal-300">${{escapeHtml(m.tier)}}</span></td>
+                <td class="py-2.5 px-4 text-emerald-300">${{fmtRp(m.total_spend)}}</td>
+              </tr>
+            `).join("");
+            return `
+              <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                <form onsubmit="requestConfirmAction(event, 'loyalty_web', 'Konfirmasi Daftar Member Loyalty', 'Daftarkan pelanggan baru ke program loyalty?')" class="glass-card rounded-2xl p-5 space-y-3">
+                  <h3 class="text-sm font-bold text-white">Daftar Member Loyalty Baru</h3>
+                  <input type="hidden" name="loyalty_action" value="REGISTER" />
+                  <input name="customer_name" required placeholder="Nama Pelanggan" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                  <input name="phone" required placeholder="No. HP / WhatsApp (mis. 0812...)" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                  <button type="submit" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Daftarkan Member</button>
+                </form>
+
+                <form onsubmit="requestConfirmAction(event, 'loyalty_web', 'Konfirmasi Tambah Poin Loyalty', 'Tambahkan poin belanja ke member ini?')" class="glass-card rounded-2xl p-5 space-y-3">
+                  <h3 class="text-sm font-bold text-white">Tambah Poin Belanja Member</h3>
+                  <input type="hidden" name="loyalty_action" value="ADD_SPEND" />
+                  <input name="phone" required placeholder="No. HP Member" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                  <input name="spend_amount" type="number" min="1000" required placeholder="Total Belanja (Rp)" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                  <button type="submit" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-amber-500/40 text-amber-300 text-xs font-bold cursor-pointer">Tambah Poin</button>
+                </form>
+
+                <form onsubmit="requestConfirmAction(event, 'void_last_sale_web', 'Konfirmasi Void Transaksi Terakhir', 'Batalkan (Void) transaksi aktif terakhir di cabang ini dan kembalikan stoknya? (Jika bukan Owner akan masuk antrean approval Owner)')" class="glass-card rounded-2xl p-5 space-y-3 border border-rose-500/30 flex flex-col justify-between">
+                  <div>
+                    <h3 class="text-sm font-bold text-rose-300">Void / Batalkan Transaksi Terakhir</h3>
+                    <p class="text-[11px] text-slate-400 mt-1">Owner membatalkan langsung; Kasir/Manager otomatis mengirim permintaan approval ke Owner.</p>
+                  </div>
+                  <button type="submit" class="px-4 py-2 rounded-xl bg-rose-950/80 hover:bg-rose-900 border border-rose-700/70 text-rose-200 text-xs font-bold cursor-pointer">Void Transaksi Terakhir</button>
+                </form>
+              </div>
+              <div class="glass-card rounded-2xl p-6">
+                <h3 class="text-sm font-bold text-white mb-4">Daftar Member Loyalty</h3>
+                ${{tableHtml(["Nama Member", "No. HP", "Poin", "Tier", "Total Belanja"], loyRows)}}
+              </div>
+            `;
+          }})()}}
         `;
       }}
     }}
@@ -7075,6 +7324,88 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None), 
         broadcast_sse_event("data_updated", b_id, {"action": act})
         save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
         return {"status": "ok", "message": res}
+
+    if act == "purchase_order_web":
+        if role not in ("owner", "manager", "staff_gudang"):
+            raise HTTPException(status_code=403, detail="Akses Purchase Order khusus Owner/Manager/Staff Gudang.")
+        supp_n = str(body.get("supplier_name") or "").strip()
+        prod_n = str(body.get("product_name") or "").strip()
+        qty_p = int(body.get("qty") or 0)
+        cost_p = float(body.get("total_cost") or 0)
+        sn_p = str(body.get("serial_numbers") or "").strip()
+        if not supp_n or not prod_n or qty_p <= 0 or cost_p <= 0:
+            raise HTTPException(status_code=400, detail="Supplier, produk, qty (>0), dan total biaya (>0) wajib diisi.")
+        res = await asyncio.to_thread(db_add_purchase, uid, b_id, supp_n, prod_n, qty_p, cost_p, sn_p)
+        broadcast_sse_event("data_updated", b_id, {"action": act})
+        save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
+        return {"status": "ok", "message": res}
+
+    if act == "inter_branch_transfer_web":
+        if role not in ("owner", "manager", "staff_gudang"):
+            raise HTTPException(status_code=403, detail="Akses transfer stok antar cabang khusus Owner/Manager/Staff Gudang.")
+        prod_t = str(body.get("product_name") or "").strip()
+        qty_t = int(body.get("qty") or 0)
+        to_b = int(body.get("to_branch") or 0)
+        if not prod_t or qty_t <= 0 or to_b <= 0 or to_b == b_id:
+            raise HTTPException(status_code=400, detail="Produk, qty (>0), dan cabang tujuan valid (berbeda dari cabang asal) wajib diisi.")
+        res = await asyncio.to_thread(db_initiate_inter_branch_transfer, prod_t, qty_t, b_id, to_b)
+        broadcast_sse_event("data_updated", b_id, {"action": act})
+        save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
+        return {"status": "ok", "message": res}
+
+    if act == "confirm_transfer_web":
+        if role not in ("owner", "manager", "staff_gudang"):
+            raise HTTPException(status_code=403, detail="Akses konfirmasi transfer khusus Owner/Manager/Staff Gudang.")
+        tid = int(body.get("transfer_id") or 0)
+        ok, msg = await asyncio.to_thread(db_confirm_inter_branch_transfer, tid, b_id)
+        if not ok:
+            raise HTTPException(status_code=400, detail=msg)
+        broadcast_sse_event("data_updated", b_id, {"action": act})
+        save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": msg})
+        return {"status": "ok", "message": msg}
+
+    if act == "loyalty_web":
+        if role not in ("owner", "manager", "cashier"):
+            raise HTTPException(status_code=403, detail="Akses loyalty khusus Owner/Manager/Kasir.")
+        l_act = str(body.get("loyalty_action") or "REGISTER").strip().upper()
+        l_phone = str(body.get("phone") or "").strip()
+        l_name = str(body.get("customer_name") or "Member").strip()
+        l_spend = float(body.get("spend_amount") or 0)
+        if not l_phone:
+            raise HTTPException(status_code=400, detail="Nomor HP pelanggan wajib diisi.")
+        res = await asyncio.to_thread(db_manage_loyalty, l_act, l_phone, l_name, l_spend)
+        broadcast_sse_event("data_updated", b_id, {"action": act})
+        save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
+        return {"status": "ok", "message": res}
+
+    if act == "match_vendor_invoice_web":
+        if role not in ("owner", "manager"):
+            raise HTTPException(status_code=403, detail="Akses verifikasi invoice vendor khusus Owner/Manager.")
+        v_supp = str(body.get("supplier_name") or "").strip()
+        v_inv = str(body.get("invoice_number") or "").strip()
+        v_amt = float(body.get("billed_amount") or 0)
+        if not v_supp or not v_inv or v_amt <= 0:
+            raise HTTPException(status_code=400, detail="Supplier, nomor nota, dan nominal tagihan wajib diisi.")
+        res = await asyncio.to_thread(db_match_vendor_invoice, v_supp, v_inv, v_amt, b_id)
+        broadcast_sse_event("data_updated", b_id, {"action": act})
+        save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
+        return {"status": "ok", "message": res}
+
+    if act == "void_last_sale_web":
+        if role == "owner":
+            res = await asyncio.to_thread(db_void_last_sale_direct, uid, b_id)
+            broadcast_sse_event("data_updated", b_id, {"action": act})
+            save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
+            return {"status": "ok", "message": res}
+        if role in ("manager", "cashier"):
+            aid, detail_txt = await asyncio.to_thread(request_approval_for_void, uid, b_id)
+            if not aid:
+                raise HTTPException(status_code=400, detail=detail_txt)
+            msg = f"Pengajuan Void #{aid} ({detail_txt}) dikirim ke Owner untuk persetujuan."
+            broadcast_sse_event("data_updated", b_id, {"action": act})
+            save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": msg})
+            return {"status": "ok", "message": msg}
+        raise HTTPException(status_code=403, detail="Akses void tidak diizinkan.")
 
     raise HTTPException(status_code=400, detail="Aksi tidak dikenali.")
 
