@@ -3118,12 +3118,16 @@ def parse_intent_with_ai(user_text: str):
 def extract_branch_id_from_hint(hint: str, default_branch_id: int) -> int:
     if not hint: return default_branch_id
     hint_lower = hint.lower()
-    if "lahat" in hint_lower or "2" in hint_lower: return 2
-    if "pusat" in hint_lower or "1" in hint_lower: return 1
     for b_id, b_name in BRANCH_CACHE.items():
         if b_name.lower() in hint_lower: return b_id
-    nums = re.findall(r'\d+', hint_lower)
-    return int(nums[-1]) if nums else default_branch_id
+    m_cab = re.search(r'\bcabang\s*(?:id\s*)?(\d{1,3})\b', hint_lower)
+    if m_cab:
+        cand = int(m_cab.group(1))
+        if not BRANCH_CACHE or cand in BRANCH_CACHE:
+            return cand
+    if "lahat" in hint_lower: return 2
+    if "pusat" in hint_lower: return 1
+    return default_branch_id
 
 def db_get_master_consolidation():
     conn = get_db_connection()
@@ -8330,9 +8334,12 @@ def _extract_amount_from_text(raw: str, default_val: float = 0.0) -> float:
     return float(default_val)
 
 def _extract_pdf_request_params(user_text: str, recent_history: str = ""):
+    curr_low = (user_text or "").strip().lower()
+    hist_low = (recent_history or "").strip().lower()
     combined = (recent_history or "") + "\n" + (user_text or "")
     low = combined.lower()
-    if not any(k in low for k in ["pdf", "purchase order", "po ", " po", "invoice", "struk"]):
+    has_pdf_keyword = bool(re.search(r'\bpdf\b', curr_low)) or any(k in curr_low for k in ["cetak struk", "cetak po", "cetak invoice", "buatkan po", "buatkan invoice"])
+    if not has_pdf_keyword and not any(k in low for k in ["pdf", "purchase order", "invoice b2b"]):
         return None
 
     doc_type = "po"
@@ -8340,32 +8347,42 @@ def _extract_pdf_request_params(user_text: str, recent_history: str = ""):
         doc_type = "invoice"
     elif "struk" in low or "receipt" in low:
         doc_type = "receipt"
-    elif "purchase order" in low or "po" in low:
+    elif "purchase order" in low or re.search(r'\bpo\b', low):
         doc_type = "po"
+
+    qty = 1
+    m_qty_unit = re.search(r'\b(\d{1,5})\s*(?:pcs|unit|buah|box|kg|liter|pack|item)\b', combined, re.IGNORECASE)
+    m_pesan_qty = re.search(r'\bpesan\s+(\d{1,5})\b', combined, re.IGNORECASE)
+    if m_qty_unit:
+        qty = max(int(m_qty_unit.group(1)), 1)
+    elif m_pesan_qty:
+        qty = max(int(m_pesan_qty.group(1)), 1)
+
+    unit_price_val = 0.0
+    m_satuan = re.search(r'(?:harga\s*satuan|per\s*unit|per\s*pcs|@)\s*(?:rp\s*)?(\d[\d.,]*)', combined, re.IGNORECASE)
+    if m_satuan:
+        unit_price_val = _extract_amount_from_text(m_satuan.group(1), 0.0)
 
     amount = _extract_amount_from_text(user_text, 0.0)
     if amount <= 0:
         amount = _extract_amount_from_text(recent_history, 100000.0)
+    if unit_price_val > 0 and qty > 1 and amount <= unit_price_val:
+        amount = unit_price_val * qty
     if amount <= 0:
         amount = 100000.0
 
-    qty = 1
-    m_qty = re.search(r'\b(\d{1,5})\s*(?:pcs|unit|buah|box|kg|liter|pack|item)\b', combined, re.IGNORECASE)
-    if m_qty:
-        qty = max(int(m_qty.group(1)), 1)
-
     party = "Mitra Utama"
-    m_toko = re.search(r'(?:untuk|kepada|to|ke|pelanggan|customer|supplier|vendor)\s+([A-Za-z0-9 ._-]{2,40}?)(?=\s+(?:senilai|sebesar|rp|total|qty|\d)|$)', combined, re.IGNORECASE)
+    m_toko = re.search(r'(?:di|untuk|kepada|to|ke|pelanggan|customer|supplier|vendor)\s+(?:toko\s+)?([A-Za-z0-9 ._-]{2,40}?)(?=\s+(?:pesan|produk|barang|item|senilai|sebesar|rp|total|qty|harga|berikan|minta|\d)|$)', combined, re.IGNORECASE)
     if m_toko:
         cand = m_toko.group(1).strip(" .,:-")
-        if cand and cand.lower() not in ("pdf", "nya", "format pdf", "dokumen pdf"):
+        if cand and cand.lower() not in ("pdf", "nya", "format pdf", "dokumen pdf", "saya"):
             party = cand.title()
 
     product = "Produk / Barang Pesanan"
-    m_prod = re.search(r'(?:produk|barang|item)\s+([A-Za-z0-9 ._-]{2,40}?)(?=\s+(?:untuk|kepada|senilai|sebesar|rp|total|qty|\d)|$)', combined, re.IGNORECASE)
-    if m_prod:
-        cand_p = m_prod.group(1).strip(" .,:-")
-        if cand_p:
+    m_prod_pesan = re.search(r'(?:pesan|produk|barang|item)\s+(?:\d+\s+)?([A-Za-z0-9 ._-]{2,40}?)(?=\s+(?:dengan|harga|senilai|sebesar|rp|total|qty|untuk|kepada|berikan|minta|\d)|$)', combined, re.IGNORECASE)
+    if m_prod_pesan:
+        cand_p = m_prod_pesan.group(1).strip(" .,:-")
+        if cand_p and cand_p.lower() not in ("pdf", "nya", "saya"):
             product = cand_p.title()
 
     sale_id = 0
@@ -8386,7 +8403,7 @@ def fast_route_business_intent(user_text: str):
     t = (user_text or "").strip().lower()
     if not t:
         return None
-    if any(k in t for k in ["format pdf", "file pdf", "cetak pdf", "buatkan pdf", "kirim pdf", "unduh pdf", "download pdf"]) or any(k in t for k in ["purchase order", "invoice b2b", "cetak struk"]):
+    if re.search(r'\bpdf\b', t) or any(k in t for k in ["purchase order", "invoice b2b", "cetak struk", "cetak po", "cetak invoice"]):
         return {"intent": "EXPORT_PDF", "branch_hint": t}
     if any(k in t for k in ["cek stok", "lihat stok", "stok barang", "daftar produk", "inventaris", "sisa stok", "barang habis", "stok menipis"]):
         return {"intent": "CHECK_STOCK", "branch_hint": t}
@@ -8558,7 +8575,7 @@ async def handle_text_message_core(update: Update, text: str):
                 await update.message.reply_voice(voice=v, caption=f"🌅 **MORNING CEO BRIEFING**\n\n{sc[:800]}", parse_mode="Markdown")
             safe_remove_file(ap)
         return
-    if intent == "EXPORT_PDF" or any(k in low for k in ["format pdf", "file pdf", "cetak pdf", "buatkan pdf", "kirim pdf"]):
+    if intent == "EXPORT_PDF" or re.search(r"\bpdf\b", low) or any(k in low for k in ["format pdf", "file pdf", "cetak pdf", "buatkan pdf", "kirim pdf", "berikan pdf", "minta pdf"]):
         if role not in ("owner", "manager", "staff_gudang"):
             return await update.message.reply_text("⛔ Akses cetak PDF khusus Owner/Manager/Staff Gudang.")
         pdf_params = _extract_pdf_request_params(clean_text, get_memory_context(user_id)) or {
