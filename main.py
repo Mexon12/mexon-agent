@@ -27,7 +27,9 @@ import threading
 import uvicorn
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Header, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
+from starlette.background import BackgroundTask
+import base64
 
 # --- ENTERPRISE LIBRARIES ---
 from passlib.context import CryptContext
@@ -276,7 +278,7 @@ def sync_offline_queue_to_cloud():
             try:
                 if action_type == "CHECKOUT":
                     cur_pg.execute(
-                        "INSERT INTO sales_transactions (telegram_id, product_name, qty, total_revenue, total_hpp, tax, discount, branch_id, status) VALUES (%s, %s, %s, %s, %s, %s, 0, %s, 'ACTIVE');",
+                        "INSERT INTO sales_transactions (telegram_id, product_name, qty, total_revenue, total_hpp, tax, discount, payment_method, branch_id, status) VALUES (%s, %s, %s, %s, %s, %s, 0, 'QRIS', %s, 'ACTIVE');",
                         (data['telegram_id'], data['product_name'], data['qty'], data['total_revenue'], data['total_hpp'], data['tax'], data['branch_id'])
                     )
                     conn_pg.commit()
@@ -409,7 +411,28 @@ def init_db():
             CREATE TABLE IF NOT EXISTS sales_transactions (
                 id SERIAL PRIMARY KEY, telegram_id BIGINT, product_name VARCHAR(255) NOT NULL, qty INTEGER NOT NULL, 
                 total_revenue NUMERIC(12, 2) NOT NULL, total_hpp NUMERIC(12, 2) NOT NULL, tax NUMERIC(12, 2) NOT NULL DEFAULT 0,
-                discount NUMERIC(12, 2) NOT NULL DEFAULT 0, branch_id INTEGER DEFAULT 1, status VARCHAR(20) DEFAULT 'ACTIVE',
+                discount NUMERIC(12, 2) NOT NULL DEFAULT 0, payment_method VARCHAR(30) DEFAULT 'CASH', branch_id INTEGER DEFAULT 1, status VARCHAR(20) DEFAULT 'ACTIVE',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+        cur.execute("ALTER TABLE sales_transactions ADD COLUMN IF NOT EXISTS payment_method VARCHAR(30) DEFAULT 'CASH';")
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS web_sessions (
+                token VARCHAR(128) PRIMARY KEY,
+                telegram_id BIGINT NOT NULL,
+                display_name VARCHAR(255) NOT NULL,
+                role VARCHAR(50) NOT NULL,
+                branch_id INTEGER DEFAULT 1,
+                expires_at DOUBLE PRECISION NOT NULL
+            );
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS web_chat_history (
+                id SERIAL PRIMARY KEY,
+                chat_key VARCHAR(100) NOT NULL,
+                sender VARCHAR(20) NOT NULL,
+                message_text TEXT NOT NULL,
+                time_label VARCHAR(10) NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """)
@@ -593,6 +616,95 @@ def init_db():
         release_db_connection(conn)
     load_branch_cache()
     load_brand_cache()
+
+def db_add_branch(admin_id: int, branch_name: str) -> str:
+    clean = (branch_name or "").strip()[:80]
+    if not clean:
+        return "⚠️ Nama cabang tidak boleh kosong."
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("INSERT INTO branches (name) VALUES (%s) RETURNING id;", (clean,))
+        new_id = cur.fetchone()[0]
+        conn.commit()
+        load_branch_cache()
+        log_audit_action(admin_id, "ADD_BRANCH", f"Tambah cabang baru #{new_id}: {clean}", new_id)
+        return f"🏢 **CABANG BARU DITAMBAHKAN**\n• ID: `{new_id}` | Nama: **{clean}**"
+    except Exception as e:
+        return f"❌ Gagal menambah cabang: {e}"
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+def db_update_product_pricing(telegram_id: int, branch_id: int, product_name: str, new_price: float, new_hpp: float) -> str:
+    if new_price < new_hpp:
+        return "❌ **ERROR**: Harga jual tidak boleh lebih rendah dari HPP!"
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "UPDATE products_enterprise SET price = %s, hpp = %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s RETURNING product_name;",
+            (new_price, new_hpp, product_name.strip(), branch_id)
+        )
+        row = cur.fetchone()
+        if not row:
+            return f"⚠️ Produk '{product_name}' tidak ditemukan di cabang ini."
+        conn.commit()
+        log_audit_action(telegram_id, "UPDATE_PRICE", f"Ubah harga {row[0]}: HPP Rp {new_hpp:,.0f}, Jual Rp {new_price:,.0f}", branch_id)
+        return f"✅ **HARGA PRODUK DIPERBARUI**\n• Produk: **{row[0]}**\n• HPP Baru: `Rp {new_hpp:,.0f}` | Jual Baru: `Rp {new_price:,.0f}`"
+    except Exception as e:
+        return f"❌ Gagal update harga: {e}"
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+def db_direct_pos_checkout(telegram_id: int, branch_id: int, product_name: str, qty: int, payment_method: str = "CASH", discount: float = 0.0, use_tax: bool = False) -> str:
+    if qty <= 0:
+        return "⚠️ Jumlah qty harus lebih dari 0."
+    pm = (payment_method or "CASH").strip().upper()
+    if pm not in ("CASH", "QRIS", "TRANSFER"):
+        pm = "CASH"
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT product_name, price, hpp, stok FROM products_enterprise WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (product_name.strip(), branch_id))
+        row = cur.fetchone()
+        if not row:
+            return f"⚠️ Produk '{product_name}' tidak ditemukan di cabang ini."
+        p_name, price, hpp, stok = row
+        if int(stok) < qty:
+            return f"⚠️ Stok '{p_name}' kurang! Sisa: {stok} unit."
+        base_rev = float(price) * qty
+        disc_amt = min(max(float(discount or 0), 0.0), base_rev)
+        net_before_tax = max(base_rev - disc_amt, 0.0)
+        tax_amt = net_before_tax * 0.11 if use_tax else 0.0
+        total_rev = net_before_tax + tax_amt
+
+        cur.execute("UPDATE products_enterprise SET stok = stok - %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s RETURNING stok;", (qty, p_name, branch_id))
+        sisa_stok = cur.fetchone()[0]
+
+        try:
+            cur.execute("SELECT product_name, material_name, qty_per_unit FROM bom_recipes WHERE branch_id = %s;", (branch_id,))
+            for b_prod, m_name, q_per in cur.fetchall():
+                b_low, p_low = (b_prod or "").strip().lower(), p_name.strip().lower()
+                if b_low and (b_low == p_low or b_low in p_low or p_low in b_low):
+                    cur.execute("UPDATE raw_materials SET stock_qty = GREATEST(stock_qty - %s, 0) WHERE LOWER(material_name) = LOWER(%s);", (float(q_per) * qty, m_name))
+        except Exception:
+            pass
+
+        cur.execute(
+            "INSERT INTO sales_transactions (telegram_id, product_name, qty, total_revenue, total_hpp, tax, discount, payment_method, branch_id, status) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'ACTIVE');",
+            (telegram_id, p_name, qty, total_rev, float(hpp) * qty, tax_amt, disc_amt, pm, branch_id)
+        )
+        conn.commit()
+        log_audit_action(telegram_id, "WEB_POS_SALE", f"POS {qty}x {p_name} ({pm}) Disc Rp {disc_amt:,.0f} Total Rp {total_rev:,.0f}", branch_id)
+        alert_txt = f"\n⚠️ Stok menipis: sisa {sisa_stok} unit!" if sisa_stok <= 5 else ""
+        return f"🧾 **POS TRANSAKSI BERHASIL ({pm})**\n• {qty}x {p_name}\n• Diskon: Rp {disc_amt:,.0f} | PPN: Rp {tax_amt:,.0f}\n• Total: **Rp {total_rev:,.0f}**{alert_txt}"
+    except Exception as e:
+        return f"❌ Gagal transaksi POS: {e}"
+    finally:
+        cur.close()
+        release_db_connection(conn)
 
 # --- 6. AUDIT TRAIL, IMMUTABLE FORENSICS & REAL-TIME FRAUD PUSH ---
 def push_realtime_alert_to_owners(message: str):
@@ -2196,7 +2308,7 @@ def cart_add_item_smart(user_id: int, branch_id: int, line: str, qty: int):
         cur.close()
         release_db_connection(conn)
 
-def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False):
+def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False, payment_method: str = 'CASH', discount: float = 0.0):
     conn = get_db_connection()
     if getattr(conn, "closed", 0):
         conn = psycopg2.connect(DATABASE_URL)
@@ -2221,10 +2333,17 @@ def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False):
             cart_items = cur.fetchall()
 
         if not cart_items: return "🛒 Keranjang kosong."
+        pm_clean = (payment_method or "CASH").strip().upper()
+        if pm_clean not in ("CASH", "QRIS", "TRANSFER"):
+            pm_clean = "CASH"
+        remaining_disc = max(float(discount or 0.0), 0.0)
         for p_name, qty, price, hpp in cart_items:
             base_rev = float(price) * qty
-            tax_amount = base_rev * 0.11 if use_tax else 0.0
-            total_rev = base_rev + tax_amount
+            item_disc = min(remaining_disc, base_rev)
+            remaining_disc = max(remaining_disc - item_disc, 0.0)
+            net_base = max(base_rev - item_disc, 0.0)
+            tax_amount = net_base * 0.11 if use_tax else 0.0
+            total_rev = net_base + tax_amount
             cur.execute("UPDATE products_enterprise SET stok = stok - %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s RETURNING stok;", (qty, p_name, branch_id))
             stok_row = cur.fetchone()
             sisa_stok = stok_row[0] if stok_row else 0
@@ -2246,8 +2365,8 @@ def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False):
 
             if sisa_stok <= 5:
                 low_stock_alerts.append(f"⚠️ *STOK MENIPIS*: `{p_name}` sisa {sisa_stok} unit!")
-            cur.execute("INSERT INTO sales_transactions (telegram_id, product_name, qty, total_revenue, total_hpp, tax, discount, branch_id, status) VALUES (%s, %s, %s, %s, %s, %s, 0, %s, 'ACTIVE');",
-                        (telegram_id, p_name, qty, total_rev, float(hpp) * qty, tax_amount, branch_id))
+            cur.execute("INSERT INTO sales_transactions (telegram_id, product_name, qty, total_revenue, total_hpp, tax, discount, payment_method, branch_id, status) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'ACTIVE');",
+                        (telegram_id, p_name, qty, total_rev, float(hpp) * qty, tax_amount, item_disc, pm_clean, branch_id))
             grand_total_rev += total_rev
             summary_msg += f"• {qty}x {p_name} = Rp {total_rev:,.0f}\n"
         cur.execute("DELETE FROM shopping_carts WHERE telegram_id = %s AND branch_id = %s;", (telegram_id, branch_id))
@@ -2369,8 +2488,10 @@ def db_manage_shift_advanced(telegram_id: int, branch_id: int, action: str, phys
             row = cur.fetchone()
             if not row: return "⚠️ Tidak ada shift yang sedang OPEN."
             shift_id, start_cash, shift_start_time = row
-            cur.execute("SELECT COALESCE(SUM(total_revenue), 0) FROM sales_transactions WHERE branch_id = %s AND status = 'ACTIVE' AND created_at >= %s;", (branch_id, shift_start_time))
+            cur.execute("SELECT COALESCE(SUM(total_revenue), 0) FROM sales_transactions WHERE branch_id = %s AND status = 'ACTIVE' AND COALESCE(payment_method, 'CASH') = 'CASH' AND created_at >= %s;", (branch_id, shift_start_time))
             sales_total = float(cur.fetchone()[0])
+            cur.execute("SELECT COALESCE(SUM(total_revenue), 0) FROM sales_transactions WHERE branch_id = %s AND status = 'ACTIVE' AND COALESCE(payment_method, 'CASH') <> 'CASH' AND created_at >= %s;", (branch_id, shift_start_time))
+            non_cash_total = float(cur.fetchone()[0])
             cur.execute("SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE branch_id = %s AND created_at >= %s;", (branch_id, shift_start_time))
             expenses_total = float(cur.fetchone()[0])
             expected_cash = float(start_cash) + sales_total - expenses_total
@@ -2383,7 +2504,7 @@ def db_manage_shift_advanced(telegram_id: int, branch_id: int, action: str, phys
                 log_audit_action(telegram_id, "CASH_DISCREPANCY", f"Selisih kas shift: Rp {discrepancy:,.0f}", branch_id)
             return (
                 f"REKONSILIASI LACI KASIR (CLOSE SHIFT)\n\n"
-                f"• Kas Awal: Rp {float(start_cash):,.0f}\n• Penjualan: Rp {sales_total:,.0f}\n"
+                f"• Kas Awal: Rp {float(start_cash):,.0f}\n• Penjualan Tunai (Cash): Rp {sales_total:,.0f}\n• Penjualan Non-Tunai (QRIS/Transfer): Rp {non_cash_total:,.0f}\n"
                 f"• Pengeluaran: Rp {expenses_total:,.0f}\n• Seharusnya: Rp {expected_cash:,.0f}\n"
                 f"• Fisik: Rp {physical_cash:,.0f}\n• Status: {status_selisih}"
             )
@@ -2590,25 +2711,60 @@ WEB_CHAT_HISTORY = {}
 
 def _create_web_session(user_row: dict) -> str:
     token = secrets.token_urlsafe(32)
-    WEB_SESSIONS[token] = {
+    exp_ts = time.time() + WEB_SESSION_TTL
+    sess_obj = {
         "telegram_id": int(user_row["telegram_id"]),
         "name": user_row["name"],
         "role": user_row["role"],
         "branch_id": int(user_row["branch_id"]),
-        "expires_at": time.time() + WEB_SESSION_TTL,
+        "expires_at": exp_ts,
     }
+    WEB_SESSIONS[token] = sess_obj
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute(
+            "INSERT INTO web_sessions (token, telegram_id, display_name, role, branch_id, expires_at) VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (token) DO UPDATE SET expires_at = EXCLUDED.expires_at;",
+            (token, sess_obj["telegram_id"], sess_obj["name"], sess_obj["role"], sess_obj["branch_id"], exp_ts)
+        )
+        conn.commit()
+        cur.close()
+        release_db_connection(conn)
+    except Exception as e:
+        logger.warning(f"Web session DB save skipped: {e}")
     return token
 
 def _get_web_session(token: str):
     if not token:
         return None
     sess = WEB_SESSIONS.get(token)
-    if not sess:
+    if sess:
+        if time.time() > sess["expires_at"]:
+            WEB_SESSIONS.pop(token, None)
+        else:
+            return sess
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("SELECT telegram_id, display_name, role, branch_id, expires_at FROM web_sessions WHERE token = %s;", (token,))
+        row = cur.fetchone()
+        cur.close()
+        release_db_connection(conn)
+        if not row:
+            return None
+        if time.time() > float(row[4]):
+            return None
+        sess_obj = {
+            "telegram_id": int(row[0]),
+            "name": str(row[1]),
+            "role": str(row[2]),
+            "branch_id": int(row[3]),
+            "expires_at": float(row[4]),
+        }
+        WEB_SESSIONS[token] = sess_obj
+        return sess_obj
+    except Exception:
         return None
-    if time.time() > sess["expires_at"]:
-        WEB_SESSIONS.pop(token, None)
-        return None
-    return sess
 
 def authenticate_web_user(name_input: str, pin_input: str):
     clean_name = (name_input or "").strip()
@@ -2713,14 +2869,36 @@ def web_change_own_pin(telegram_id: int, new_pin: str, branch_id: int):
         release_db_connection(conn)
 
 def _append_web_chat(key: str, sender: str, text: str):
+    t_lbl = datetime.now().strftime("%H:%M")
     if key not in WEB_CHAT_HISTORY:
         WEB_CHAT_HISTORY[key] = []
-    WEB_CHAT_HISTORY[key].append({
-        "sender": sender,
-        "text": text,
-        "time": datetime.now().strftime("%H:%M")
-    })
+    WEB_CHAT_HISTORY[key].append({"sender": sender, "text": text, "time": t_lbl})
     WEB_CHAT_HISTORY[key] = WEB_CHAT_HISTORY[key][-30:]
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("INSERT INTO web_chat_history (chat_key, sender, message_text, time_label) VALUES (%s, %s, %s, %s);", (key, sender, text, t_lbl))
+        conn.commit()
+        cur.close()
+        release_db_connection(conn)
+    except Exception:
+        pass
+
+def _get_web_chat_history(key: str) -> list:
+    if key in WEB_CHAT_HISTORY and WEB_CHAT_HISTORY[key]:
+        return WEB_CHAT_HISTORY[key]
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("SELECT sender, message_text, time_label FROM web_chat_history WHERE chat_key = %s ORDER BY id DESC LIMIT 30;", (key,))
+        rows = cur.fetchall()
+        cur.close()
+        release_db_connection(conn)
+        hist = [{"sender": r[0], "text": r[1], "time": r[2]} for r in reversed(rows)]
+        WEB_CHAT_HISTORY[key] = hist
+        return hist
+    except Exception:
+        return WEB_CHAT_HISTORY.get(key, [])
 
 def _run_web_ai_reply(uid: int, role: str, b_id: int, prompt_text: str) -> str:
     add_to_memory(uid, "WebUser", prompt_text)
@@ -2787,7 +2965,7 @@ def _run_web_ai_reply(uid: int, role: str, b_id: int, prompt_text: str) -> str:
     add_to_memory(uid, "WebAI", ans)
     return ans
 
-def build_role_dashboard_payload(session_info: dict, requested_branch: int = None) -> dict:
+def build_role_dashboard_payload(session_info: dict, requested_branch: int = None, period: str = 'all') -> dict:
     role = session_info["role"]
     default_b = int(session_info["branch_id"])
     active_b = int(requested_branch) if (role == "owner" and requested_branch) else default_b
@@ -2796,8 +2974,15 @@ def build_role_dashboard_payload(session_info: dict, requested_branch: int = Non
 
     conn = get_db_connection()
     try:
+        date_filter = ""
+        if period == "today":
+            date_filter = " AND created_at >= CURRENT_DATE "
+        elif period == "7d":
+            date_filter = " AND created_at >= NOW() - INTERVAL '7 days' "
+        elif period == "30d":
+            date_filter = " AND created_at >= NOW() - INTERVAL '30 days' "
         df_sales = pd.read_sql_query(
-            "SELECT id, product_name, qty, total_revenue, total_hpp, tax, status, created_at FROM sales_transactions WHERE branch_id = %s ORDER BY id DESC LIMIT 25;",
+            f"SELECT id, product_name, qty, total_revenue, total_hpp, tax, discount, COALESCE(payment_method, 'CASH') as payment_method, status, created_at FROM sales_transactions WHERE branch_id = %s {date_filter} ORDER BY id DESC LIMIT 50;",
             conn, params=(active_b,)
         )
         df_sales_active = df_sales[df_sales["status"] == "ACTIVE"] if not df_sales.empty else pd.DataFrame()
@@ -2885,7 +3070,7 @@ def build_role_dashboard_payload(session_info: dict, requested_branch: int = Non
             })
 
     if role == "owner":
-        modules = ["overview", "chat", "inventory", "finance", "hr_ap", "audit"]
+        modules = ["overview", "cashier", "chat", "inventory", "finance", "hr_ap", "audit"]
         kpis = [
             {"label": "Omset Aktif", "value": f"Rp {omset:,.0f}", "tone": "emerald"},
             {"label": "Laba Bersih", "value": f"Rp {net_profit:,.0f}", "tone": "amber" if net_profit >= 0 else "rose"},
@@ -2893,7 +3078,7 @@ def build_role_dashboard_payload(session_info: dict, requested_branch: int = Non
             {"label": "Stok Kritis (<=5)", "value": f"{low_stock_count} Item", "tone": "rose" if low_stock_count > 0 else "emerald"},
         ]
     elif role == "manager":
-        modules = ["overview", "chat", "inventory", "finance", "hr_ap"]
+        modules = ["overview", "cashier", "chat", "inventory", "finance", "hr_ap"]
         kpis = [
             {"label": "Omset Cabang", "value": f"Rp {omset:,.0f}", "tone": "emerald"},
             {"label": "Laba Kotor/Net", "value": f"Rp {net_profit:,.0f}", "tone": "amber"},
@@ -3143,11 +3328,22 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
           <h2 id="pageHeading" class="text-2xl font-bold text-white tracking-tight">Executive Overview</h2>
           <p id="pageSubheading" class="text-xs text-slate-400 mt-0.5">Data real-time terhubung dengan PostgreSQL & AI Agent Mexon</p>
         </div>
-        <div class="flex items-center gap-3">
-          <select id="branchSelector" onchange="loadDashboardData()" class="hidden px-3.5 py-2 rounded-xl bg-slate-900/90 border border-slate-700/80 text-xs font-medium text-white focus:outline-none focus:border-amber-400 transition"></select>
-          <button id="refreshDataBtn" onclick="loadDashboardData()" class="px-4 py-2 rounded-xl bg-slate-800/90 hover:bg-slate-700 border border-slate-700/80 text-xs font-semibold text-amber-300 transition cursor-pointer flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2.5">
+          <input id="globalSearchInput" oninput="renderActiveTab()" placeholder="Cari data tabel..." class="px-3 py-2 rounded-xl bg-slate-900/90 border border-slate-700/80 text-xs text-white placeholder-slate-500 w-36 sm:w-44 focus:outline-none focus:border-amber-400 transition" />
+          <select id="periodSelector" onchange="loadDashboardData()" class="px-3 py-2 rounded-xl bg-slate-900/90 border border-slate-700/80 text-xs font-medium text-white focus:outline-none focus:border-amber-400 transition">
+            <option value="all">Semua Periode</option>
+            <option value="today">Hari Ini</option>
+            <option value="7d">7 Hari</option>
+            <option value="30d">30 Hari</option>
+          </select>
+          <select id="branchSelector" onchange="loadDashboardData()" class="hidden px-3 py-2 rounded-xl bg-slate-900/90 border border-slate-700/80 text-xs font-medium text-white focus:outline-none focus:border-amber-400 transition"></select>
+          <button id="exportExcelBtn" onclick="downloadWebExcel()" class="hidden px-3 py-2 rounded-xl bg-emerald-950/70 hover:bg-emerald-900/80 border border-emerald-700/60 text-xs font-semibold text-emerald-300 transition cursor-pointer">Export Excel</button>
+          <label class="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900/80 border border-slate-700/70 text-[11px] text-slate-300 cursor-pointer select-none">
+            <input id="autoRefreshToggle" type="checkbox" onchange="toggleAutoRefresh()" class="accent-amber-400" /> Auto 30s
+          </label>
+          <button id="refreshDataBtn" onclick="loadDashboardData()" class="px-3.5 py-2 rounded-xl bg-slate-800/90 hover:bg-slate-700 border border-slate-700/80 text-xs font-semibold text-amber-300 transition cursor-pointer flex items-center gap-2">
             <span id="refreshSpinner" class="hidden w-3.5 h-3.5 rounded-full border-2 border-amber-300 border-t-transparent animate-spin"></span>
-            <span id="refreshBtnLabel">Refresh Data</span>
+            <span id="refreshBtnLabel">Refresh</span>
           </button>
         </div>
       </header>
@@ -3210,6 +3406,87 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
       audit: {{ label: "Audit & Forensics", title: "Audit Log, Approval & Kontrol Risiko" }},
       cashier: {{ label: "Kasir & Shift", title: "Terminal Kasir, Stok & Riwayat Shift" }}
     }};
+
+    let autoRefreshTimer = null;
+    function toggleAutoRefresh() {{
+      const chk = document.getElementById("autoRefreshToggle");
+      if (autoRefreshTimer) {{ clearInterval(autoRefreshTimer); autoRefreshTimer = null; }}
+      if (chk && chk.checked) {{
+        autoRefreshTimer = setInterval(() => {{ if (authToken) loadDashboardData(false); }}, 30000);
+      }}
+    }}
+
+    function downloadWebExcel() {{
+      const sel = document.getElementById("branchSelector");
+      const bVal = sel && sel.value ? `&branch_id=${{sel.value}}` : "";
+      window.open(`/api/web/export/excel?token=${{encodeURIComponent(authToken)}}${{bVal}}`, "_blank");
+    }}
+
+    async function submitWebPdfExport(ev, docType) {{
+      ev.preventDefault();
+      const fd = new FormData(ev.target);
+      const payload = Object.fromEntries(fd.entries());
+      payload.doc_type = docType;
+      const sel = document.getElementById("branchSelector");
+      if (sel && sel.value) payload.branch_id = Number(sel.value);
+      setDataLoadingState(true, "Membuat dokumen PDF...");
+      try {{
+        const res = await fetch("/api/web/export/pdf", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json", "X-Web-Token": authToken }},
+          body: JSON.stringify(payload)
+        }});
+        if (!res.ok) return;
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `${{docType.toUpperCase()}}_${{Date.now()}}.pdf`;
+        a.click();
+        URL.revokeObjectURL(url);
+      }} finally {{
+        setDataLoadingState(false);
+      }}
+    }}
+
+    async function submitWebPhotoAudit(ev) {{
+      ev.preventDefault();
+      const formEl = ev.target;
+      const fileInp = formEl.querySelector("input[type='file']");
+      const modeSel = formEl.querySelector("select[name='mode']");
+      if (!fileInp || !fileInp.files || !fileInp.files[0]) return;
+      const reader = new FileReader();
+      reader.onload = async () => {{
+        setDataLoadingState(true, "AI Vision sedang menganalisis foto...");
+        try {{
+          const sel = document.getElementById("branchSelector");
+          const payload = {{ image_base64: reader.result, mode: modeSel ? modeSel.value : "OCR_EXPENSE" }};
+          if (sel && sel.value) payload.branch_id = Number(sel.value);
+          const res = await fetch("/api/web/upload-photo", {{
+            method: "POST",
+            headers: {{ "Content-Type": "application/json", "X-Web-Token": authToken }},
+            body: JSON.stringify(payload)
+          }});
+          const json = await res.json();
+          await loadDashboardData();
+          const banner = document.getElementById("webActionBanner");
+          if (banner) {{
+            banner.textContent = json.message || json.detail || "Selesai.";
+            banner.className = "p-3.5 rounded-xl text-xs whitespace-pre-line " + (res.ok ? "bg-emerald-500/15 border border-emerald-500/40 text-emerald-200" : "bg-rose-500/15 border border-rose-500/40 text-rose-200");
+            banner.classList.remove("hidden");
+          }}
+        }} finally {{
+          setDataLoadingState(false);
+        }}
+      }};
+      reader.readAsDataURL(fileInp.files[0]);
+    }}
+
+    function filterBySearch(list, keys) {{
+      const q = (document.getElementById("globalSearchInput")?.value || "").trim().toLowerCase();
+      if (!q) return list || [];
+      return (list || []).filter(item => keys.some(k => String(item?.[k] ?? "").toLowerCase().includes(q)));
+    }}
 
     function fmtRp(num) {{
       return "Rp " + Number(num || 0).toLocaleString("id-ID", {{ maximumFractionDigits: 0 }});
@@ -3358,8 +3635,12 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
 
       try {{
         const sel = document.getElementById("branchSelector");
-        const bParam = sel && sel.value ? `?branch_id=${{sel.value}}` : "";
-        const res = await fetch(`/api/web/dashboard${{bParam}}`, {{
+        const pSel = document.getElementById("periodSelector");
+        const qs = new URLSearchParams();
+        if (sel && sel.value) qs.set("branch_id", sel.value);
+        if (pSel && pSel.value) qs.set("period", pSel.value);
+        const qStr = qs.toString() ? `?${{qs.toString()}}` : "";
+        const res = await fetch(`/api/web/dashboard${{qStr}}`, {{
           headers: {{ "X-Web-Token": authToken }}
         }});
         if (res.status === 401) {{
@@ -3380,6 +3661,8 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         document.getElementById("sideRoleBadge").textContent = dashData.user.role.toUpperCase();
         document.getElementById("sideBranchLabel").textContent = `${{dashData.user.branch_name}} (ID: ${{dashData.user.branch_id}})`;
 
+        const expBtn = document.getElementById("exportExcelBtn");
+        if (expBtn) expBtn.classList.toggle("hidden", !["owner", "manager"].includes(dashData.user.role));
         if (dashData.user.role === "owner" && dashData.branches.length > 0) {{
           sel.classList.remove("hidden");
           sel.innerHTML = dashData.branches.map(b => `<option value="${{b.id}}" ${{b.id === dashData.user.branch_id ? "selected" : ""}}>${{escapeHtml(b.name)}}</option>`).join("");
@@ -3473,7 +3756,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
       const box = document.getElementById("tabContent");
 
       if (currentTab === "overview") {{
-        const salesRows = (dashData.sales || []).slice(0, 8).map(s => `
+        const salesRows = filterBySearch(dashData.sales, ["product_name", "status", "payment_method"]).slice(0, 15).map(s => `
           <tr class="hover:bg-slate-800/35 transition">
             <td class="py-2.5 px-4 font-medium text-white">${{escapeHtml(s.product_name)}}</td>
             <td class="py-2.5 px-4 text-slate-300">${{escapeHtml(s.qty)}} pcs</td>
@@ -3528,7 +3811,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         `;
         loadWebChatHistory();
       }} else if (currentTab === "inventory") {{
-        const prodRows = (dashData.products || []).map(p => `
+        const prodRows = filterBySearch(dashData.products, ["product_name"]).map(p => `
           <tr class="hover:bg-slate-800/35 transition">
             <td class="py-2.5 px-4 font-medium text-white">${{escapeHtml(p.product_name)}}</td>
             <td class="py-2.5 px-4 text-slate-300">${{fmtRp(p.hpp)}}</td>
@@ -3603,6 +3886,15 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
               <button type="submit" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 text-xs font-bold cursor-pointer">Simpan Resep BOM</button>
             </form>
           </div>
+          <form onsubmit="requestConfirmAction(event, 'edit_product', 'Konfirmasi Edit Harga/HPP', 'Harga jual dan HPP produk ini akan diperbarui. Lanjutkan?')" class="glass-card rounded-2xl p-5 space-y-3">
+            <h3 class="text-sm font-bold text-white">Edit Harga Jual & HPP Produk</h3>
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <input name="product_name" required placeholder="Nama produk" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              <input name="hpp" type="number" required placeholder="HPP Baru (Rp)" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              <input name="price" type="number" required placeholder="Harga Jual Baru (Rp)" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+            </div>
+            <button type="submit" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 text-xs font-bold cursor-pointer">Update Harga</button>
+          </form>
           <div class="glass-card rounded-2xl p-6">
             <h3 class="text-sm font-bold text-white mb-4">Stok Produk Jadi</h3>
             ${{tableHtml(["Produk", "HPP", "Harga Jual", "Stok"], prodRows)}}
@@ -3659,6 +3951,24 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
               <button type="submit" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Simpan Piutang</button>
             </form>
           </div>
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <form onsubmit="requestConfirmAction(event, 'pay_credit', 'Konfirmasi Pembayaran Piutang', 'Catat pembayaran cicilan/pelunasan piutang pelanggan ini?')" class="glass-card rounded-2xl p-5 space-y-3">
+              <h3 class="text-sm font-bold text-white">Bayar Cicilan Piutang B2B</h3>
+              <div class="grid grid-cols-2 gap-2">
+                <input name="customer_name" required placeholder="Nama pelanggan" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                <input name="amount" type="number" required placeholder="Nominal bayar (Rp)" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              </div>
+              <button type="submit" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 text-xs font-bold cursor-pointer">Catat Pembayaran</button>
+            </form>
+            <form onsubmit="submitWebPdfExport(event, 'invoice')" class="glass-card rounded-2xl p-5 space-y-3">
+              <h3 class="text-sm font-bold text-white">Cetak PDF Invoice B2B</h3>
+              <div class="grid grid-cols-2 gap-2">
+                <input name="customer" required placeholder="Nama pelanggan B2B" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                <input name="amount" type="number" required placeholder="Nominal (Rp)" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              </div>
+              <button type="submit" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Unduh PDF Invoice</button>
+            </form>
+          </div>
           <div class="glass-card rounded-2xl p-6">
             <h3 class="text-sm font-bold text-white mb-4">Buku Piutang Pelanggan (Accounts Receivable)</h3>
             ${{tableHtml(["Pelanggan", "Total Piutang", "Sisa Tagihan", "Jatuh Tempo", "Status"], credRows)}}
@@ -3711,6 +4021,29 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
               <button type="submit" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Catat Hutang</button>
             </form>
           </div>
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <form onsubmit="requestConfirmAction(event, 'hr_record', 'Konfirmasi Catatan HR', 'Simpan catatan kasbon/lembur/absen untuk karyawan ini?')" class="glass-card rounded-2xl p-5 space-y-3">
+              <h3 class="text-sm font-bold text-white">Catat Kasbon / Lembur / Absen Karyawan</h3>
+              <div class="grid grid-cols-3 gap-2">
+                <select name="record_type" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white">
+                  <option value="KASBON">Kasbon (Rp)</option>
+                  <option value="LEMBUR">Lembur (Jam)</option>
+                  <option value="ABSEN">Absen (Hari)</option>
+                </select>
+                <input name="employee_ref" required placeholder="Nama / ID" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                <input name="value" type="number" required placeholder="Angka" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              </div>
+              <button type="submit" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 text-xs font-bold cursor-pointer">Simpan Catatan HR</button>
+            </form>
+            <form onsubmit="requestConfirmAction(event, 'pay_payable', 'Konfirmasi Bayar Hutang', 'Catat pembayaran cicilan hutang ke supplier ini?')" class="glass-card rounded-2xl p-5 space-y-3">
+              <h3 class="text-sm font-bold text-white">Bayar Cicilan Hutang Supplier</h3>
+              <div class="grid grid-cols-2 gap-2">
+                <input name="supplier_name" required placeholder="Nama supplier" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                <input name="amount" type="number" required placeholder="Nominal bayar (Rp)" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              </div>
+              <button type="submit" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 text-xs font-bold cursor-pointer">Catat Pembayaran Hutang</button>
+            </form>
+          </div>
           <div class="glass-card rounded-2xl p-6">
             <h3 class="text-sm font-bold text-white mb-4">Rekap Gaji, Lembur & Kasbon Karyawan</h3>
             ${{tableHtml(["Karyawan", "Jabatan", "Gaji Pokok", "Lembur", "Kasbon", "Take-Home Pay"], payRows)}}
@@ -3749,6 +4082,35 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
 
         box.innerHTML = `
           <div id="webActionBanner" class="hidden p-3.5 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-xs text-emerald-200 whitespace-pre-line"></div>
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <form onsubmit="requestConfirmAction(event, 'set_role_web', 'Konfirmasi Kelola User', 'Daftarkan atau perbarui role akun user ini?')" class="glass-card rounded-2xl p-5 space-y-3">
+              <h3 class="text-sm font-bold text-white">Tambah / Ubah Role User (RBAC)</h3>
+              <div class="grid grid-cols-2 gap-2">
+                <input name="target_id" type="number" required placeholder="Telegram ID" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                <input name="display_name" placeholder="Nama / Username" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              </div>
+              <div class="grid grid-cols-2 gap-2">
+                <select name="new_role" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white">
+                  <option value="cashier">Cashier</option>
+                  <option value="staff_gudang">Staff Gudang</option>
+                  <option value="manager">Manager</option>
+                  <option value="owner">Owner</option>
+                </select>
+                <input name="target_branch" type="number" value="1" required placeholder="ID Cabang" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              </div>
+              <button type="submit" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Simpan Role User</button>
+            </form>
+            <div class="space-y-4">
+              <form onsubmit="requestConfirmAction(event, 'add_branch_web', 'Konfirmasi Cabang Baru', 'Tambahkan cabang operasional baru ke sistem?')" class="glass-card rounded-2xl p-4 flex gap-2 items-center">
+                <input name="branch_name" required placeholder="Nama Cabang Baru (mis. Cabang Palembang)" class="flex-1 px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                <button type="submit" class="px-3.5 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Tambah Cabang</button>
+              </form>
+              <form onsubmit="requestConfirmAction(event, 'set_brand_web', 'Konfirmasi White-Label', 'Ubah nama brand di seluruh web, Telegram, dan PDF?')" class="glass-card rounded-2xl p-4 flex gap-2 items-center">
+                <input name="brand_name" required placeholder="Nama Brand White-Label Baru" class="flex-1 px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                <button type="submit" class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 text-xs font-bold cursor-pointer">Set Brand</button>
+              </form>
+            </div>
+          </div>
           <div class="glass-card rounded-2xl p-6">
             <h3 class="text-sm font-bold text-white mb-4">Daftar Akun Aktif (Owner)</h3>
             ${{tableHtml(["Nama", "ID", "Role", "Cabang", "Status"], userRows)}}
@@ -3783,14 +4145,69 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
 
         box.innerHTML = `
           <div id="webActionBanner" class="hidden p-3.5 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-xs text-emerald-200 whitespace-pre-line"></div>
-          <form onsubmit="requestConfirmAction(event, 'add_expense', 'Konfirmasi Pengeluaran Kasir', 'Catat pengeluaran operasional shift ini ke sistem?')" class="glass-card rounded-2xl p-5 space-y-3">
-            <h3 class="text-sm font-bold text-white">Catat Pengeluaran Kasir</h3>
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              <input name="description" required placeholder="Keterangan pengeluaran" class="sm:col-span-2 px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
-              <input name="amount" type="number" required placeholder="Nominal (Rp)" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
-            </div>
-            <button type="submit" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Simpan Pengeluaran</button>
-          </form>
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <form onsubmit="requestConfirmAction(event, 'pos_checkout', 'Konfirmasi POS Checkout', 'Transaksi penjualan akan diproses, stok & bahan baku BOM otomatis terpotong. Lanjutkan?')" class="glass-card rounded-2xl p-5 space-y-3">
+              <h3 class="text-sm font-bold text-white">Terminal POS Kasir (Web Checkout)</h3>
+              <div class="grid grid-cols-2 gap-2">
+                <select name="product_name" required class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white">
+                  ${{(dashData.products || []).map(p => `<option value="${{escapeHtml(p.product_name)}}">${{escapeHtml(p.product_name)}} (Stok: ${{p.stok}})</option>`).join("") || '<option value="">Belum ada produk</option>'}}
+                </select>
+                <input name="qty" type="number" min="1" value="1" required placeholder="Qty" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              </div>
+              <div class="grid grid-cols-3 gap-2">
+                <select name="payment_method" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white">
+                  <option value="CASH">Tunai (CASH)</option>
+                  <option value="QRIS">QRIS</option>
+                  <option value="TRANSFER">Transfer</option>
+                </select>
+                <input name="discount" type="number" min="0" value="0" placeholder="Diskon (Rp)" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                <label class="flex items-center gap-1.5 px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-[11px] text-slate-300">
+                  <input name="use_tax" type="checkbox" class="accent-amber-400" /> PPN 11%
+                </label>
+              </div>
+              <button type="submit" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Proses Transaksi POS</button>
+            </form>
+
+            <form onsubmit="requestConfirmAction(event, 'shift_manage', 'Konfirmasi Shift Kasir', 'Proses Buka/Tutup Shift kasir dengan nominal kas dan PIN ini?')" class="glass-card rounded-2xl p-5 space-y-3">
+              <h3 class="text-sm font-bold text-white">Buka / Tutup Shift Kasir</h3>
+              <div class="grid grid-cols-3 gap-2">
+                <select name="shift_action" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white">
+                  <option value="OPEN">Buka Shift</option>
+                  <option value="CLOSE">Tutup Shift</option>
+                </select>
+                <input name="cash" type="number" min="0" required placeholder="Kas Awal / Fisik (Rp)" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                <input name="pin" type="password" inputmode="numeric" required placeholder="PIN Shift" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              </div>
+              <button type="submit" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 text-xs font-bold cursor-pointer">Eksekusi Shift</button>
+            </form>
+          </div>
+          <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            <form onsubmit="requestConfirmAction(event, 'add_expense', 'Konfirmasi Pengeluaran Kasir', 'Catat pengeluaran operasional shift ini ke sistem?')" class="glass-card rounded-2xl p-5 space-y-3">
+              <h3 class="text-sm font-bold text-white">Catat Pengeluaran Kasir</h3>
+              <input name="description" required placeholder="Keterangan pengeluaran" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              <input name="amount" type="number" required placeholder="Nominal (Rp)" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              <button type="submit" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Simpan Pengeluaran</button>
+            </form>
+            <form onsubmit="requestConfirmAction(event, 'process_return', 'Konfirmasi Retur', 'Proses retur barang dan kembalikan stok ke inventaris?')" class="glass-card rounded-2xl p-5 space-y-3">
+              <h3 class="text-sm font-bold text-white">Proses Retur Penjualan</h3>
+              <div class="grid grid-cols-2 gap-2">
+                <input name="sale_id" type="number" required placeholder="ID Transaksi" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                <input name="qty_to_return" type="number" min="1" value="1" required placeholder="Qty Retur" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              </div>
+              <input name="reason" placeholder="Alasan retur" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+              <button type="submit" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 text-xs font-bold cursor-pointer">Proses Retur</button>
+            </form>
+            <form onsubmit="submitWebPhotoAudit(event)" class="glass-card rounded-2xl p-5 space-y-3">
+              <h3 class="text-sm font-bold text-white">Upload Foto (OCR Nota / Visual Audit AI)</h3>
+              <select name="mode" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white">
+                <option value="OCR_EXPENSE">Scan OCR Nota Pengeluaran</option>
+                <option value="CASH_DRAWER">Visual Audit Laci Kasir</option>
+                <option value="WAREHOUSE_SHELF">Visual Audit Rak Gudang</option>
+              </select>
+              <input type="file" accept="image/*" required class="w-full text-xs text-slate-300" />
+              <button type="submit" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Analisis Foto AI</button>
+            </form>
+          </div>
           <div class="glass-card rounded-2xl p-6">
             <h3 class="text-sm font-bold text-white mb-4">Rekonsiliasi & Riwayat Shift Kasir</h3>
             ${{tableHtml(["Shift", "Status", "Kas Awal", "Kas Akhir", "Selisih"], shiftRows)}}
@@ -4110,11 +4527,11 @@ async def web_login_endpoint(request: Request):
     return {"token": token, "user": user_info}
 
 @app_api.get("/api/web/dashboard")
-async def web_dashboard_data(branch_id: int = None, x_web_token: str = Header(None)):
+async def web_dashboard_data(branch_id: int = None, period: str = "all", x_web_token: str = Header(None)):
     sess = _get_web_session(x_web_token or "")
     if not sess:
         raise HTTPException(status_code=401, detail="Sesi login berakhir atau tidak valid.")
-    payload = await asyncio.to_thread(build_role_dashboard_payload, sess, branch_id)
+    payload = await asyncio.to_thread(build_role_dashboard_payload, sess, branch_id, period)
     return JSONResponse(content=payload)
 
 @app_api.post("/api/web/change-pin")
@@ -4150,7 +4567,7 @@ async def web_chat_endpoint(request: Request, x_web_token: str = Header(None)):
     except Exception as e:
         ai_reply = f"❌ Gagal memproses chat AI: {e}"
     _append_web_chat(chat_key, "ai", ai_reply)
-    return {"status": "ok", "reply": ai_reply, "history": WEB_CHAT_HISTORY.get(chat_key, [])}
+    return {"status": "ok", "reply": ai_reply, "history": await asyncio.to_thread(_get_web_chat_history, chat_key)}
 
 @app_api.get("/api/web/chat/history")
 async def web_chat_history_endpoint(branch_id: int = None, x_web_token: str = Header(None)):
@@ -4159,7 +4576,7 @@ async def web_chat_history_endpoint(branch_id: int = None, x_web_token: str = He
         raise HTTPException(status_code=401, detail="Sesi login berakhir atau tidak valid.")
     uid = int(sess["telegram_id"])
     b_id = int(branch_id) if (sess["role"] == "owner" and branch_id) else int(sess["branch_id"])
-    return {"history": WEB_CHAT_HISTORY.get(f"{uid}:{b_id}", [])}
+    return {"history": await asyncio.to_thread(_get_web_chat_history, f"{uid}:{b_id}")}
 
 @app_api.post("/api/web/action")
 async def web_execute_action(request: Request, x_web_token: str = Header(None)):
@@ -4284,7 +4701,168 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None)):
                 cur.close()
                 release_db_connection(conn)
 
+    if act == "pos_checkout":
+        if role not in ("owner", "manager", "cashier"):
+            raise HTTPException(status_code=403, detail="Akses POS khusus Owner/Manager/Kasir.")
+        res = await asyncio.to_thread(
+            db_direct_pos_checkout, uid, b_id,
+            str(body.get("product_name") or "").strip(),
+            int(body.get("qty") or 1),
+            str(body.get("payment_method") or "CASH").strip().upper(),
+            float(body.get("discount") or 0),
+            str(body.get("use_tax") or "").lower() in ("true", "1", "on", "yes")
+        )
+        return {"status": "ok", "message": res}
+
+    if act == "shift_manage":
+        if role not in ("owner", "manager", "cashier"):
+            raise HTTPException(status_code=403, detail="Akses shift tidak diizinkan.")
+        pin_in = str(body.get("pin") or "").strip()
+        if uid > 0 and not await asyncio.to_thread(verify_user_shift_pin, uid, pin_in):
+            raise HTTPException(status_code=400, detail="PIN Shift salah.")
+        res = await asyncio.to_thread(
+            db_manage_shift_advanced, uid, b_id,
+            str(body.get("shift_action") or "OPEN").strip().upper(),
+            float(body.get("cash") or 0)
+        )
+        return {"status": "ok", "message": res}
+
+    if act == "process_return":
+        if role not in ("owner", "manager", "cashier"):
+            raise HTTPException(status_code=403, detail="Akses retur tidak diizinkan.")
+        res = await asyncio.to_thread(
+            db_process_return, uid, b_id,
+            int(body.get("sale_id") or 0),
+            int(body.get("qty_to_return") or 1),
+            str(body.get("reason") or "Retur via Web").strip()
+        )
+        return {"status": "ok", "message": res}
+
+    if act == "edit_product":
+        if role not in ("owner", "manager", "staff_gudang"):
+            raise HTTPException(status_code=403, detail="Akses edit harga khusus Owner/Manager/Staff Gudang.")
+        res = await asyncio.to_thread(
+            db_update_product_pricing, uid, b_id,
+            str(body.get("product_name") or "").strip(),
+            float(body.get("price") or 0),
+            float(body.get("hpp") or 0)
+        )
+        return {"status": "ok", "message": res}
+
+    if act == "pay_credit":
+        if role not in ("owner", "manager"):
+            raise HTTPException(status_code=403, detail="Akses bayar piutang khusus Owner/Manager.")
+        res = await asyncio.to_thread(
+            db_manage_credit_ledger, "PAY", b_id,
+            str(body.get("customer_name") or "").strip(),
+            float(body.get("amount") or 0)
+        )
+        return {"status": "ok", "message": res}
+
+    if act == "pay_payable":
+        if role not in ("owner", "manager"):
+            raise HTTPException(status_code=403, detail="Akses bayar hutang khusus Owner/Manager.")
+        res = await asyncio.to_thread(
+            db_manage_supplier_payable, "PAY", b_id,
+            str(body.get("supplier_name") or "").strip(),
+            float(body.get("amount") or 0)
+        )
+        return {"status": "ok", "message": res}
+
+    if act == "hr_record":
+        if role not in ("owner", "manager"):
+            raise HTTPException(status_code=403, detail="Akses HR khusus Owner/Manager.")
+        rtype = str(body.get("record_type") or "KASBON").strip().upper()
+        emp_ref = str(body.get("employee_ref") or "").strip()
+        val_num = str(body.get("value") or "0").strip()
+        note_txt = str(body.get("notes") or rtype).strip()
+        res = await asyncio.to_thread(db_hr_manage, rtype, b_id, f"{emp_ref} {val_num} {note_txt}", uid)
+        return {"status": "ok", "message": res}
+
+    if act == "set_role_web":
+        if role != "owner":
+            raise HTTPException(status_code=403, detail="Khusus Owner.")
+        res = await asyncio.to_thread(
+            db_set_user_role_branch, uid,
+            int(body.get("target_id") or 0),
+            str(body.get("new_role") or "cashier").strip().lower(),
+            int(body.get("target_branch") or 1),
+            str(body.get("display_name") or "").strip() or None
+        )
+        return {"status": "ok", "message": res}
+
+    if act == "reset_pin_web":
+        if role != "owner":
+            raise HTTPException(status_code=403, detail="Khusus Owner.")
+        res = await asyncio.to_thread(
+            db_reset_pin_for_user_or_role, uid,
+            str(body.get("target_spec") or "").strip(),
+            str(body.get("new_pin") or "0000").strip(),
+            b_id
+        )
+        return {"status": "ok", "message": res}
+
+    if act == "set_brand_web":
+        if role != "owner":
+            raise HTTPException(status_code=403, detail="Khusus Owner.")
+        res = await asyncio.to_thread(db_set_brand_name, uid, str(body.get("brand_name") or "").strip(), b_id)
+        return {"status": "ok", "message": res}
+
+    if act == "add_branch_web":
+        if role != "owner":
+            raise HTTPException(status_code=403, detail="Khusus Owner.")
+        res = await asyncio.to_thread(db_add_branch, uid, str(body.get("branch_name") or "").strip())
+        return {"status": "ok", "message": res}
+
     raise HTTPException(status_code=400, detail="Aksi tidak dikenali.")
+
+@app_api.get("/api/web/export/excel")
+async def web_export_excel_endpoint(branch_id: int = None, token: str = None, x_web_token: str = Header(None)):
+    sess = _get_web_session(x_web_token or token or "")
+    if not sess or sess["role"] not in ("owner", "manager"):
+        raise HTTPException(status_code=403, detail="Akses export Excel khusus Owner/Manager.")
+    b_id = int(branch_id) if (sess["role"] == "owner" and branch_id) else int(sess["branch_id"])
+    path = await asyncio.to_thread(db_export_excel, b_id)
+    return FileResponse(path, filename=os.path.basename(path), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", background=BackgroundTask(lambda p=path: os.path.exists(p) and os.remove(p)))
+
+@app_api.post("/api/web/export/pdf")
+async def web_export_pdf_endpoint(request: Request, x_web_token: str = Header(None)):
+    sess = _get_web_session(x_web_token or "")
+    if not sess or sess["role"] not in ("owner", "manager", "staff_gudang"):
+        raise HTTPException(status_code=403, detail="Akses export PDF tidak diizinkan.")
+    body = await request.json()
+    doc_type = str(body.get("doc_type") or "invoice").lower()
+    b_id = int(body.get("branch_id") or sess["branch_id"]) if sess["role"] == "owner" else int(sess["branch_id"])
+    if doc_type == "po":
+        path = await asyncio.to_thread(generate_po_pdf, str(body.get("supplier") or "Supplier"), str(body.get("product") or "Produk"), int(body.get("qty") or 1), float(body.get("amount") or 0), b_id)
+    else:
+        path = await asyncio.to_thread(generate_invoice_pdf, str(body.get("customer") or "Pelanggan B2B"), float(body.get("amount") or 0), b_id)
+    return FileResponse(path, filename=os.path.basename(path), media_type="application/pdf", background=BackgroundTask(lambda p=path: os.path.exists(p) and os.remove(p)))
+
+@app_api.post("/api/web/upload-photo")
+async def web_upload_photo_endpoint(request: Request, x_web_token: str = Header(None)):
+    sess = _get_web_session(x_web_token or "")
+    if not sess:
+        raise HTTPException(status_code=401, detail="Sesi login berakhir atau tidak valid.")
+    body = await request.json()
+    b64_data = str(body.get("image_base64") or "")
+    mode = str(body.get("mode") or "OCR_EXPENSE").upper()
+    if "," in b64_data:
+        b64_data = b64_data.split(",", 1)[1]
+    if not b64_data:
+        raise HTTPException(status_code=400, detail="File foto belum dipilih.")
+    photo_bytes = base64.b64decode(b64_data)
+    uid = int(sess["telegram_id"])
+    b_id = int(body.get("branch_id") or sess["branch_id"]) if sess["role"] == "owner" else int(sess["branch_id"])
+    if mode in ("CASH_DRAWER", "WAREHOUSE_SHELF"):
+        msg = await asyncio.to_thread(process_visual_audit, uid, b_id, mode, photo_bytes)
+        return {"status": "ok", "message": msg}
+    prompt = 'Analisis gambar nota ini. Balas HANYA JSON valid: {"invoice_no": "nomor", "description": "nama toko", "amount": angka_total, "items": [{"name": "nama barang", "qty": 1, "unit_price": 10000}]}'
+    res = await asyncio.to_thread(call_gemini_ai, prompt, "gemini-3.5-flash-lite", photo_bytes)
+    match = re.search(r'```(?:json)?(.*?)```', res.text, re.DOTALL)
+    data = json.loads(match.group(1).strip() if match else res.text.strip())
+    msg = await asyncio.to_thread(db_process_ocr_expense, uid, b_id, str(data.get("invoice_no", "-")), data.get("description", "Nota Web"), float(data.get("amount", 0)), data.get("items", []))
+    return {"status": "ok", "message": msg}
 
 @app_api.post("/telegram-webhook")
 async def telegram_webhook_endpoint(request: Request, x_telegram_bot_api_secret_token: str = Header(None)):
@@ -4758,6 +5336,12 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
             return await update.message.reply_text("⛔ Khusus Owner.")
         return await update.message.reply_text(db_get_audit_and_approvals(branch_id)[:4000], parse_mode="Markdown")
 
+    if user_text.startswith("tambah cabang"):
+        if role != 'owner':
+            return await update.message.reply_text("⛔ Hanya Owner yang dapat menambah cabang baru.")
+        new_b_name = full_text[len("tambah cabang"):].strip()
+        return await update.message.reply_text(db_add_branch(user_id, new_b_name)[:4000], parse_mode="Markdown")
+
     if user_text.startswith("set brand"):
         if role != 'owner':
             return await update.message.reply_text("⛔ Hanya Owner yang dapat mengubah nama brand White-Label.")
@@ -5044,7 +5628,12 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     if "checkout" in user_text or "bayar keranjang" in user_text:
-        await update.message.reply_text(cart_checkout(user_id, branch_id, use_tax=("pajak" in user_text or "ppn" in user_text))[:4000], parse_mode="Markdown")
+        pm_tg = "TRANSFER" if "transfer" in user_text else "CASH"
+        disc_tg = 0.0
+        m_disc = re.search(r'diskon\s+(\d+(?:[.,]\d+)?)', user_text)
+        if m_disc:
+            disc_tg = float(m_disc.group(1).replace('.', '').replace(',', ''))
+        await update.message.reply_text(cart_checkout(user_id, branch_id, use_tax=("pajak" in user_text or "ppn" in user_text), payment_method=pm_tg, discount=disc_tg)[:4000], parse_mode="Markdown")
         return
 
     if "pembelian" in user_text or "supplier" in user_text:
