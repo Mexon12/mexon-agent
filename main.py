@@ -439,142 +439,7 @@ def db_bulk_import_products(admin_id: int, branch_id: int, raw_lines: str) -> st
         cur.close()
         release_db_connection(conn)
 
-def _format_receipt_timestamp(raw_ts) -> str:
-    s = str(raw_ts or "").strip()
-    if not s:
-        return datetime.now().strftime("%d %b %Y, %H:%M:%S WIB")
-    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
-        try:
-            dt = datetime.strptime(s[:26], fmt)
-            return dt.strftime("%d %b %Y, %H:%M:%S WIB")
-        except Exception:
-            pass
-    return s[:19]
 
-
-def generate_receipt_pdf(sale_id: int, branch_id: int) -> str:
-    brand = safe_pdf_text(get_brand_name())
-    b_name = safe_pdf_text(BRANCH_CACHE.get(branch_id, f"Cabang {branch_id}"))
-    conn = get_db_connection()
-    cur = conn.cursor()
-    try:
-        if sale_id > 0:
-            cur.execute("""
-                SELECT id, product_name, qty, total_revenue, discount, tax, COALESCE(payment_method, 'CASH'), created_at
-                FROM sales_transactions WHERE id = %s AND branch_id = %s;
-            """, (sale_id, branch_id))
-        else:
-            cur.execute("""
-                SELECT id, product_name, qty, total_revenue, discount, tax, COALESCE(payment_method, 'CASH'), created_at
-                FROM sales_transactions WHERE branch_id = %s ORDER BY id DESC LIMIT 1;
-            """, (branch_id,))
-        row = cur.fetchone()
-    finally:
-        cur.close()
-        release_db_connection(conn)
-
-    if not row:
-        raise ValueError("Transaksi tidak ditemukan untuk dicetak struknya.")
-    sid, pname, qty, rev, disc, tax_amt, pm, created_at = row
-    qty_int = max(int(qty or 0), 1)
-    rev_flt = float(rev or 0.0)
-    disc_flt = float(disc or 0.0)
-    tax_flt = float(tax_amt or 0.0)
-    unit_price = rev_flt / qty_int
-    tgl_formatted = _format_receipt_timestamp(created_at)
-
-    pdf = MexonExecutivePDF("STRUK PEMBAYARAN", f"TRX-{sid}", brand, b_name)
-    pdf.alias_nb_pages()
-    pdf.add_page()
-
-    # Kartu Informasi Transaksi (lebar total 186mm: x=12..198)
-    box_top = pdf.get_y()
-    pdf.set_fill_color(248, 250, 252)
-    pdf.set_draw_color(203, 213, 225)
-    pdf.set_line_width(0.35)
-    pdf.rect(12, box_top, 186, 26, "DF")
-
-    pdf.set_font("Helvetica", "B", 9)
-    pdf.set_text_color(71, 85, 105)
-    pdf.set_xy(16, box_top + 3.5)
-    pdf.cell(34, 6, "No. Transaksi", new_x="RIGHT", new_y="TOP")
-    pdf.set_font("Helvetica", "B", 9.5)
-    pdf.set_text_color(15, 23, 42)
-    pdf.cell(56, 6, f": TRX-{sid}", new_x="RIGHT", new_y="TOP")
-
-    pdf.set_font("Helvetica", "B", 9)
-    pdf.set_text_color(71, 85, 105)
-    pdf.cell(34, 6, "Metode Bayar", new_x="RIGHT", new_y="TOP")
-    pdf.set_font("Helvetica", "B", 9.5)
-    pdf.set_text_color(15, 118, 110)
-    pdf.cell(58, 6, f": {safe_pdf_text(str(pm))}", new_x="LMARGIN", new_y="NEXT")
-
-    pdf.set_font("Helvetica", "", 9)
-    pdf.set_text_color(71, 85, 105)
-    pdf.set_xy(16, box_top + 11.5)
-    pdf.cell(34, 6, "Waktu Cetak", new_x="RIGHT", new_y="TOP")
-    pdf.set_text_color(30, 41, 59)
-    pdf.cell(148, 6, f": {safe_pdf_text(tgl_formatted)}", new_x="LMARGIN", new_y="NEXT")
-
-    pdf.set_font("Helvetica", "", 8.5)
-    pdf.set_text_color(100, 116, 139)
-    pdf.set_xy(16, box_top + 18.5)
-    pdf.cell(180, 5.5, f"Kasir / Outlet: {b_name}", new_x="LMARGIN", new_y="NEXT")
-
-    pdf.set_y(box_top + 33)
-
-    # Header tabel item (total lebar 186mm: 86 + 24 + 38 + 38 = 186)
-    pdf.set_fill_color(15, 23, 42)
-    pdf.set_text_color(255, 255, 255)
-    pdf.set_font("Helvetica", "B", 9.5)
-    pdf.set_x(12)
-    pdf.cell(86, 9, "  Item / Produk", fill=True, align="L", new_x="RIGHT", new_y="TOP")
-    pdf.cell(24, 9, "Qty", fill=True, align="C", new_x="RIGHT", new_y="TOP")
-    pdf.cell(38, 9, "Harga Satuan", fill=True, align="R", new_x="RIGHT", new_y="TOP")
-    pdf.cell(38, 9, "Subtotal  ", fill=True, align="R", new_x="LMARGIN", new_y="NEXT")
-
-    # Baris item
-    pdf.set_fill_color(248, 250, 252)
-    pdf.set_text_color(30, 41, 59)
-    pdf.set_font("Helvetica", "", 9.5)
-    pdf.set_x(12)
-    pdf.cell(86, 10, f"  {safe_pdf_text(str(pname))}", border="B", fill=True, align="L", new_x="RIGHT", new_y="TOP")
-    pdf.cell(24, 10, f"{qty_int} pcs", border="B", fill=True, align="C", new_x="RIGHT", new_y="TOP")
-    pdf.cell(38, 10, f"Rp {unit_price:,.0f}", border="B", fill=True, align="R", new_x="RIGHT", new_y="TOP")
-    pdf.cell(38, 10, f"Rp {rev_flt:,.0f}  ", border="B", fill=True, align="R", new_x="LMARGIN", new_y="NEXT")
-
-    pdf.ln(6)
-
-    # Blok ringkasan biaya rata kanan (lebar 96mm: x=102..198)
-    pdf.set_font("Helvetica", "", 9)
-    pdf.set_text_color(71, 85, 105)
-    pdf.set_x(102)
-    pdf.cell(52, 7, "Diskon", border="B", align="L", new_x="RIGHT", new_y="TOP")
-    pdf.cell(44, 7, f"Rp {disc_flt:,.0f}", border="B", align="R", new_x="LMARGIN", new_y="NEXT")
-
-    pdf.set_x(102)
-    pdf.cell(52, 7, "PPN (11%)", border="B", align="L", new_x="RIGHT", new_y="TOP")
-    pdf.cell(44, 7, f"Rp {tax_flt:,.0f}", border="B", align="R", new_x="LMARGIN", new_y="NEXT")
-
-    pdf.ln(2)
-    pdf.set_x(102)
-    pdf.set_fill_color(254, 243, 199)
-    pdf.set_draw_color(217, 119, 6)
-    pdf.set_line_width(0.5)
-    pdf.set_font("Helvetica", "B", 10.5)
-    pdf.set_text_color(146, 64, 14)
-    pdf.cell(52, 10.5, "  TOTAL BAYAR", border=1, fill=True, align="L", new_x="RIGHT", new_y="TOP")
-    pdf.cell(44, 10.5, f"Rp {rev_flt:,.0f}  ", border=1, fill=True, align="R", new_x="LMARGIN", new_y="NEXT")
-
-    pdf.ln(10)
-    pdf.set_x(12)
-    pdf.set_font("Helvetica", "I", 8.5)
-    pdf.set_text_color(100, 116, 139)
-    pdf.cell(186, 6, "Terima kasih atas transaksi Anda. Simpan struk resmi ini sebagai bukti pembayaran yang sah.", align="C", new_x="LMARGIN", new_y="NEXT")
-
-    fname = make_temp_path(f"Struk_TRX_{sid}_{int(time.time())}.pdf")
-    pdf.output(fname)
-    return fname
 
 # Secret token untuk verifikasi Webhook Telegram
 _raw_secret = os.getenv("WEBHOOK_SECRET") or ERP_API_KEY or "mexon_secret_token"
@@ -1836,15 +1701,28 @@ def ask_ai_text_to_sql(user_query: str, branch_id: int, role: str = "owner"):
         return f"❌ Gagal menganalisis data SQL: {e}"
 
 # --- 8D. PDF GENERATOR (PO & INVOICE B2B - EXECUTIVE WHITE-LABEL DESIGN) ---
+def _format_receipt_timestamp(raw_ts) -> str:
+    s = str(raw_ts or "").strip()
+    if not s:
+        return datetime.now().strftime("%d %b %Y, %H:%M:%S WIB")
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+        try:
+            dt = datetime.strptime(s[:26], fmt)
+            return dt.strftime("%d %b %Y, %H:%M:%S WIB")
+        except Exception:
+            pass
+    return s[:19]
+
+
 class MexonExecutivePDF(FPDF):
     def __init__(self, doc_title: str, doc_code: str, brand_label: str, branch_label: str):
-        super().__init__()
-        self.doc_title = doc_title
-        self.doc_code = doc_code
-        self.brand_label = brand_label
-        self.branch_label = branch_label
+        super().__init__(orientation="P", unit="mm", format="A4")
+        self.doc_title = safe_pdf_text(doc_title)
+        self.doc_code = safe_pdf_text(doc_code)
+        self.brand_label = safe_pdf_text(brand_label)
+        self.branch_label = safe_pdf_text(branch_label)
         self.set_margins(12, 12, 12)
-        self.set_auto_page_break(auto=True, margin=22)
+        self.set_auto_page_break(auto=True, margin=20)
 
     def _brand_badge_text(self) -> str:
         words = [w for w in re.split(r'[^A-Za-z0-9]+', self.brand_label or "") if w]
@@ -1852,7 +1730,6 @@ class MexonExecutivePDF(FPDF):
             return "MX"
         if len(words) == 1:
             return words[0][:2].upper()
-        # Ambil huruf awal kata bermakna (hindari 'AI' jika ada kata ke-3)
         if words[0].upper() == "AI" and len(words) >= 3:
             return (words[1][0] + words[2][0]).upper()
         return (words[0][0] + words[1][0]).upper()
@@ -1864,34 +1741,33 @@ class MexonExecutivePDF(FPDF):
         self.rect(0, 36, 210, 2.2, "F")
 
         self.set_fill_color(30, 41, 59)
-        self.set_draw_color(217, 119, 6)
-        self.set_line_width(0.6)
+        self.set_draw_color(251, 191, 36)
+        self.set_line_width(0.5)
         self.rect(12, 9, 16, 16, "DF")
         self.set_text_color(251, 191, 36)
         self.set_font("Helvetica", "B", 10.5)
-        badge = self._brand_badge_text()
         self.set_xy(12, 13)
-        self.cell(16, 8, badge, align="C", new_x="RIGHT", new_y="TOP")
+        self.cell(16, 8, self._brand_badge_text(), ln=0, align="C")
 
         self.set_text_color(255, 255, 255)
-        self.set_font("Helvetica", "B", 14)
-        self.set_xy(32, 9)
-        self.cell(102, 8, self.brand_label, new_x="RIGHT", new_y="TOP")
+        self.set_font("Helvetica", "B", 13)
+        self.set_xy(31, 9)
+        self.cell(97, 7.5, self.brand_label[:40], ln=1, align="L")
 
         self.set_text_color(148, 163, 184)
-        self.set_font("Helvetica", "", 8.5)
-        self.set_xy(32, 17.5)
-        self.cell(102, 6, f"UNIT OPERASIONAL: {self.branch_label.upper()}", new_x="RIGHT", new_y="TOP")
+        self.set_font("Helvetica", "", 8)
+        self.set_x(31)
+        self.cell(97, 5.5, f"UNIT OPERASIONAL: {self.branch_label.upper()[:38]}", ln=0, align="L")
 
         self.set_text_color(251, 191, 36)
-        self.set_font("Helvetica", "B", 11.5)
+        self.set_font("Helvetica", "B", 11)
         self.set_xy(130, 9.5)
-        self.cell(68, 7, self.doc_title, align="R", new_x="LMARGIN", new_y="NEXT")
+        self.cell(68, 7, self.doc_title, ln=1, align="R")
 
-        self.set_text_color(203, 213, 225)
-        self.set_font("Helvetica", "", 8.5)
-        self.set_xy(130, 17.5)
-        self.cell(68, 6, self.doc_code, align="R", new_x="LMARGIN", new_y="NEXT")
+        self.set_text_color(226, 232, 240)
+        self.set_font("Helvetica", "B", 8.5)
+        self.set_x(130)
+        self.cell(68, 6, self.doc_code, ln=1, align="R")
 
         self.set_xy(12, 44)
         self.set_text_color(30, 41, 59)
@@ -1900,23 +1776,28 @@ class MexonExecutivePDF(FPDF):
 
     def footer(self):
         self.set_y(-16)
-        self.set_draw_color(226, 232, 240)
+        self.set_draw_color(203, 213, 225)
+        self.set_line_width(0.3)
         self.line(12, self.get_y(), 198, self.get_y())
         self.ln(2)
+        self.set_x(12)
         self.set_text_color(100, 116, 139)
         self.set_font("Helvetica", "I", 8)
-        self.cell(125, 6, f"Dokumen resmi diterbitkan oleh {self.brand_label} | Terverifikasi Sistem", align="L", new_x="RIGHT", new_y="TOP")
-        self.cell(61, 6, f"Halaman {self.page_no()}/{{nb}}", align="R", new_x="LMARGIN", new_y="NEXT")
+        self.cell(126, 5, f"Dokumen resmi diterbitkan oleh {self.brand_label} | Terverifikasi Sistem", ln=0, align="L")
+        self.cell(60, 5, f"Halaman {self.page_no()}/{{nb}}", ln=1, align="R")
+
 
 def generate_po_pdf(supplier: str, product: str, qty: int, total_cost: float, branch_id: int) -> str:
     brand = safe_pdf_text(get_brand_name())
     b_name = safe_pdf_text(BRANCH_CACHE.get(branch_id, f"Cabang {branch_id}"))
     supp_clean = safe_pdf_text(supplier)
     prod_clean = safe_pdf_text(product)
+    qty_int = max(int(qty or 0), 1)
+    cost_flt = float(total_cost or 0.0)
     ts = int(time.time())
     po_no = f"PO-{branch_id}-{ts}"
     tgl_str = datetime.now().strftime("%d %b %Y, %H:%M WIB")
-    unit_price = (float(total_cost) / qty) if qty > 0 else float(total_cost)
+    unit_price = cost_flt / qty_int
 
     pdf = MexonExecutivePDF("PURCHASE ORDER", po_no, brand, b_name)
     pdf.alias_nb_pages()
@@ -1931,35 +1812,35 @@ def generate_po_pdf(supplier: str, product: str, qty: int, total_cost: float, br
     pdf.set_xy(16, top_y + 3)
     pdf.set_font("Helvetica", "B", 8)
     pdf.set_text_color(100, 116, 139)
-    pdf.cell(85, 5, "KEPADA SUPPLIER / VENDOR")
+    pdf.cell(87, 5, "KEPADA SUPPLIER / VENDOR", ln=1, align="L")
 
     pdf.set_x(16)
-    pdf.set_font("Helvetica", "B", 11)
+    pdf.set_font("Helvetica", "B", 10.5)
     pdf.set_text_color(15, 23, 42)
-    pdf.cell(85, 6, supp_clean)
+    pdf.cell(87, 6, supp_clean[:38], ln=1, align="L")
 
     pdf.set_x(16)
     pdf.set_font("Helvetica", "", 8.5)
     pdf.set_text_color(71, 85, 105)
-    pdf.cell(85, 5, f"Cabang Tujuan: {b_name}")
+    pdf.cell(87, 5.5, f"Cabang Tujuan: {b_name[:30]}", ln=1, align="L")
 
     pdf.set_xy(115, top_y + 3)
     pdf.set_font("Helvetica", "B", 8)
     pdf.set_text_color(100, 116, 139)
-    pdf.cell(78, 5, "DETAIL DOKUMEN PO")
+    pdf.cell(80, 5, "DETAIL DOKUMEN PO", ln=1, align="L")
 
     pdf.set_x(115)
-    pdf.set_font("Helvetica", "", 9)
+    pdf.set_font("Helvetica", "", 8.8)
     pdf.set_text_color(30, 41, 59)
-    pdf.cell(78, 5.5, f"Nomor PO : {po_no}")
+    pdf.cell(80, 5.5, f"Nomor PO : {po_no}", ln=1, align="L")
 
     pdf.set_x(115)
-    pdf.cell(78, 5.5, f"Tanggal  : {tgl_str}")
+    pdf.cell(80, 5.5, f"Tanggal  : {tgl_str}", ln=1, align="L")
 
     pdf.set_x(115)
     pdf.set_font("Helvetica", "B", 8.5)
     pdf.set_text_color(15, 118, 110)
-    pdf.cell(78, 5.5, "Status   : OFFICIAL ORDER")
+    pdf.cell(80, 5.5, "Status   : OFFICIAL ORDER", ln=1, align="L")
 
     pdf.set_y(top_y + 35)
 
@@ -1967,45 +1848,45 @@ def generate_po_pdf(supplier: str, product: str, qty: int, total_cost: float, br
     pdf.set_text_color(255, 255, 255)
     pdf.set_font("Helvetica", "B", 9.5)
     pdf.set_x(12)
-    pdf.cell(12, 9, "No", fill=True, align="C")
-    pdf.cell(78, 9, "Deskripsi Produk", fill=True, align="L")
-    pdf.cell(22, 9, "Qty", fill=True, align="C")
-    pdf.cell(37, 9, "Harga Satuan", fill=True, align="R")
-    pdf.cell(37, 9, "Subtotal", fill=True, align="R")
+    pdf.cell(12, 9, "No", fill=True, ln=0, align="C")
+    pdf.cell(78, 9, "  Deskripsi Produk", fill=True, ln=0, align="L")
+    pdf.cell(22, 9, "Qty", fill=True, ln=0, align="C")
+    pdf.cell(37, 9, "Harga Satuan", fill=True, ln=0, align="R")
+    pdf.cell(37, 9, "Subtotal  ", fill=True, ln=1, align="R")
 
     pdf.set_fill_color(248, 250, 252)
     pdf.set_text_color(30, 41, 59)
     pdf.set_font("Helvetica", "", 9.5)
     pdf.set_x(12)
-    pdf.cell(12, 10, "1", border="B", fill=True, align="C")
-    pdf.cell(78, 10, prod_clean, border="B", fill=True, align="L")
-    pdf.cell(22, 10, f"{qty:,} pcs", border="B", fill=True, align="C")
-    pdf.cell(37, 10, f"Rp {unit_price:,.0f}", border="B", fill=True, align="R")
-    pdf.cell(37, 10, f"Rp {float(total_cost):,.0f}", border="B", fill=True, align="R")
+    pdf.cell(12, 10, "1", border="B", fill=True, ln=0, align="C")
+    pdf.cell(78, 10, f"  {prod_clean[:34]}", border="B", fill=True, ln=0, align="L")
+    pdf.cell(22, 10, f"{qty_int:,} pcs", border="B", fill=True, ln=0, align="C")
+    pdf.cell(37, 10, f"Rp {unit_price:,.0f}", border="B", fill=True, ln=0, align="R")
+    pdf.cell(37, 10, f"Rp {cost_flt:,.0f}  ", border="B", fill=True, ln=1, align="R")
 
-    pdf.ln(5)
+    pdf.ln(6)
 
     pdf.set_x(102)
     pdf.set_fill_color(254, 243, 199)
     pdf.set_draw_color(217, 119, 6)
     pdf.set_line_width(0.5)
-    pdf.set_font("Helvetica", "B", 10.5)
+    pdf.set_font("Helvetica", "B", 10)
     pdf.set_text_color(146, 64, 14)
-    pdf.cell(52, 10, "TOTAL ESTIMASI PO", border=1, fill=True, align="L")
-    pdf.cell(44, 10, f"Rp {float(total_cost):,.0f}", border=1, fill=True, align="R")
+    pdf.cell(52, 10, "  TOTAL ESTIMASI PO", border=1, fill=True, ln=0, align="L")
+    pdf.cell(44, 10, f"Rp {cost_flt:,.0f}  ", border=1, fill=True, ln=1, align="R")
 
     pdf.ln(10)
 
     note_y = pdf.get_y()
-    pdf.set_x(12)
+    pdf.set_xy(12, note_y)
     pdf.set_font("Helvetica", "B", 9)
     pdf.set_text_color(15, 23, 42)
-    pdf.cell(110, 6, "Catatan & Ketentuan Pengiriman:")
+    pdf.cell(112, 6, "Catatan & Ketentuan Pengiriman:", ln=1, align="L")
     pdf.set_x(12)
     pdf.set_font("Helvetica", "", 8.5)
     pdf.set_text_color(71, 85, 105)
     pdf.multi_cell(
-        110, 5,
+        112, 5,
         f"1. Mohon cantumkan nomor referensi {po_no} pada surat jalan/nota tagihan.\n"
         f"2. Barang dikirim ke {b_name} dalam kondisi baik dan tersegel.\n"
         f"3. Dokumen ini sah dan diterbitkan oleh sistem {brand}."
@@ -2014,30 +1895,29 @@ def generate_po_pdf(supplier: str, product: str, qty: int, total_cost: float, br
     pdf.set_xy(135, note_y)
     pdf.set_font("Helvetica", "B", 9)
     pdf.set_text_color(15, 23, 42)
-    pdf.cell(63, 6, "Disetujui Oleh,", align="C")
-    pdf.ln(14)
-    pdf.set_x(135)
+    pdf.cell(63, 6, "Disetujui Oleh,", ln=1, align="C")
     pdf.set_draw_color(100, 116, 139)
-    pdf.line(140, pdf.get_y(), 193, pdf.get_y())
-    pdf.ln(1.5)
-    pdf.set_x(135)
+    pdf.line(140, note_y + 20, 193, note_y + 20)
+    pdf.set_xy(135, note_y + 21.5)
     pdf.set_font("Helvetica", "", 8)
     pdf.set_text_color(100, 116, 139)
-    pdf.cell(63, 5, f"Procurement / {brand}", align="C")
+    pdf.cell(63, 5, f"Procurement / {brand[:24]}", ln=1, align="C")
 
     filename = make_temp_path(f"PO_{re.sub(r'[^A-Za-z0-9_-]', '_', supp_clean)}_{ts}.pdf")
     pdf.output(filename)
     return filename
 
+
 def generate_invoice_pdf(customer_name: str, amount: float, branch_id: int) -> str:
     brand = safe_pdf_text(get_brand_name())
     b_name = safe_pdf_text(BRANCH_CACHE.get(branch_id, f"Cabang {branch_id}"))
     cust_clean = safe_pdf_text(customer_name)
+    amt_flt = float(amount or 0.0)
     ts = int(time.time())
     inv_no = f"INV-{branch_id}-{ts}"
     tgl_terbit = datetime.now().strftime("%d %b %Y")
     jatuh_tempo = (datetime.now() + timedelta(days=30)).strftime("%d %b %Y")
-    ppn_est = float(amount) * 0.11
+    ppn_est = amt_flt * 0.11
 
     pdf = MexonExecutivePDF("INVOICE B2B", inv_no, brand, b_name)
     pdf.alias_nb_pages()
@@ -2052,35 +1932,35 @@ def generate_invoice_pdf(customer_name: str, amount: float, branch_id: int) -> s
     pdf.set_xy(16, top_y + 3)
     pdf.set_font("Helvetica", "B", 8)
     pdf.set_text_color(100, 116, 139)
-    pdf.cell(85, 5, "DITAGIHKAN KEPADA")
+    pdf.cell(87, 5, "DITAGIHKAN KEPADA", ln=1, align="L")
 
     pdf.set_x(16)
-    pdf.set_font("Helvetica", "B", 11)
+    pdf.set_font("Helvetica", "B", 10.5)
     pdf.set_text_color(15, 23, 42)
-    pdf.cell(85, 6.5, cust_clean)
+    pdf.cell(87, 6.5, cust_clean[:38], ln=1, align="L")
 
     pdf.set_x(16)
     pdf.set_font("Helvetica", "", 8.5)
     pdf.set_text_color(71, 85, 105)
-    pdf.cell(85, 5, f"Unit Penagih: {b_name}")
+    pdf.cell(87, 5.5, f"Unit Penagih: {b_name[:30]}", ln=1, align="L")
 
     pdf.set_xy(115, top_y + 3)
     pdf.set_font("Helvetica", "B", 8)
     pdf.set_text_color(100, 116, 139)
-    pdf.cell(78, 5, "RINCIAN INVOICE")
+    pdf.cell(80, 5, "RINCIAN INVOICE", ln=1, align="L")
 
     pdf.set_x(115)
     pdf.set_font("Helvetica", "", 8.8)
     pdf.set_text_color(30, 41, 59)
-    pdf.cell(78, 5.2, f"No. Invoice : {inv_no}")
+    pdf.cell(80, 5.5, f"No. Invoice : {inv_no}", ln=1, align="L")
 
     pdf.set_x(115)
-    pdf.cell(78, 5.2, f"Tgl Terbit  : {tgl_terbit}")
+    pdf.cell(80, 5.5, f"Tgl Terbit  : {tgl_terbit}", ln=1, align="L")
 
     pdf.set_x(115)
     pdf.set_font("Helvetica", "B", 8.8)
     pdf.set_text_color(180, 83, 9)
-    pdf.cell(78, 5.2, f"Jatuh Tempo : {jatuh_tempo}")
+    pdf.cell(80, 5.5, f"Jatuh Tempo : {jatuh_tempo}", ln=1, align="L")
 
     pdf.set_y(top_y + 37)
 
@@ -2088,65 +1968,186 @@ def generate_invoice_pdf(customer_name: str, amount: float, branch_id: int) -> s
     pdf.set_text_color(255, 255, 255)
     pdf.set_font("Helvetica", "B", 9.5)
     pdf.set_x(12)
-    pdf.cell(12, 9, "No", fill=True, align="C")
-    pdf.cell(104, 9, "Uraian Tagihan / Layanan B2B", fill=True, align="L")
-    pdf.cell(24, 9, "Termin", fill=True, align="C")
-    pdf.cell(46, 9, "Jumlah (IDR)", fill=True, align="R")
+    pdf.cell(12, 9, "No", fill=True, ln=0, align="C")
+    pdf.cell(104, 9, "  Uraian Tagihan / Layanan B2B", fill=True, ln=0, align="L")
+    pdf.cell(24, 9, "Termin", fill=True, ln=0, align="C")
+    pdf.cell(46, 9, "Jumlah (IDR)  ", fill=True, ln=1, align="R")
 
     pdf.set_fill_color(248, 250, 252)
     pdf.set_text_color(30, 41, 59)
     pdf.set_font("Helvetica", "", 9.5)
     pdf.set_x(12)
-    pdf.cell(12, 10, "1", border="B", fill=True, align="C")
-    pdf.cell(104, 10, f"Tagihan Bisnis / Piutang - {cust_clean}", border="B", fill=True, align="L")
-    pdf.cell(24, 10, "30 Hari", border="B", fill=True, align="C")
-    pdf.cell(46, 10, f"Rp {float(amount):,.0f}", border="B", fill=True, align="R")
+    pdf.cell(12, 10, "1", border="B", fill=True, ln=0, align="C")
+    pdf.cell(104, 10, f"  Tagihan Bisnis / Piutang - {cust_clean[:34]}", border="B", fill=True, ln=0, align="L")
+    pdf.cell(24, 10, "30 Hari", border="B", fill=True, ln=0, align="C")
+    pdf.cell(46, 10, f"Rp {amt_flt:,.0f}  ", border="B", fill=True, ln=1, align="R")
 
-    pdf.ln(5)
+    pdf.ln(6)
 
-    pdf.set_x(102)
     pdf.set_font("Helvetica", "", 9)
     pdf.set_text_color(71, 85, 105)
-    pdf.cell(52, 7, "Subtotal Tagihan", border="B", align="L")
-    pdf.cell(44, 7, f"Rp {float(amount):,.0f}", border="B", align="R")
+    pdf.set_x(102)
+    pdf.cell(52, 7, "  Subtotal Tagihan", border="B", ln=0, align="L")
+    pdf.cell(44, 7, f"Rp {amt_flt:,.0f}  ", border="B", ln=1, align="R")
 
     pdf.set_x(102)
-    pdf.cell(52, 7, "Info Referensi PPN (11%)", border="B", align="L")
-    pdf.cell(44, 7, f"Rp {ppn_est:,.0f}", border="B", align="R")
+    pdf.cell(52, 7, "  Info Referensi PPN (11%)", border="B", ln=0, align="L")
+    pdf.cell(44, 7, f"Rp {ppn_est:,.0f}  ", border="B", ln=1, align="R")
 
+    pdf.ln(2)
     pdf.set_x(102)
     pdf.set_fill_color(254, 243, 199)
     pdf.set_draw_color(217, 119, 6)
     pdf.set_line_width(0.5)
-    pdf.set_font("Helvetica", "B", 10.5)
+    pdf.set_font("Helvetica", "B", 10)
     pdf.set_text_color(146, 64, 14)
-    pdf.cell(52, 10, "TOTAL TAGIHAN", border=1, fill=True, align="L")
-    pdf.cell(44, 10, f"Rp {float(amount):,.0f}", border=1, fill=True, align="R")
+    pdf.cell(52, 10, "  TOTAL TAGIHAN", border=1, fill=True, ln=0, align="L")
+    pdf.cell(44, 10, f"Rp {amt_flt:,.0f}  ", border=1, fill=True, ln=1, align="R")
 
     pdf.ln(10)
 
-    pdf.set_x(12)
+    box_y = pdf.get_y()
     pdf.set_fill_color(241, 245, 249)
     pdf.set_draw_color(203, 213, 225)
     pdf.set_line_width(0.3)
-    pdf.rect(12, pdf.get_y(), 186, 22, "DF")
-    box_y = pdf.get_y()
+    pdf.rect(12, box_y, 186, 22, "DF")
     pdf.set_xy(16, box_y + 3)
     pdf.set_font("Helvetica", "B", 9)
     pdf.set_text_color(15, 23, 42)
-    pdf.cell(178, 5.5, "Instruksi Pembayaran & Konfirmasi")
+    pdf.cell(178, 5.5, "Instruksi Pembayaran & Konfirmasi", ln=1, align="L")
     pdf.set_x(16)
     pdf.set_font("Helvetica", "", 8.5)
     pdf.set_text_color(71, 85, 105)
     pdf.multi_cell(
         178, 5,
-        f"Mohon selesaikan pembayaran sebesar Rp {float(amount):,.0f} sebelum tanggal {jatuh_tempo} "
+        f"Mohon selesaikan pembayaran sebesar Rp {amt_flt:,.0f} sebelum tanggal {jatuh_tempo} "
         f"dengan mencantumkan nomor invoice {inv_no}. Terima kasih atas kepercayaan Anda kepada {brand}."
     )
 
     filename = make_temp_path(f"{inv_no}.pdf")
     pdf.output(filename)
     return filename
+
+
+def generate_receipt_pdf(sale_id: int, branch_id: int) -> str:
+    brand = safe_pdf_text(get_brand_name())
+    b_name = safe_pdf_text(BRANCH_CACHE.get(branch_id, f"Cabang {branch_id}"))
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        if sale_id > 0:
+            cur.execute("""
+                SELECT id, product_name, qty, total_revenue, discount, tax, COALESCE(payment_method, 'CASH'), created_at
+                FROM sales_transactions WHERE id = %s AND branch_id = %s;
+            """, (sale_id, branch_id))
+        else:
+            cur.execute("""
+                SELECT id, product_name, qty, total_revenue, discount, tax, COALESCE(payment_method, 'CASH'), created_at
+                FROM sales_transactions WHERE branch_id = %s ORDER BY id DESC LIMIT 1;
+            """, (branch_id,))
+        row = cur.fetchone()
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+    if not row:
+        raise ValueError("Transaksi tidak ditemukan untuk dicetak struknya.")
+    sid, pname, qty, rev, disc, tax_amt, pm, created_at = row
+    qty_int = max(int(qty or 0), 1)
+    rev_flt = float(rev or 0.0)
+    disc_flt = float(disc or 0.0)
+    tax_flt = float(tax_amt or 0.0)
+    unit_price = rev_flt / qty_int
+    tgl_formatted = _format_receipt_timestamp(created_at)
+
+    pdf = MexonExecutivePDF("STRUK PEMBAYARAN", f"TRX-{sid}", brand, b_name)
+    pdf.alias_nb_pages()
+    pdf.add_page()
+
+    box_top = pdf.get_y()
+    pdf.set_fill_color(248, 250, 252)
+    pdf.set_draw_color(203, 213, 225)
+    pdf.set_line_width(0.35)
+    pdf.rect(12, box_top, 186, 26, "DF")
+
+    pdf.set_font("Helvetica", "B", 9)
+    pdf.set_text_color(71, 85, 105)
+    pdf.set_xy(16, box_top + 3.5)
+    pdf.cell(34, 6, "No. Transaksi", ln=0, align="L")
+    pdf.set_font("Helvetica", "B", 9.5)
+    pdf.set_text_color(15, 23, 42)
+    pdf.cell(56, 6, f": TRX-{sid}", ln=0, align="L")
+
+    pdf.set_font("Helvetica", "B", 9)
+    pdf.set_text_color(71, 85, 105)
+    pdf.cell(34, 6, "Metode Bayar", ln=0, align="L")
+    pdf.set_font("Helvetica", "B", 9.5)
+    pdf.set_text_color(15, 118, 110)
+    pdf.cell(58, 6, f": {safe_pdf_text(str(pm))}", ln=1, align="L")
+
+    pdf.set_font("Helvetica", "", 9)
+    pdf.set_text_color(71, 85, 105)
+    pdf.set_xy(16, box_top + 11.5)
+    pdf.cell(34, 6, "Waktu Cetak", ln=0, align="L")
+    pdf.set_text_color(30, 41, 59)
+    pdf.cell(148, 6, f": {safe_pdf_text(tgl_formatted)}", ln=1, align="L")
+
+    pdf.set_font("Helvetica", "", 8.5)
+    pdf.set_text_color(100, 116, 139)
+    pdf.set_xy(16, box_top + 18.5)
+    pdf.cell(180, 5.5, f"Kasir / Outlet: {b_name}", ln=1, align="L")
+
+    pdf.set_y(box_top + 33)
+
+    pdf.set_fill_color(15, 23, 42)
+    pdf.set_text_color(255, 255, 255)
+    pdf.set_font("Helvetica", "B", 9.5)
+    pdf.set_x(12)
+    pdf.cell(86, 9, "  Item / Produk", fill=True, ln=0, align="L")
+    pdf.cell(24, 9, "Qty", fill=True, ln=0, align="C")
+    pdf.cell(38, 9, "Harga Satuan", fill=True, ln=0, align="R")
+    pdf.cell(38, 9, "Subtotal  ", fill=True, ln=1, align="R")
+
+    pdf.set_fill_color(248, 250, 252)
+    pdf.set_text_color(30, 41, 59)
+    pdf.set_font("Helvetica", "", 9.5)
+    pdf.set_x(12)
+    pdf.cell(86, 10, f"  {safe_pdf_text(str(pname))[:36]}", border="B", fill=True, ln=0, align="L")
+    pdf.cell(24, 10, f"{qty_int} pcs", border="B", fill=True, ln=0, align="C")
+    pdf.cell(38, 10, f"Rp {unit_price:,.0f}", border="B", fill=True, ln=0, align="R")
+    pdf.cell(38, 10, f"Rp {rev_flt:,.0f}  ", border="B", fill=True, ln=1, align="R")
+
+    pdf.ln(6)
+
+    pdf.set_font("Helvetica", "", 9)
+    pdf.set_text_color(71, 85, 105)
+    pdf.set_x(102)
+    pdf.cell(52, 7, "  Diskon", border="B", ln=0, align="L")
+    pdf.cell(44, 7, f"Rp {disc_flt:,.0f}  ", border="B", ln=1, align="R")
+
+    pdf.set_x(102)
+    pdf.cell(52, 7, "  PPN (11%)", border="B", ln=0, align="L")
+    pdf.cell(44, 7, f"Rp {tax_flt:,.0f}  ", border="B", ln=1, align="R")
+
+    pdf.ln(2)
+    pdf.set_x(102)
+    pdf.set_fill_color(254, 243, 199)
+    pdf.set_draw_color(217, 119, 6)
+    pdf.set_line_width(0.5)
+    pdf.set_font("Helvetica", "B", 10)
+    pdf.set_text_color(146, 64, 14)
+    pdf.cell(52, 10.5, "  TOTAL BAYAR", border=1, fill=True, ln=0, align="L")
+    pdf.cell(44, 10.5, f"Rp {rev_flt:,.0f}  ", border=1, fill=True, ln=1, align="R")
+
+    pdf.ln(10)
+    pdf.set_x(12)
+    pdf.set_font("Helvetica", "I", 8.5)
+    pdf.set_text_color(100, 116, 139)
+    pdf.cell(186, 6, "Terima kasih atas transaksi Anda. Simpan struk resmi ini sebagai bukti pembayaran yang sah.", ln=1, align="C")
+
+    fname = make_temp_path(f"Struk_TRX_{sid}_{int(time.time())}.pdf")
+    pdf.output(fname)
+    return fname
 
 # --- 8E. SYSTEM HEALTH MONITOR ---
 def get_system_health_report() -> str:
