@@ -750,10 +750,22 @@ def is_valid_pin_format(pin: str) -> bool:
     clean = pin.strip()
     return bool(re.fullmatch(r'\d{4,8}', clean))
 
-# --- 2. RESILIENT AI CALLS (TENACITY + DUAL SDK COMPATIBILITY) ---
+# --- 2. RESILIENT AI CALLS (PRIORITY GEMINI 3.5 FLASH LITE + AUTO-FAILOVER + CACHE) ---
+PRIMARY_GEMINI_MODEL = "gemini-3.5-flash-lite"
+FALLBACK_GEMINI_MODELS = [
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.0-flash-lite",
+    "gemini-2.0-flash",
+]
+_WORKING_MODEL_CACHE = {"model": None, "expires_at": 0.0}
+_WORKING_MODEL_TTL_SEC = 300.0
+
+
 class _FallbackAIResponse:
-    def __init__(self, text: str):
+    def __init__(self, text: str, model_used: str = "local-fallback"):
         self.text = text
+        self.model_used = model_used
 
 
 def _extract_gemini_text(resp) -> str:
@@ -780,10 +792,53 @@ def _extract_gemini_text(resp) -> str:
     return ""
 
 
-def _build_detailed_fallback_reply(prompt_text: str, err_reason: str = "") -> str:
+def _build_candidate_models(requested_model: str = None) -> list:
+    ordered = []
+    seen = set()
+    for m in [
+        PRIMARY_GEMINI_MODEL,
+        requested_model if requested_model and requested_model != PRIMARY_GEMINI_MODEL else None,
+        _WORKING_MODEL_CACHE.get("model") if time.time() < float(_WORKING_MODEL_CACHE.get("expires_at", 0.0)) else None,
+        *FALLBACK_GEMINI_MODELS,
+    ]:
+        if not m:
+            continue
+        m_clean = str(m).strip()
+        if m_clean and m_clean not in seen:
+            seen.add(m_clean)
+            ordered.append(m_clean)
+    return ordered
+
+
+def _invoke_single_gemini_model(model_name: str, prompt, image_data=None, audio_data=None) -> str:
+    if _HAS_NEW_GENAI:
+        client = gemini_client or _new_genai.Client(api_key=GEMINI_API_KEY)
+        if image_data:
+            contents = [prompt, _new_genai_types.Part.from_bytes(data=image_data, mime_type="image/jpeg")]
+        elif audio_data:
+            contents = [prompt, _new_genai_types.Part.from_bytes(data=audio_data, mime_type="audio/ogg")]
+        else:
+            contents = prompt
+        resp = client.models.generate_content(model=model_name, contents=contents)
+        return _extract_gemini_text(resp)
+    if _legacy_genai is not None:
+        _legacy_genai.configure(api_key=GEMINI_API_KEY)
+        model = _legacy_genai.GenerativeModel(model_name)
+        if image_data:
+            resp = model.generate_content([prompt, {"mime_type": "image/jpeg", "data": image_data}])
+        elif audio_data:
+            resp = model.generate_content([prompt, {"mime_type": "audio/ogg", "data": audio_data}])
+        else:
+            resp = model.generate_content(prompt)
+        return _extract_gemini_text(resp)
+    raise RuntimeError("SDK Gemini belum terpasang di environment.")
+
+
+def _build_dynamic_fallback_reply(prompt_text: str, err_reason: str = "") -> str:
     raw_q = str(prompt_text or "").strip()
     m_q = re.search(r'Pertanyaan(?:\s+Owner)?\s*:\s*"(.+?)"', raw_q, re.DOTALL)
     user_q = m_q.group(1).strip() if m_q else raw_q[-400:].strip()
+    q_low = user_q.lower()
 
     omset = 0.0
     hpp = 0.0
@@ -815,6 +870,25 @@ def _build_detailed_fallback_reply(prompt_text: str, err_reason: str = "") -> st
     net = (omset - hpp - tax) - exp
     gross_margin = omset - hpp - tax
 
+    if any(k in q_low for k in ["siapa", "nama", "kamu", "anda", "role", "siapa saya"]):
+        return (
+            f"Saya adalah asisten operasional untuk {get_brand_name()} (prioritas utama: {PRIMARY_GEMINI_MODEL} dengan auto-failover cadangan).\n"
+            f"Saat ini koneksi ke seluruh model API sedang tertahan ({err_reason[:120] if err_reason else 'mode cadangan lokal aktif'}), "
+            f"namun data operasional Anda tetap terbaca: {qty} unit terjual, omset Rp {omset:,.0f}, pengeluaran Rp {exp:,.0f}, dan laba/net Rp {net:,.0f}."
+        )
+
+    if any(k in q_low for k in ["stok", "produk", "barang", "habis", "menipis", "hpp", "harga"]):
+        items_txt = []
+        for p in prows:
+            pname, pstok, pprice, phpp = p[0], int(p[1] or 0), float(p[2] or 0), float(p[3] or 0)
+            items_txt.append(f"- {pname}: sisa {pstok} unit | HPP Rp {phpp:,.0f} | Harga Jual Rp {pprice:,.0f}")
+        list_str = "\n".join(items_txt) if items_txt else "- Belum ada produk terdaftar."
+        return (
+            f"Ringkasan Stok & Harga ({get_brand_name()}) untuk pertanyaan: \"{user_q[:160]}\"\n"
+            f"{list_str}\n"
+            f"Catatan: Respons disusun dari data lokal karena semua kandidat model Gemini sedang gagal ({err_reason[:100] if err_reason else 'check GEMINI_API_KEY / koneksi'})."
+        )
+
     stok_detail = []
     for p in prows:
         pname, pstok, pprice, phpp = p[0], int(p[1] or 0), float(p[2] or 0), float(p[3] or 0)
@@ -824,7 +898,6 @@ def _build_detailed_fallback_reply(prompt_text: str, err_reason: str = "") -> st
             f"  * {pname}: sisa {pstok} unit | HPP Rp {phpp:,.0f} | Harga Jual Rp {pprice:,.0f} (margin {margin_pct:.1f}% / Rp {margin_unit:,.0f} per unit)"
         )
     stok_block = "\n".join(stok_detail) if stok_detail else "  * Belum ada data produk terdaftar di database."
-
     note_line = f"\nCatatan Teknis: {err_reason[:160]}" if err_reason else ""
 
     return (
@@ -845,45 +918,34 @@ def _build_detailed_fallback_reply(prompt_text: str, err_reason: str = "") -> st
     )
 
 
-def call_gemini_ai(prompt, model_name="gemini-3.5-flash-lite", image_data=None, audio_data=None):
-    target_model = "gemini-3.5-flash-lite"
-    last_err = ""
+def call_gemini_ai(prompt, model_name=PRIMARY_GEMINI_MODEL, image_data=None, audio_data=None):
+    # Prioritas pertama selalu gemini-3.5-flash-lite, lalu auto-failover ke kandidat model cadangan jika gagal
+    errors = []
     if GEMINI_API_KEY:
-        try:
-            if _HAS_NEW_GENAI:
-                client = gemini_client or _new_genai.Client(api_key=GEMINI_API_KEY)
-                if image_data:
-                    contents = [prompt, _new_genai_types.Part.from_bytes(data=image_data, mime_type="image/jpeg")]
-                elif audio_data:
-                    contents = [prompt, _new_genai_types.Part.from_bytes(data=audio_data, mime_type="audio/ogg")]
-                else:
-                    contents = prompt
-                resp = client.models.generate_content(model=target_model, contents=contents)
-                txt_out = _extract_gemini_text(resp)
+        candidates = _build_candidate_models(model_name)
+        for cand_model in candidates:
+            try:
+                txt_out = _invoke_single_gemini_model(cand_model, prompt, image_data=image_data, audio_data=audio_data)
                 if txt_out:
-                    return _FallbackAIResponse(txt_out)
-            elif _legacy_genai is not None:
-                _legacy_genai.configure(api_key=GEMINI_API_KEY)
-                model = _legacy_genai.GenerativeModel(target_model)
-                if image_data:
-                    resp = model.generate_content([prompt, {"mime_type": "image/jpeg", "data": image_data}])
-                elif audio_data:
-                    resp = model.generate_content([prompt, {"mime_type": "audio/ogg", "data": audio_data}])
-                else:
-                    resp = model.generate_content(prompt)
-                txt_out = _extract_gemini_text(resp)
-                if txt_out:
-                    return _FallbackAIResponse(txt_out)
-        except Exception as ex:
-            last_err = f"{type(ex).__name__}: {ex}"
-            logger.warning(f"Gemini model '{target_model}' gagal: {last_err}")
+                    _WORKING_MODEL_CACHE["model"] = cand_model
+                    _WORKING_MODEL_CACHE["expires_at"] = time.time() + _WORKING_MODEL_TTL_SEC
+                    if cand_model != PRIMARY_GEMINI_MODEL:
+                        logger.info(f"🔄 Gemini failover aktif menggunakan model '{cand_model}'")
+                    return _FallbackAIResponse(txt_out, model_used=cand_model)
+                errors.append(f"{cand_model}: respons kosong")
+                logger.warning(f"Gemini model '{cand_model}' mengembalikan respons kosong.")
+            except Exception as ex:
+                err_str = f"{cand_model} ({type(ex).__name__}: {ex})"
+                errors.append(err_str)
+                logger.warning(f"Gemini model '{cand_model}' gagal: {ex}")
     else:
-        last_err = "GEMINI_API_KEY tidak terdeteksi di environment."
+        errors.append("GEMINI_API_KEY tidak terdeteksi di environment.")
 
+    last_err = " | ".join(errors[-3:]) if errors else "Mode cadangan aktif"
     if image_data or audio_data:
-        return _FallbackAIResponse(f"Media diterima. Analisis detail otomatis sedang menggunakan mode cadangan ({last_err}).")
+        return _FallbackAIResponse(f"Media diterima. Analisis detail otomatis sedang menggunakan mode cadangan ({last_err}).", model_used="local-fallback")
 
-    return _FallbackAIResponse(_build_detailed_fallback_reply(prompt, last_err))
+    return _FallbackAIResponse(_build_dynamic_fallback_reply(prompt, last_err), model_used="local-fallback")
 
 # --- 3. CONNECTION POOLING POSTGRESQL ---
 db_pool = None
