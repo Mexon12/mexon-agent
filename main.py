@@ -131,6 +131,112 @@ def build_qris_payload_and_url(total_amount: float, order_id: str) -> tuple:
     qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=420x420&data={quote(demo_payload)}"
     return demo_payload, qr_url, False
 
+def _parse_bool_flag(val: str, default: bool = False) -> bool:
+    s = (val or "").strip().lower()
+    if s in ("1", "true", "yes", "on", "aktif", "enable", "enabled"):
+        return True
+    if s in ("0", "false", "no", "off", "nonaktif", "disable", "disabled"):
+        return False
+    return default
+
+_env_track_serial = _parse_bool_flag(os.getenv("TRACK_SERIAL_NUMBER", "false"), False)
+_env_serial_label = (os.getenv("SERIAL_NUMBER_LABEL", "SN / Asset No") or "SN / Asset No").strip()[:30]
+BRAND_CACHE["track_serial"] = _env_track_serial
+BRAND_CACHE["serial_label"] = _env_serial_label
+
+def is_serial_tracking_enabled() -> bool:
+    return bool(BRAND_CACHE.get("track_serial", False))
+
+def get_serial_label() -> str:
+    return (BRAND_CACHE.get("serial_label") or "SN / Asset No").strip()
+
+def parse_serial_codes(raw_text: str) -> list:
+    if not raw_text:
+        return []
+    parts = re.split(r'[\n,;]+', str(raw_text))
+    out = []
+    seen = set()
+    for p in parts:
+        c = p.strip().upper()
+        if c and c not in seen:
+            seen.add(c)
+            out.append(c)
+    return out
+
+def db_set_serial_config(admin_id: int, enabled: bool, label: str, branch_id: int) -> str:
+    clean_lbl = re.sub(r'[^A-Za-z0-9 /_-]', '', (label or "").strip())[:30] or get_serial_label()
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("""
+            INSERT INTO company_settings (setting_key, setting_value)
+            VALUES ('track_serial', %s)
+            ON CONFLICT (setting_key) DO UPDATE SET setting_value = EXCLUDED.setting_value, updated_at = CURRENT_TIMESTAMP;
+        """, ("true" if enabled else "false",))
+        cur.execute("""
+            INSERT INTO company_settings (setting_key, setting_value)
+            VALUES ('serial_label', %s)
+            ON CONFLICT (setting_key) DO UPDATE SET setting_value = EXCLUDED.setting_value, updated_at = CURRENT_TIMESTAMP;
+        """, (clean_lbl,))
+        conn.commit()
+        BRAND_CACHE["track_serial"] = bool(enabled)
+        BRAND_CACHE["serial_label"] = clean_lbl
+        status_txt = "AKTIF (Mode SN / Asset Number)" if enabled else "NONAKTIF (Mode Qty Biasa / F&B)"
+        log_audit_action(admin_id, "UPDATE_SERIAL_CONFIG", f"Mode {clean_lbl}: {status_txt}", branch_id)
+        return f"✅ **MODE {clean_lbl.upper()} DIPERBARUI**\n• Status Klien: **{status_txt}**\n• Label Aktif: `{clean_lbl}`"
+    except Exception as e:
+        return f"❌ Gagal menyimpan konfigurasi SN/Asset: {e}"
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+def db_register_serials_for_product(cur, branch_id: int, product_name: str, serial_codes: list, status: str = "AVAILABLE", note: str = ""):
+    if not serial_codes:
+        return []
+    added = []
+    for sn in serial_codes:
+        cur.execute("""
+            INSERT INTO product_serials (branch_id, product_name, serial_number, status, notes)
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (branch_id, serial_number) DO UPDATE
+            SET product_name = EXCLUDED.product_name,
+                status = CASE WHEN product_serials.status = 'SOLD' THEN 'AVAILABLE' ELSE EXCLUDED.status END,
+                notes = CASE WHEN EXCLUDED.notes <> '' THEN EXCLUDED.notes ELSE product_serials.notes END;
+        """, (branch_id, product_name.strip().title(), sn, status, note))
+        added.append(sn)
+    return added
+
+def db_consume_serials_for_sale(cur, branch_id: int, product_name: str, qty: int, serial_codes: list, sale_ref: str = ""):
+    if not is_serial_tracking_enabled():
+        return True, "", []
+    cleaned_sns = parse_serial_codes(", ".join(serial_codes or []))
+    lbl = get_serial_label()
+    if len(cleaned_sns) != int(qty):
+        return False, f"⚠️ Mode {lbl} aktif untuk klien ini: wajib input tepat {qty} nomor {lbl} (diterima {len(cleaned_sns)}).", []
+    for sn in cleaned_sns:
+        cur.execute("""
+            SELECT status, product_name FROM product_serials
+            WHERE branch_id = %s AND UPPER(serial_number) = UPPER(%s);
+        """, (branch_id, sn))
+        srow = cur.fetchone()
+        if srow:
+            st_val, p_val = srow
+            if st_val == "SOLD":
+                return False, f"⚠️ {lbl} `{sn}` sudah terjual sebelumnya!", []
+            if p_val and p_val.strip().lower() != product_name.strip().lower():
+                return False, f"⚠️ {lbl} `{sn}` terdaftar untuk produk '{p_val}', bukan '{product_name}'.", []
+            cur.execute("""
+                UPDATE product_serials
+                SET status = 'SOLD', sold_at = CURRENT_TIMESTAMP, notes = COALESCE(NULLIF(notes, ''), %s)
+                WHERE branch_id = %s AND UPPER(serial_number) = UPPER(%s);
+            """, (sale_ref, branch_id, sn))
+        else:
+            cur.execute("""
+                INSERT INTO product_serials (branch_id, product_name, serial_number, status, notes, sold_at)
+                VALUES (%s, %s, %s, 'SOLD', %s, CURRENT_TIMESTAMP);
+            """, (branch_id, product_name.strip().title(), sn, sale_ref))
+    return True, "", cleaned_sns
+
 # Secret token untuk verifikasi Webhook Telegram
 _raw_secret = os.getenv("WEBHOOK_SECRET") or ERP_API_KEY or "mexon_secret_token"
 WEBHOOK_SECRET = re.sub(r'[^A-Za-z0-9_-]', '', _raw_secret)[:256] or "mexon_secret_token"
@@ -373,6 +479,10 @@ def load_brand_cache():
                 BRAND_CACHE["brand_name"] = v
             elif k == "qris_static_payload":
                 BRAND_CACHE["qris_static"] = (v or "").strip()
+            elif k == "track_serial":
+                BRAND_CACHE["track_serial"] = _parse_bool_flag(v, _env_track_serial)
+            elif k == "serial_label" and (v or "").strip():
+                BRAND_CACHE["serial_label"] = v.strip()[:30]
     except Exception as e:
         logger.error(f"Gagal memuat cache white-label: {e}")
     finally:
@@ -687,6 +797,19 @@ def init_db():
             );
         """)
         cur.execute("CREATE TABLE IF NOT EXISTS audit_logs (id SERIAL PRIMARY KEY, telegram_id BIGINT NOT NULL, action VARCHAR(100) NOT NULL, details TEXT NOT NULL, branch_id INTEGER, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);")
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS product_serials (
+                id SERIAL PRIMARY KEY,
+                branch_id INTEGER DEFAULT 1,
+                product_name VARCHAR(255) NOT NULL,
+                serial_number VARCHAR(120) NOT NULL,
+                status VARCHAR(20) DEFAULT 'AVAILABLE',
+                notes TEXT,
+                sold_at TIMESTAMP,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(branch_id, serial_number)
+            );
+        """)
     finally:
         cur.close()
         release_db_connection(conn)
@@ -734,7 +857,7 @@ def db_update_product_pricing(telegram_id: int, branch_id: int, product_name: st
         cur.close()
         release_db_connection(conn)
 
-def db_direct_pos_checkout(telegram_id: int, branch_id: int, product_name: str, qty: int, payment_method: str = "CASH", discount: float = 0.0, use_tax: bool = False) -> str:
+def db_direct_pos_checkout(telegram_id: int, branch_id: int, product_name: str, qty: int, payment_method: str = "CASH", discount: float = 0.0, use_tax: bool = False, serial_numbers: str = "") -> str:
     if qty <= 0:
         return "⚠️ Jumlah qty harus lebih dari 0."
     pm = (payment_method or "CASH").strip().upper()
@@ -756,6 +879,13 @@ def db_direct_pos_checkout(telegram_id: int, branch_id: int, product_name: str, 
         tax_amt = net_before_tax * 0.11 if use_tax else 0.0
         total_rev = net_before_tax + tax_amt
 
+        ok_sn, sn_err, used_sns = db_consume_serials_for_sale(
+            cur, branch_id, p_name, qty, parse_serial_codes(serial_numbers), sale_ref=f"POS {p_name}"
+        )
+        if not ok_sn:
+            conn.rollback()
+            return sn_err
+
         cur.execute("UPDATE products_enterprise SET stok = stok - %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s RETURNING stok;", (qty, p_name, branch_id))
         sisa_stok = cur.fetchone()[0]
 
@@ -776,8 +906,9 @@ def db_direct_pos_checkout(telegram_id: int, branch_id: int, product_name: str, 
         cur.execute("INSERT INTO audit_logs (telegram_id, action, details, branch_id) VALUES (%s, 'WEB_POS_SALE', %s, %s);", (telegram_id, audit_detail, branch_id))
         cur.execute("INSERT INTO immutable_forensics (actor_id, action_type, risk_score, details) VALUES (%s, 'WEB_POS_SALE', 10, %s);", (telegram_id, audit_detail))
         conn.commit()
+        sn_txt = f"\n• {get_serial_label()}: `{', '.join(used_sns)}`" if used_sns else ""
         alert_txt = f"\n⚠️ Stok menipis: sisa {sisa_stok} unit!" if sisa_stok <= 5 else ""
-        return f"🧾 **POS TRANSAKSI BERHASIL ({pm})**\n• {qty}x {p_name}\n• Diskon: Rp {disc_amt:,.0f} | PPN: Rp {tax_amt:,.0f}\n• Total: **Rp {total_rev:,.0f}**{alert_txt}"
+        return f"🧾 **POS TRANSAKSI BERHASIL ({pm})**\n• {qty}x {p_name}{sn_txt}\n• Diskon: Rp {disc_amt:,.0f} | PPN: Rp {tax_amt:,.0f}\n• Total: **Rp {total_rev:,.0f}**{alert_txt}"
     except Exception as e:
         try:
             conn.rollback()
@@ -788,7 +919,7 @@ def db_direct_pos_checkout(telegram_id: int, branch_id: int, product_name: str, 
         cur.close()
         release_db_connection(conn)
 
-def db_create_web_qris_pos(telegram_id: int, branch_id: int, product_name: str, qty: int, discount: float = 0.0, use_tax: bool = False) -> dict:
+def db_create_web_qris_pos(telegram_id: int, branch_id: int, product_name: str, qty: int, discount: float = 0.0, use_tax: bool = False, serial_numbers: str = "") -> dict:
     if qty <= 0:
         return {"ok": False, "message": "⚠️ Jumlah qty harus lebih dari 0."}
     conn = get_db_connection()
@@ -801,6 +932,16 @@ def db_create_web_qris_pos(telegram_id: int, branch_id: int, product_name: str, 
         p_name, price, hpp, stok = row
         if int(stok) < qty:
             return {"ok": False, "message": f"⚠️ Stok '{p_name}' kurang! Sisa: {stok} unit."}
+        if is_serial_tracking_enabled():
+            lbl_sn = get_serial_label()
+            sns_list = parse_serial_codes(serial_numbers)
+            if len(sns_list) != int(qty):
+                return {"ok": False, "message": f"⚠️ Mode {lbl_sn} aktif: masukkan tepat {qty} nomor {lbl_sn}."}
+            for sn_c in sns_list:
+                cur.execute("SELECT status FROM product_serials WHERE branch_id = %s AND UPPER(serial_number) = UPPER(%s);", (branch_id, sn_c))
+                sr = cur.fetchone()
+                if sr and sr[0] == "SOLD":
+                    return {"ok": False, "message": f"⚠️ {lbl_sn} `{sn_c}` sudah terjual."}
         base_rev = float(price) * qty
         disc_amt = min(max(float(discount or 0), 0.0), base_rev)
         net_before_tax = max(base_rev - disc_amt, 0.0)
@@ -814,6 +955,7 @@ def db_create_web_qris_pos(telegram_id: int, branch_id: int, product_name: str, 
             "price": float(price),
             "hpp": float(hpp),
             "discount": float(disc_amt),
+            "serials": parse_serial_codes(serial_numbers),
         }]
         cur.execute(
             "INSERT INTO qris_payments (order_id, telegram_id, branch_id, amount, use_tax, cart_snapshot, status) VALUES (%s, %s, %s, %s, %s, %s, 'PENDING');",
@@ -1513,6 +1655,11 @@ def settle_qris_order(order_id: str, actor_id: int = 0):
             net_base = max(base_rev - item_disc, 0.0)
             tax_amt = net_base * 0.11 if use_tax else 0.0
             total_rev = net_base + tax_amt
+            if is_serial_tracking_enabled() and it.get("serials"):
+                ok_s, err_s, _ = db_consume_serials_for_sale(cur, branch_id, p_name, qty, it.get("serials"), sale_ref=f"QRIS {order_id}")
+                if not ok_s:
+                    conn.rollback()
+                    return False, err_s
             cur.execute("UPDATE products_enterprise SET stok = stok - %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (qty, p_name, branch_id))
             try:
                 cur.execute("SELECT product_name, material_name, qty_per_unit FROM bom_recipes WHERE branch_id = %s;", (branch_id,))
@@ -2387,16 +2534,21 @@ def request_approval_for_void(telegram_id: int, branch_id: int):
         cur.close()
         release_db_connection(conn)
 
-def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: float, hpp: float, stok: int):
+def db_add_product(telegram_id: int, branch_id: int, product_name: str, price: float, hpp: float, stok: int, serial_numbers: str = ""):
     if price < hpp: return "❌ **ERROR**: Harga jual tidak boleh lebih rendah dari HPP!"
     conn = get_db_connection()
     cur = conn.cursor()
     try:
+        p_clean = product_name.strip().title()
+        sns = parse_serial_codes(serial_numbers)
         cur.execute("INSERT INTO products_enterprise (product_name, price, hpp, stok, branch_id) VALUES (%s, %s, %s, %s, %s);",
-                    (product_name.strip().title(), price, hpp, stok, branch_id))
+                    (p_clean, price, hpp, stok, branch_id))
+        if sns:
+            db_register_serials_for_product(cur, branch_id, p_clean, sns, status="AVAILABLE", note="Input saat tambah produk")
         conn.commit()
-        log_audit_action(telegram_id, "ADD_PRODUCT", f"Tambah produk {product_name}", branch_id)
-        return f"✅ **PRODUK DITAMBAHKAN**\n• Nama: {product_name.strip().title()}\n• Jual: Rp {price:,.0f}\n• Stok: {stok} unit"
+        log_audit_action(telegram_id, "ADD_PRODUCT", f"Tambah produk {p_clean}", branch_id)
+        sn_info = f"\n• {get_serial_label()} Terdaftar: `{', '.join(sns)}`" if sns else ""
+        return f"✅ **PRODUK DITAMBAHKAN**\n• Nama: {p_clean}\n• Jual: Rp {price:,.0f}\n• Stok: {stok} unit{sn_info}"
     except Exception as e:
         return f"❌ Gagal: {e}"
     finally:
@@ -2538,21 +2690,27 @@ def cart_checkout(telegram_id: int, branch_id: int, use_tax: bool = False, payme
             pass
         release_db_connection(conn)
 
-def db_add_purchase(telegram_id: int, branch_id: int, supplier_name: str, product_name: str, qty: int, total_cost: float):
+def db_add_purchase(telegram_id: int, branch_id: int, supplier_name: str, product_name: str, qty: int, total_cost: float, serial_numbers: str = ""):
     conn = get_db_connection()
     cur = conn.cursor()
     try:
+        p_clean = product_name.strip().title()
+        s_clean = supplier_name.strip().title()
+        sns = parse_serial_codes(serial_numbers)
         cur.execute("SELECT id FROM products_enterprise WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (product_name, branch_id))
         if not cur.fetchone():
             unit_cost = total_cost / qty if qty > 0 else 0
             cur.execute("INSERT INTO products_enterprise (product_name, price, hpp, stok, branch_id) VALUES (%s, %s, %s, 0, %s);",
-                        (product_name.strip().title(), unit_cost * 1.3, unit_cost, branch_id))
+                        (p_clean, unit_cost * 1.3, unit_cost, branch_id))
         cur.execute("UPDATE products_enterprise SET stok = stok + %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (qty, product_name, branch_id))
         cur.execute("INSERT INTO purchases (supplier_name, product_name, qty, total_cost, branch_id) VALUES (%s, %s, %s, %s, %s);",
-                    (supplier_name.strip().title(), product_name.strip().title(), qty, total_cost, branch_id))
+                    (s_clean, p_clean, qty, total_cost, branch_id))
+        if sns:
+            db_register_serials_for_product(cur, branch_id, p_clean, sns, status="AVAILABLE", note=f"PO {s_clean}")
         conn.commit()
-        log_audit_action(telegram_id, "PURCHASE_ORDER", f"PO ke {supplier_name} produk {product_name} ({qty} pcs)", branch_id)
-        return f"✅ **PEMBELIAN STOK BERHASIL**\n• Supplier: {supplier_name}\n• Produk: {product_name} ({qty} unit)"
+        log_audit_action(telegram_id, "PURCHASE_ORDER", f"PO ke {s_clean} produk {p_clean} ({qty} pcs)", branch_id)
+        sn_info = f"\n• {get_serial_label()} Masuk: `{', '.join(sns)}`" if sns else ""
+        return f"✅ **PEMBELIAN STOK BERHASIL**\n• Supplier: {s_clean}\n• Produk: {p_clean} ({qty} unit){sn_info}"
     except Exception as e:
         return f"❌ Gagal: {e}"
     finally:
@@ -3327,6 +3485,10 @@ def build_role_dashboard_payload(session_info: dict, requested_branch: int = Non
             conn
         )
         df_users = df_all_users_map if role == "owner" else pd.DataFrame()
+        df_serials = pd.read_sql_query(
+            "SELECT id, product_name, serial_number, status, COALESCE(notes, '') as notes, COALESCE(TO_CHAR(sold_at, 'YYYY-MM-DD HH24:MI'), '-') as sold_at FROM product_serials WHERE branch_id = %s ORDER BY id DESC LIMIT 60;",
+            conn, params=(active_b,)
+        ) if is_serial_tracking_enabled() else pd.DataFrame()
     finally:
         release_db_connection(conn)
 
@@ -3407,6 +3569,8 @@ def build_role_dashboard_payload(session_info: dict, requested_branch: int = Non
     return {
         "brand": brand,
         "qris_configured": bool(get_static_qris_payload()),
+        "track_serial": is_serial_tracking_enabled(),
+        "serial_label": get_serial_label(),
         "user": {
             "masked_id": _mask_tg_id(session_info["telegram_id"]),
             "name": _safe_web_display_name(session_info["name"], session_info["telegram_id"]),
@@ -3480,6 +3644,7 @@ def build_role_dashboard_payload(session_info: dict, requested_branch: int = Non
             }
             for r in (df_users.to_dict(orient="records") if not df_users.empty else [])
         ],
+        "serials": df_serials.to_dict(orient="records") if not df_serials.empty else [],
     }
 
 def render_enterprise_dashboard_html(brand_name: str) -> str:
@@ -4268,6 +4433,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
                 <input name="price" type="number" required placeholder="Harga Jual" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
                 <input name="stok" type="number" required placeholder="Stok Awal" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
               </div>
+              ${{dashData.track_serial ? `<input name="serial_numbers" placeholder="${{escapeHtml(dashData.serial_label)}} (pisahkan koma/baris, opsional)" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />` : ''}}
               <button type="submit" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Simpan Produk</button>
             </form>
 
@@ -4329,6 +4495,18 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
             <h3 class="text-sm font-bold text-white mb-4">Riwayat Stock Opname</h3>
             ${{tableHtml(["Produk", "Sistem → Fisik", "Selisih", "Alasan"], opRows)}}
           </div>
+          ${{dashData.track_serial ? (() => {{
+            const snRows = (dashData.serials || []).map(sn => `
+              <tr class="hover:bg-slate-800/35 transition">
+                <td class="py-2.5 px-4 font-mono font-semibold text-amber-300">${{escapeHtml(sn.serial_number)}}</td>
+                <td class="py-2.5 px-4 font-medium text-white">${{escapeHtml(sn.product_name)}}</td>
+                <td class="py-2.5 px-4"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${{sn.status === 'AVAILABLE' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-rose-500/15 text-rose-300'}}">${{escapeHtml(sn.status)}}</span></td>
+                <td class="py-2.5 px-4 text-slate-400">${{escapeHtml(sn.sold_at || '-')}}</td>
+                <td class="py-2.5 px-4 text-slate-300">${{escapeHtml(sn.notes || '-')}}</td>
+              </tr>
+            `).join("");
+            return `<div class="glass-card rounded-2xl p-6"><h3 class="text-sm font-bold text-white mb-4">Daftar ${{escapeHtml(dashData.serial_label)}}</h3>${{tableHtml([dashData.serial_label, "Produk", "Status", "Waktu Jual", "Catatan"], snRows)}}</div>`;
+          }})() : ''}}
         `;
       }} else if (currentTab === "finance") {{
         const expRows = (dashData.expenses || []).map(e => `
@@ -4537,6 +4715,22 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
               </form>
             </div>
           </div>
+              <form onsubmit="requestConfirmAction(event, 'set_serial_web', 'Konfirmasi Mode SN / Asset Klien', 'Ubah mode pelacakan Serial Number / Asset Number untuk klien ini?')" class="glass-card rounded-2xl p-4 space-y-2">
+                <div class="flex items-center justify-between">
+                  <span class="text-xs font-bold text-white">Mode Serial Number / Asset Number (Per Klien)</span>
+                  <span class="text-[10px] font-bold px-2 py-0.5 rounded-full ${{dashData.track_serial ? 'bg-teal-500/15 text-teal-300' : 'bg-slate-700 text-slate-300'}}">${{dashData.track_serial ? 'AKTIF (' + escapeHtml(dashData.serial_label) + ')' : 'NONAKTIF (F&B / QTY)'}}</span>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <select name="track_serial" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white">
+                    <option value="false" ${{!dashData.track_serial ? 'selected' : ''}}>Nonaktif (F&B / Qty Biasa)</option>
+                    <option value="true" ${{dashData.track_serial ? 'selected' : ''}}>Aktif (Wajib SN / Asset)</option>
+                  </select>
+                  <input name="serial_label" value="${{escapeHtml(dashData.serial_label || 'SN / Asset No')}}" placeholder="Label (mis. SN / IMEI / Asset)" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
+                  <button type="submit" class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 text-xs font-bold cursor-pointer">Simpan Mode Klien</button>
+                </div>
+              </form>
+            </div>
+          </div>
           <div class="glass-card rounded-2xl p-6">
             <h3 class="text-sm font-bold text-white mb-4">Daftar Akun Aktif (Owner)</h3>
             ${{tableHtml(["Nama", "ID (Tersamar)", "Role", "Cabang", "Status"], userRows)}}
@@ -4594,6 +4788,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
                   <input name="use_tax" type="checkbox" class="accent-amber-400" /> PPN 11%
                 </label>
               </div>
+              ${{dashData.track_serial ? `<input name="serial_numbers" required placeholder="Input ${{escapeHtml(dashData.serial_label)}} sesuai Qty (pisahkan koma)" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-amber-500/40 text-xs text-white" />` : ''}}
               <button type="submit" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Proses Transaksi POS</button>
             </form>
 
@@ -5325,7 +5520,8 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None)):
             str(body.get("product_name") or "").strip(),
             float(body.get("price") or 0),
             float(body.get("hpp") or 0),
-            int(body.get("stok") or 0)
+            int(body.get("stok") or 0),
+            str(body.get("serial_numbers") or "").strip()
         )
         return {"status": "ok", "message": res}
 
@@ -5435,12 +5631,13 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None)):
         qty_val = int(body.get("qty") or 1)
         disc_val = float(body.get("discount") or 0)
         tax_val = str(body.get("use_tax") or "").lower() in ("true", "1", "on", "yes")
+        sn_val = str(body.get("serial_numbers") or "").strip()
         if pm_val == "QRIS":
-            qris_res = await asyncio.to_thread(db_create_web_qris_pos, uid, b_id, p_name_val, qty_val, disc_val, tax_val)
+            qris_res = await asyncio.to_thread(db_create_web_qris_pos, uid, b_id, p_name_val, qty_val, disc_val, tax_val, sn_val)
             if not qris_res.get("ok"):
                 raise HTTPException(status_code=400, detail=qris_res.get("message", "Gagal membuat QRIS."))
             return {"status": "ok", "message": qris_res["message"], "qris": qris_res}
-        res = await asyncio.to_thread(db_direct_pos_checkout, uid, b_id, p_name_val, qty_val, pm_val, disc_val, tax_val)
+        res = await asyncio.to_thread(db_direct_pos_checkout, uid, b_id, p_name_val, qty_val, pm_val, disc_val, tax_val, sn_val)
         return {"status": "ok", "message": res}
 
     if act == "confirm_qris_web":
@@ -5550,6 +5747,14 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None)):
         if role != "owner":
             raise HTTPException(status_code=403, detail="Khusus Owner.")
         res = await asyncio.to_thread(db_set_qris_static, uid, str(body.get("qris_static") or "").strip(), b_id)
+        return {"status": "ok", "message": res}
+
+    if act == "set_serial_web":
+        if role != "owner":
+            raise HTTPException(status_code=403, detail="Khusus Owner.")
+        en_flag = _parse_bool_flag(str(body.get("track_serial") or "false"), False)
+        lbl_str = str(body.get("serial_label") or get_serial_label()).strip()
+        res = await asyncio.to_thread(db_set_serial_config, uid, en_flag, lbl_str, b_id)
         return {"status": "ok", "message": res}
 
     if act == "add_branch_web":
@@ -6098,6 +6303,18 @@ async def process_text_command(update: Update, context: ContextTypes.DEFAULT_TYP
             return await update.message.reply_text("⛔ Hanya Owner yang dapat mengatur QRIS statis toko.")
         raw_qris = full_text[len("set qris"):].strip()
         msg = db_set_qris_static(user_id, raw_qris, branch_id)
+        return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
+
+    if user_text.startswith("set sn"):
+        if role != 'owner':
+            return await update.message.reply_text("⛔ Hanya Owner yang dapat mengatur mode SN/Asset klien.")
+        rest_sn = full_text[len("set sn"):].strip()
+        parts_sn = rest_sn.split(None, 1)
+        if not parts_sn:
+            return await update.message.reply_text("⚠️ Format: `set sn on [Label]` atau `set sn off`", parse_mode="Markdown")
+        en_sn = _parse_bool_flag(parts_sn[0], False)
+        lbl_sn = parts_sn[1].strip() if len(parts_sn) > 1 else get_serial_label()
+        msg = db_set_serial_config(user_id, en_sn, lbl_sn, branch_id)
         return await update.message.reply_text(msg[:4000], parse_mode="Markdown")
 
     if user_text.startswith("wa tagih"):
