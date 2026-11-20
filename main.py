@@ -3710,9 +3710,12 @@ def authenticate_web_user(name_input: str, pin_input: str):
     conn = get_db_connection()
     cur = conn.cursor()
     try:
+        cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS display_name VARCHAR(255);")
+        cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS shift_pin VARCHAR(100);")
+        cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS status VARCHAR(20) DEFAULT 'ACTIVE';")
         for admin_id in ADMIN_IDS:
             cur.execute(
-                "INSERT INTO users (telegram_id, display_name, role, branch_id, shift_pin, status) VALUES (%s, %s, 'owner', 1, %s, 'ACTIVE') ON CONFLICT (telegram_id) DO NOTHING;",
+                "INSERT INTO users (telegram_id, display_name, role, branch_id, shift_pin, status) VALUES (%s, %s, 'owner', 1, %s, 'ACTIVE') ON CONFLICT (telegram_id) DO UPDATE SET status = 'ACTIVE', role = CASE WHEN users.role IS NULL OR users.role = '' THEN 'owner' ELSE users.role END;",
                 (admin_id, f"Owner_{admin_id}", DEFAULT_INITIAL_PIN)
             )
         is_numeric_id = bool(re.fullmatch(r'\d+', clean_name))
@@ -4695,9 +4698,10 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
           headers: {{ "Content-Type": "application/json" }},
           body: JSON.stringify({{ name: nameVal, pin: pinVal }})
         }});
-        const json = await res.json();
+        let json = {{}};
+        try {{ json = await res.json(); }} catch (_) {{}}
         if (!res.ok) {{
-          errEl.textContent = json.detail || "Login gagal.";
+          errEl.textContent = (json.detail || "Login gagal.") + ` (HTTP ${{res.status}})`;
           errEl.classList.remove("hidden");
           return;
         }}
@@ -6188,13 +6192,21 @@ async def serve_customer_qris_display(branch_id: int = 1):
 @app_api.post("/api/web/login")
 async def web_login_endpoint(request: Request):
     client_ip = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "unknown")).split(",")[0].strip()
-    if not check_web_login_rate_limit(client_ip):
-        raise HTTPException(status_code=429, detail="Terlalu banyak percobaan login. Silakan coba lagi beberapa menit lagi.")
-    body = await request.json()
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Format data login tidak valid.")
     name_val = str(body.get("name") or "").strip()
     pin_val = str(body.get("pin") or "").strip()
-    user_info, err_msg = await asyncio.to_thread(authenticate_web_user, name_val, pin_val)
+    if not name_val or not pin_val:
+        raise HTTPException(status_code=400, detail="Username dan PIN wajib diisi.")
+    try:
+        user_info, err_msg = await asyncio.to_thread(authenticate_web_user, name_val, pin_val)
+    except Exception as e:
+        logger.error(f"WEB LOGIN DB/AUTH ERROR for '{name_val}': {e}")
+        raise HTTPException(status_code=500, detail=f"Kesalahan server saat autentikasi: {e}")
     if err_msg or not user_info:
+        logger.warning(f"WEB LOGIN REJECTED for '{name_val}' from {client_ip}: {err_msg}")
         raise HTTPException(status_code=401, detail=err_msg or "Login gagal.")
     clear_web_login_attempts(client_ip)
     token = _create_web_session(user_info)
