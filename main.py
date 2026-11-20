@@ -278,8 +278,8 @@ def sync_offline_queue_to_cloud():
             try:
                 if action_type == "CHECKOUT":
                     cur_pg.execute(
-                        "INSERT INTO sales_transactions (telegram_id, product_name, qty, total_revenue, total_hpp, tax, discount, payment_method, branch_id, status) VALUES (%s, %s, %s, %s, %s, %s, 0, 'QRIS', %s, 'ACTIVE');",
-                        (data['telegram_id'], data['product_name'], data['qty'], data['total_revenue'], data['total_hpp'], data['tax'], data['branch_id'])
+                        "INSERT INTO sales_transactions (telegram_id, product_name, qty, total_revenue, total_hpp, tax, discount, payment_method, branch_id, status) VALUES (%s, %s, %s, %s, %s, %s, 0, %s, %s, 'ACTIVE');",
+                        (data['telegram_id'], data['product_name'], data['qty'], data['total_revenue'], data['total_hpp'], data['tax'], data.get('payment_method', 'CASH'), data['branch_id'])
                     )
                     conn_pg.commit()
                 elif action_type == "EXPENSE":
@@ -1380,7 +1380,7 @@ def settle_qris_order(order_id: str, actor_id: int = 0):
             total_rev = base_rev + tax_amt
             cur.execute("UPDATE products_enterprise SET stok = stok - %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (qty, p_name, branch_id))
             cur.execute(
-                "INSERT INTO sales_transactions (telegram_id, product_name, qty, total_revenue, total_hpp, tax, discount, branch_id, status) VALUES (%s, %s, %s, %s, %s, %s, 0, %s, 'ACTIVE');",
+                "INSERT INTO sales_transactions (telegram_id, product_name, qty, total_revenue, total_hpp, tax, discount, payment_method, branch_id, status) VALUES (%s, %s, %s, %s, %s, %s, 0, 'QRIS', %s, 'ACTIVE');",
                 (tg_id, p_name, qty, total_rev, hpp * qty, tax_amt, branch_id)
             )
             summary += f"• {qty}x {p_name} = Rp {total_rev:,.0f}\n"
@@ -2900,66 +2900,148 @@ def _get_web_chat_history(key: str) -> list:
     except Exception:
         return WEB_CHAT_HISTORY.get(key, [])
 
+def db_get_all_branches_stock_report() -> str:
+    branches = sorted(BRANCH_CACHE.items()) if BRANCH_CACHE else [(1, "Cabang Pusat"), (2, "Cabang Lahat")]
+    parts = [db_get_branch_stock_report(bid) for bid, _ in branches]
+    return "\n\n".join(parts)
+
+def _detect_web_chat_branch(prompt_text: str, default_b_id: int, role: str):
+    """Deteksi target cabang dari pesan chat web. Khusus Owner bisa pilih cabang spesifik atau None (semua cabang)."""
+    if role != "owner":
+        return default_b_id
+    low = (prompt_text or "").strip().lower()
+    if any(k in low for k in ["semua cabang", "seluruh cabang", "semuanya", "all cabang", "all branch", "konsolidasi", "semua stok"]):
+        return None
+    for cid, cname in BRANCH_CACHE.items():
+        c_low = (cname or "").lower()
+        short_name = c_low.replace("cabang ", "").strip()
+        if c_low and c_low in low:
+            return int(cid)
+        if short_name and len(short_name) >= 3 and re.search(r'\b' + re.escape(short_name) + r'\b', low):
+            return int(cid)
+    m_num = re.search(r'cabang\s*(?:id\s*)?(\d+)', low)
+    if m_num:
+        cand = int(m_num.group(1))
+        if not BRANCH_CACHE or cand in BRANCH_CACHE:
+            return cand
+    return default_b_id
+
+def _build_live_db_context_for_web_chat(role: str, target_b_id) -> str:
+    """Ambil ringkasan data asli dari PostgreSQL agar AI chat web 100% akurat dan anti-halusinasi."""
+    conn = get_db_connection()
+    try:
+        branches_info = ", ".join([f"ID {k}: {v}" for k, v in sorted(BRANCH_CACHE.items())]) or "ID 1: Cabang Pusat, ID 2: Cabang Lahat"
+        if role == "owner" and target_b_id is None:
+            df_prod = pd.read_sql_query("SELECT branch_id, product_name, price, hpp, stok FROM products_enterprise ORDER BY branch_id, product_name LIMIT 80;", conn)
+            df_sales = pd.read_sql_query("SELECT branch_id, COALESCE(SUM(total_revenue),0) as omset, COALESCE(SUM(total_hpp),0) as hpp, COALESCE(SUM(tax),0) as tax, COALESCE(SUM(qty),0) as qty FROM sales_transactions WHERE status = 'ACTIVE' GROUP BY branch_id ORDER BY branch_id;", conn)
+            df_exp = pd.read_sql_query("SELECT branch_id, COALESCE(SUM(amount),0) as exp FROM expenses GROUP BY branch_id ORDER BY branch_id;", conn)
+            scope_lbl = "SEMUA CABANG (Akses Penuh Owner)"
+        else:
+            eff_b = int(target_b_id or 1)
+            df_prod = pd.read_sql_query("SELECT branch_id, product_name, price, hpp, stok FROM products_enterprise WHERE branch_id = %s ORDER BY product_name LIMIT 80;", conn, params=(eff_b,))
+            df_sales = pd.read_sql_query("SELECT branch_id, COALESCE(SUM(total_revenue),0) as omset, COALESCE(SUM(total_hpp),0) as hpp, COALESCE(SUM(tax),0) as tax, COALESCE(SUM(qty),0) as qty FROM sales_transactions WHERE branch_id = %s AND status = 'ACTIVE' GROUP BY branch_id;", conn, params=(eff_b,))
+            df_exp = pd.read_sql_query("SELECT branch_id, COALESCE(SUM(amount),0) as exp FROM expenses WHERE branch_id = %s GROUP BY branch_id;", conn, params=(eff_b,))
+            scope_lbl = f"{BRANCH_CACHE.get(eff_b, f'Cabang {eff_b}')} (ID: {eff_b})"
+    finally:
+        release_db_connection(conn)
+
+    prod_txt = df_prod.to_dict(orient="records") if not df_prod.empty else "KOSONG (belum ada produk di database)"
+    sales_txt = df_sales.to_dict(orient="records") if not df_sales.empty else "Belum ada transaksi penjualan aktif"
+    exp_txt = df_exp.to_dict(orient="records") if not df_exp.empty else "Belum ada catatan pengeluaran"
+    return (
+        f"Daftar Cabang Terdaftar: {branches_info}\n"
+        f"Cakupan Data Live Saat Ini: {scope_lbl}\n"
+        f"- Data Produk & Stok Asli (PostgreSQL): {prod_txt}\n"
+        f"- Ringkasan Penjualan Asli (PostgreSQL): {sales_txt}\n"
+        f"- Ringkasan Pengeluaran Asli (PostgreSQL): {exp_txt}"
+    )
+
 def _run_web_ai_reply(uid: int, role: str, b_id: int, prompt_text: str) -> str:
     add_to_memory(uid, "WebUser", prompt_text)
     low = prompt_text.strip().lower()
+    target_b_id = _detect_web_chat_branch(prompt_text, b_id, role)
+    eff_b = int(target_b_id) if target_b_id is not None else int(b_id)
 
     # Fast-path perintah langsung tanpa pemanggilan AI ganda
     if low in ("list user", "daftar akun", "list akun"):
         if role != "owner":
             return "⛔ Daftar akun aktif hanya tersedia untuk Owner."
         return db_list_active_users()
-    if low in ("cek stok", "stok", "lihat stok"):
-        return db_get_branch_stock_report(b_id)
-    if low in ("forecast", "prediksi stok", "ramal stok"):
+    if any(k in low for k in ["konsolidasi", "master konsolidasi", "laporan semua cabang", "omset semua cabang"]):
+        if role != "owner":
+            return "⛔ Konsolidasi lintas cabang khusus Owner."
+        return db_get_master_consolidation()
+    if any(k in low for k in ["cek stok", "lihat stok", "stok barang", "daftar produk", "inventaris"]) or low in ("stok", "semuanya"):
+        if role == "owner" and target_b_id is None:
+            return db_get_all_branches_stock_report()
+        return db_get_branch_stock_report(eff_b)
+    if re.fullmatch(r'(?:cek\s+)?cabang\s*(?:id\s*)?[a-z0-9\s]+', low):
+        if role == "owner" and target_b_id is None:
+            return db_get_all_branches_stock_report()
+        return db_get_branch_stock_report(eff_b)
+    if any(k in low for k in ["forecast", "prediksi stok", "ramal stok"]):
         if role == "cashier":
             return "⛔ Akses ditolak."
-        return db_get_stock_forecasting(b_id)
-    if low in ("pajak", "ppn", "cek pajak"):
+        return db_get_stock_forecasting(eff_b)
+    if any(k in low for k in ["cek pajak", "laporan pajak"]) or low in ("pajak", "ppn"):
         if role not in ("owner", "manager"):
             return "⛔ Akses ditolak (Khusus Owner/Manager)."
-        return db_get_tax_compliance_report(b_id)
-    if low in ("balancing", "balancing stok"):
+        return db_get_tax_compliance_report(eff_b)
+    if any(k in low for k in ["balancing", "balancing stok"]):
         if role not in ("owner", "manager", "staff_gudang"):
             return "⛔ Akses ditolak."
         return db_get_stock_balancing_recommendation()
-    if low in ("hutang list", "daftar hutang"):
+    if low in ("hutang list", "daftar hutang", "cek hutang"):
         if role not in ("owner", "manager"):
             return "⛔ Akses ditolak (Khusus Owner/Manager)."
-        return db_manage_supplier_payable("LIST", b_id, "", 0)
-    if low in ("piutang list", "daftar piutang"):
+        return db_manage_supplier_payable("LIST", eff_b, "", 0)
+    if low in ("piutang list", "daftar piutang", "cek piutang"):
         if role not in ("owner", "manager"):
             return "⛔ Akses ditolak (Khusus Owner/Manager)."
-        return db_manage_credit_ledger("LIST", b_id, "", 0)
-    if low in ("bom list", "bahan list", "daftar bom"):
+        return db_manage_credit_ledger("LIST", eff_b, "", 0)
+    if low in ("bom list", "bahan list", "daftar bom", "cek bom"):
         if role not in ("owner", "manager", "staff_gudang"):
             return "⛔ Akses ditolak."
-        return db_manage_bom_and_materials("LIST", b_id, "")
+        return db_manage_bom_and_materials("LIST", eff_b, "")
     if low in ("hr slip", "rekap gaji", "slip gaji"):
         if role not in ("owner", "manager"):
             return "⛔ Akses ditolak (Khusus Owner/Manager)."
-        return db_hr_manage("SLIP", b_id, "", uid)
+        return db_hr_manage("SLIP", eff_b, "", uid)
     if low.startswith("simulasi ") or low.startswith("what if ") or low.startswith("what-if "):
         if role not in ("owner", "manager"):
             return "⛔ Simulasi What-If khusus Owner/Manager."
-        ans = run_ai_what_if_simulator(prompt_text, b_id)
+        ans = run_ai_what_if_simulator(prompt_text, eff_b)
         add_to_memory(uid, "WebAI", ans)
         return ans
     if any(k in low for k in ["dead stock", "dead-stock", "bundling"]):
         if role not in ("owner", "manager"):
             return "⛔ Akses ditolak (Khusus Owner/Manager)."
-        ans = db_get_dead_stock_bundling(b_id)
+        ans = db_get_dead_stock_bundling(eff_b)
         add_to_memory(uid, "WebAI", ans)
         return ans
 
-    # Panggilan tunggal ke Gemini agar respon chat web cepat (hindari double-call intent + jawaban)
+    # Panggilan tunggal ke Gemini dengan data LIVE dari PostgreSQL (anti-halusinasi)
     if role in ("owner", "manager") and any(w in low for w in ["saran", "strategi", "evaluasi", "bagaimana", "pendapat", "konsul", "laba", "omset", "margin", "performa"]):
-        reply = ask_ai_strategic_consultant(prompt_text, b_id, uid)
+        reply = ask_ai_strategic_consultant(prompt_text, eff_b, uid)
         add_to_memory(uid, "WebAI", reply)
         return reply
 
+    live_ctx = _build_live_db_context_for_web_chat(role, target_b_id)
+    role_rule = (
+        "User adalah OWNER dengan akses PENUH ke SEMUA cabang. JANGAN PERNAH mengatakan bahwa user hanya bisa mengakses 1 cabang."
+        if role == "owner"
+        else f"User memiliki role {role.upper()} yang hanya berwenang atas Cabang ID {b_id}."
+    )
     res = call_gemini_ai(
-        f"Kamu adalah asisten {get_brand_name()} (Role user: {role}, Cabang ID: {b_id}). Riwayat:\n{get_memory_context(uid)}\nPesan user: {prompt_text}\nJawab ringkas, jelas, dan langsung pada inti dalam Bahasa Indonesia."
+        f"Kamu adalah asisten {get_brand_name()}.\n"
+        f"ATURAN WAJIB:\n"
+        f"1. {role_rule}\n"
+        f"2. WAJIB hanya gunakan data nyata dari DATA DATABASE LIVE di bawah ini. DILARANG KERAS mengarang nama produk, jumlah stok, atau angka fiktif jika tidak ada di database.\n"
+        f"3. Jika suatu cabang belum memiliki produk/transaksi di database, katakan dengan jujur bahwa datanya masih kosong.\n\n"
+        f"DATA DATABASE LIVE (POSTGRESQL):\n{live_ctx}\n\n"
+        f"Riwayat Chat:\n{get_memory_context(uid)}\n"
+        f"Pesan User: {prompt_text}\n"
+        f"Jawab ringkas, akurat, dan langsung pada inti dalam Bahasa Indonesia."
     )
     ans = (res.text or "").strip()
     add_to_memory(uid, "WebAI", ans)
