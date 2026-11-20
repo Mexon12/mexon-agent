@@ -2988,21 +2988,67 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <style>
+    :root {{
+      color-scheme: dark;
+    }}
     body {{
-      font-family: 'Inter', sans-serif;
-      background: radial-gradient(circle at 15% 10%, rgba(20, 184, 166, 0.10), transparent 38%),
-                  radial-gradient(circle at 85% 0%, rgba(245, 158, 11, 0.12), transparent 42%),
-                  #060911;
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      background-color: #050811;
+      background-image:
+        radial-gradient(ellipse 65% 45% at 12% 6%, rgba(20, 184, 166, 0.13), transparent 55%),
+        radial-gradient(ellipse 60% 45% at 88% 4%, rgba(245, 158, 11, 0.14), transparent 55%),
+        linear-gradient(to bottom, rgba(15, 23, 42, 0.25), rgba(5, 8, 17, 0.95));
       color: #e2e8f0;
+      letter-spacing: -0.01em;
+    }}
+    .num-tabular {{
+      font-variant-numeric: tabular-nums;
     }}
     .glass-card {{
-      background: linear-gradient(145deg, rgba(15, 23, 42, 0.86) 0%, rgba(9, 14, 26, 0.90) 100%);
-      backdrop-filter: blur(16px);
+      background: linear-gradient(160deg, rgba(17, 25, 46, 0.88) 0%, rgba(8, 13, 25, 0.94) 100%);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
       border: 1px solid rgba(148, 163, 184, 0.14);
-      box-shadow: 0 12px 32px -12px rgba(0, 0, 0, 0.65);
+      box-shadow:
+        inset 0 1px 0 0 rgba(255, 255, 255, 0.06),
+        0 18px 38px -18px rgba(0, 0, 0, 0.75);
+      transition: border-color 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease;
+    }}
+    .glass-card:hover {{
+      border-color: rgba(245, 158, 11, 0.24);
     }}
     .gold-border {{
       border-color: rgba(245, 158, 11, 0.32);
+      box-shadow:
+        inset 0 1px 0 0 rgba(251, 191, 36, 0.14),
+        0 20px 44px -16px rgba(0, 0, 0, 0.8);
+    }}
+    .btn-gold {{
+      background: linear-gradient(135deg, #fbbf24 0%, #f59e0b 55%, #d97706 100%);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 8px 20px -6px rgba(245, 158, 11, 0.35);
+    }}
+    .btn-gold:hover {{
+      background: linear-gradient(135deg, #fcd34d 0%, #fbbf24 55%, #f59e0b 100%);
+    }}
+    input, select {{
+      font-variant-numeric: tabular-nums;
+    }}
+    input:focus, select:focus {{
+      box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.14);
+    }}
+    ::-webkit-scrollbar {{
+      width: 6px;
+      height: 6px;
+    }}
+    ::-webkit-scrollbar-track {{
+      background: rgba(15, 23, 42, 0.4);
+    }}
+    ::-webkit-scrollbar-thumb {{
+      background: rgba(100, 116, 139, 0.35);
+      border-radius: 9999px;
+    }}
+    ::-webkit-scrollbar-thumb:hover {{
+      background: rgba(245, 158, 11, 0.55);
     }}
   </style>
 </head>
@@ -3012,7 +3058,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
   <div id="loginScreen" class="min-h-screen flex items-center justify-center p-4">
     <div class="w-full max-w-sm glass-card rounded-2xl p-6 gold-border">
       <div class="flex items-center gap-2.5 mb-4">
-        <div class="w-9 h-9 rounded-lg bg-gradient-to-br from-amber-400 via-amber-500 to-teal-400 text-slate-950 font-extrabold flex items-center justify-center text-sm">
+        <div class="w-9 h-9 rounded-lg btn-gold text-slate-950 font-extrabold flex items-center justify-center text-sm">
           MX
         </div>
         <div class="min-w-0">
@@ -3038,7 +3084,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         </div>
         <div id="loginError" class="hidden text-[11px] text-rose-300 bg-rose-950/60 border border-rose-800/60 rounded-xl px-3 py-2"></div>
         <button type="submit" id="loginBtn"
-          class="w-full py-2 px-4 rounded-xl bg-gradient-to-r from-amber-400 to-amber-500 hover:from-amber-300 hover:to-amber-400 text-slate-950 font-bold text-xs shadow-md shadow-amber-500/20 transition cursor-pointer">
+          class="w-full py-2.5 px-4 rounded-xl btn-gold text-slate-950 font-bold text-xs tracking-wide transition cursor-pointer">
           Masuk
         </button>
       </form>
@@ -3059,7 +3105,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
     <aside class="w-full lg:w-64 glass-card border-b lg:border-b-0 lg:border-r border-slate-800/80 p-5 flex flex-col justify-between">
       <div>
         <div class="flex items-center gap-3 pb-5 border-b border-slate-800/80">
-          <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-amber-400 via-amber-500 to-teal-400 text-slate-950 font-extrabold flex items-center justify-center shadow-md shadow-amber-500/15">
+          <div class="w-10 h-10 rounded-xl btn-gold text-slate-950 font-extrabold flex items-center justify-center">
             MX
           </div>
           <div>
@@ -3080,7 +3126,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
           <div id="sideBranchLabel" class="text-slate-400 text-[11px]">-</div>
         </div>
         <div class="flex gap-2">
-          <button onclick="openPinModal()" class="flex-1 py-2 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 transition cursor-pointer">
+          <button onclick="openPinModal()" class="flex-1 py-2 px-3 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-700/70 text-xs font-medium text-slate-200 transition cursor-pointer">
             Ganti PIN
           </button>
           <button onclick="requestConfirmLogout()" class="py-2 px-3 rounded-lg bg-rose-950/60 hover:bg-rose-900/70 border border-rose-800/50 text-xs font-medium text-rose-300 transition cursor-pointer">
@@ -3092,14 +3138,14 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
 
     <!-- CONTENT AREA -->
     <main class="flex-1 p-5 lg:p-8 space-y-6 overflow-y-auto">
-      <header class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+      <header class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 pb-2 border-b border-slate-800/60">
         <div>
           <h2 id="pageHeading" class="text-2xl font-bold text-white tracking-tight">Executive Overview</h2>
           <p id="pageSubheading" class="text-xs text-slate-400 mt-0.5">Data real-time terhubung dengan PostgreSQL & AI Agent Mexon</p>
         </div>
         <div class="flex items-center gap-3">
-          <select id="branchSelector" onchange="loadDashboardData()" class="hidden px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs font-medium text-white focus:outline-none focus:border-amber-400"></select>
-          <button id="refreshDataBtn" onclick="loadDashboardData()" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-amber-300 transition cursor-pointer flex items-center gap-2">
+          <select id="branchSelector" onchange="loadDashboardData()" class="hidden px-3.5 py-2 rounded-xl bg-slate-900/90 border border-slate-700/80 text-xs font-medium text-white focus:outline-none focus:border-amber-400 transition"></select>
+          <button id="refreshDataBtn" onclick="loadDashboardData()" class="px-4 py-2 rounded-xl bg-slate-800/90 hover:bg-slate-700 border border-slate-700/80 text-xs font-semibold text-amber-300 transition cursor-pointer flex items-center gap-2">
             <span id="refreshSpinner" class="hidden w-3.5 h-3.5 rounded-full border-2 border-amber-300 border-t-transparent animate-spin"></span>
             <span id="refreshBtnLabel">Refresh Data</span>
           </button>
@@ -3129,7 +3175,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
       </div>
       <div class="flex justify-end gap-2">
         <button onclick="closeConfirmModal()" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-300 cursor-pointer">Batal</button>
-        <button id="confirmProceedBtn" onclick="proceedConfirmedAction()" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer">Ya, Konfirmasi</button>
+        <button id="confirmProceedBtn" onclick="proceedConfirmedAction()" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Ya, Konfirmasi</button>
       </div>
     </div>
   </div>
@@ -3144,7 +3190,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
       <div id="pinModalMsg" class="hidden text-xs mb-3"></div>
       <div class="flex justify-end gap-2">
         <button onclick="closePinModal()" class="px-4 py-2 rounded-xl bg-slate-800 text-xs font-medium text-slate-300 cursor-pointer">Batal</button>
-        <button onclick="requestConfirmPinChange()" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer">Simpan PIN</button>
+        <button onclick="requestConfirmPinChange()" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Simpan PIN</button>
       </div>
     </div>
   </div>
@@ -3369,7 +3415,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
           <button onclick="switchTab('${{m}}')"
             class="w-full text-left px-3.5 py-2.5 rounded-xl text-xs font-semibold transition cursor-pointer flex items-center justify-between ${{
               active
-                ? "bg-amber-500/15 text-amber-300 border border-amber-500/40"
+                ? "bg-amber-500/15 text-amber-300 border border-amber-500/40 shadow-sm"
                 : "text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent"
             }}">
             <span>${{escapeHtml(meta.label)}}</span>
@@ -3397,8 +3443,8 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         const cls = toneMap[k.tone] || toneMap.slate;
         return `
           <div class="glass-card rounded-2xl p-5 border ${{cls}}">
-            <div class="text-xs font-medium text-slate-400">${{escapeHtml(k.label)}}</div>
-            <div class="text-2xl font-extrabold mt-1.5 ${{cls.split(' ')[0]}}">${{escapeHtml(k.value)}}</div>
+            <div class="text-[11px] uppercase tracking-wider font-semibold text-slate-400">${{escapeHtml(k.label)}}</div>
+            <div class="text-2xl font-extrabold mt-1.5 num-tabular tracking-tight ${{cls.split(' ')[0]}}">${{escapeHtml(k.value)}}</div>
           </div>
         `;
       }}).join("");
@@ -3407,13 +3453,13 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
     function tableHtml(headers, rowsHtml) {{
       return `
         <div class="overflow-x-auto rounded-xl border border-slate-800/80">
-          <table class="w-full text-left border-collapse text-xs">
+          <table class="w-full text-left border-collapse text-xs num-tabular">
             <thead>
-              <tr class="bg-slate-900/90 text-slate-400 uppercase tracking-wider border-b border-slate-800">
+              <tr class="bg-slate-900/95 text-slate-400 uppercase tracking-wider border-b border-slate-800">
                 ${{headers.map(h => `<th class="py-3 px-4 font-semibold">${{escapeHtml(h)}}</th>`).join("")}}
               </tr>
             </thead>
-            <tbody class="divide-y divide-slate-800/60 bg-slate-950/40">
+            <tbody class="divide-y divide-slate-800/60 bg-slate-950/45">
               ${{rowsHtml || `<tr><td colspan="${{headers.length}}" class="py-6 text-center text-slate-500">Belum ada data.</td></tr>`}}
             </tbody>
           </table>
@@ -3428,7 +3474,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
 
       if (currentTab === "overview") {{
         const salesRows = (dashData.sales || []).slice(0, 8).map(s => `
-          <tr class="hover:bg-slate-800/30">
+          <tr class="hover:bg-slate-800/35 transition">
             <td class="py-2.5 px-4 font-medium text-white">${{escapeHtml(s.product_name)}}</td>
             <td class="py-2.5 px-4 text-slate-300">${{escapeHtml(s.qty)}} pcs</td>
             <td class="py-2.5 px-4 text-emerald-400 font-semibold">${{fmtRp(s.total_revenue)}}</td>
@@ -3444,9 +3490,9 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
             </div>
             <div class="glass-card rounded-2xl p-6 space-y-3">
               <h3 class="text-sm font-bold text-white">Ringkasan Stok Cabang</h3>
-              <div class="space-y-2 max-h-64 overflow-y-auto pr-1">
+              <div class="space-y-2 max-h-64 overflow-y-auto pr-1 num-tabular">
                 ${{(dashData.products || []).map(p => `
-                  <div class="flex items-center justify-between p-3 rounded-xl bg-slate-900/70 border border-slate-800/80">
+                  <div class="flex items-center justify-between p-3 rounded-xl bg-slate-900/75 border border-slate-800/80">
                     <div>
                       <div class="text-xs font-semibold text-white">${{escapeHtml(p.product_name)}}</div>
                       <div class="text-[11px] text-slate-400">${{fmtRp(p.price)}}</div>
@@ -3470,20 +3516,20 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
               <h3 class="text-sm font-bold text-white">Chat Langsung dengan AI Agent (${{escapeHtml(dashData.brand)}})</h3>
               <span class="text-[11px] text-teal-300 font-medium">Role: ${{escapeHtml(dashData.user.role.toUpperCase())}}</span>
             </div>
-            <div id="webChatMessages" class="h-80 overflow-y-auto p-4 rounded-xl bg-slate-950/60 border border-slate-800 space-y-3 text-xs">
+            <div id="webChatMessages" class="h-80 overflow-y-auto p-4 rounded-xl bg-slate-950/75 border border-slate-800/90 shadow-inner space-y-3 text-xs">
               <div class="text-slate-400 animate-pulse">Memuat riwayat chat...</div>
             </div>
             <form onsubmit="sendWebChatDirect(event)" class="flex gap-2">
               <input id="webChatInput" required placeholder="Tanya strategi, simulasi, cek stok, atau ketik 'list user'..."
-                class="flex-1 px-4 py-2.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-amber-400" />
-              <button id="webChatSubmitBtn" type="submit" class="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer transition">Kirim Chat</button>
+                class="flex-1 px-4 py-2.5 rounded-xl bg-slate-900/90 border border-slate-700/80 text-xs text-white focus:outline-none focus:border-amber-400 transition" />
+              <button id="webChatSubmitBtn" type="submit" class="px-5 py-2.5 rounded-xl btn-gold text-slate-950 text-xs font-bold tracking-wide cursor-pointer transition">Kirim Chat</button>
             </form>
           </div>
         `;
         loadWebChatHistory();
       }} else if (currentTab === "inventory") {{
         const prodRows = (dashData.products || []).map(p => `
-          <tr>
+          <tr class="hover:bg-slate-800/35 transition">
             <td class="py-2.5 px-4 font-medium text-white">${{escapeHtml(p.product_name)}}</td>
             <td class="py-2.5 px-4 text-slate-300">${{fmtRp(p.hpp)}}</td>
             <td class="py-2.5 px-4 text-amber-300 font-semibold">${{fmtRp(p.price)}}</td>
@@ -3491,20 +3537,20 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
           </tr>
         `).join("");
         const rawRows = (dashData.raw_materials || []).map(m => `
-          <tr>
+          <tr class="hover:bg-slate-800/35 transition">
             <td class="py-2.5 px-4 font-medium text-white">${{escapeHtml(m.material_name)}}</td>
             <td class="py-2.5 px-4 text-emerald-300 font-semibold">${{Number(m.stock_qty).toLocaleString("id-ID")}} ${{escapeHtml(m.unit)}}</td>
           </tr>
         `).join("");
         const bomRows = (dashData.bom_recipes || []).map(b => `
-          <tr>
+          <tr class="hover:bg-slate-800/35 transition">
             <td class="py-2.5 px-4 font-medium text-white">${{escapeHtml(b.product_name)}}</td>
             <td class="py-2.5 px-4 text-slate-300">${{escapeHtml(b.material_name)}}</td>
             <td class="py-2.5 px-4 text-amber-300 font-semibold">${{escapeHtml(b.qty_per_unit)}} / unit</td>
           </tr>
         `).join("");
         const opRows = (dashData.opname_logs || []).map(o => `
-          <tr>
+          <tr class="hover:bg-slate-800/35 transition">
             <td class="py-2.5 px-4 font-medium text-white">${{escapeHtml(o.product_name)}}</td>
             <td class="py-2.5 px-4 text-slate-400">${{escapeHtml(o.system_qty)}} → ${{escapeHtml(o.physical_qty)}}</td>
             <td class="py-2.5 px-4 font-bold ${{o.diff_qty < 0 ? 'text-rose-400' : 'text-emerald-400'}}">${{o.diff_qty > 0 ? '+' : ''}}${{escapeHtml(o.diff_qty)}}</td>
@@ -3523,7 +3569,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
                 <input name="price" type="number" required placeholder="Harga Jual" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
                 <input name="stok" type="number" required placeholder="Stok Awal" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
               </div>
-              <button type="submit" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer">Simpan Produk</button>
+              <button type="submit" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Simpan Produk</button>
             </form>
 
             <form onsubmit="requestConfirmAction(event, 'stock_opname', 'Konfirmasi Stock Opname', 'Stok sistem akan disesuaikan dengan stok fisik yang diinput. Lanjutkan?')" class="glass-card rounded-2xl p-5 space-y-3">
@@ -3533,7 +3579,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
                 <input name="physical_qty" type="number" required placeholder="Stok fisik terhitung" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
                 <input name="reason" placeholder="Catatan / alasan" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
               </div>
-              <button type="submit" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer">Catat Opname</button>
+              <button type="submit" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Catat Opname</button>
             </form>
           </div>
           <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -3578,7 +3624,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         `;
       }} else if (currentTab === "finance") {{
         const expRows = (dashData.expenses || []).map(e => `
-          <tr>
+          <tr class="hover:bg-slate-800/35 transition">
             <td class="py-2.5 px-4 text-slate-400">${{escapeHtml(e.invoice_no || '-')}}</td>
             <td class="py-2.5 px-4 font-medium text-white">${{escapeHtml(e.description)}}</td>
             <td class="py-2.5 px-4 text-rose-400 font-semibold">${{fmtRp(e.amount)}}</td>
@@ -3587,7 +3633,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         const credRows = (dashData.credits || []).map(c => {{
           const sisa = Number(c.total_credit || 0) - Number(c.paid_amount || 0);
           return `
-            <tr>
+            <tr class="hover:bg-slate-800/35 transition">
               <td class="py-2.5 px-4 font-medium text-white">${{escapeHtml(c.customer_name)}}</td>
               <td class="py-2.5 px-4 text-slate-300">${{fmtRp(c.total_credit)}}</td>
               <td class="py-2.5 px-4 text-amber-300 font-bold">${{fmtRp(sisa)}}</td>
@@ -3604,13 +3650,13 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
               <h3 class="text-sm font-bold text-white">Catat Pengeluaran Operasional</h3>
               <input name="description" required placeholder="Keterangan pengeluaran" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
               <input name="amount" type="number" required placeholder="Nominal (Rp)" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
-              <button type="submit" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer">Catat Pengeluaran</button>
+              <button type="submit" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Catat Pengeluaran</button>
             </form>
             <form onsubmit="requestConfirmAction(event, 'add_credit', 'Konfirmasi Piutang B2B', 'Piutang pelanggan baru akan dicatat ke ledger piutang. Lanjutkan?')" class="glass-card rounded-2xl p-5 space-y-3">
               <h3 class="text-sm font-bold text-white">Catat Piutang Pelanggan B2B</h3>
               <input name="customer_name" required placeholder="Nama pelanggan / perusahaan" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
               <input name="amount" type="number" required placeholder="Nominal piutang (Rp)" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
-              <button type="submit" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer">Simpan Piutang</button>
+              <button type="submit" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Simpan Piutang</button>
             </form>
           </div>
           <div class="glass-card rounded-2xl p-6">
@@ -3624,7 +3670,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         `;
       }} else if (currentTab === "hr_ap") {{
         const payRows = (dashData.payroll || []).map(p => `
-          <tr>
+          <tr class="hover:bg-slate-800/35 transition">
             <td class="py-2.5 px-4 font-medium text-white">#${{escapeHtml(p.id)}} ${{escapeHtml(p.name)}}</td>
             <td class="py-2.5 px-4 text-slate-400">${{escapeHtml(p.role_title)}}</td>
             <td class="py-2.5 px-4 text-slate-300">${{fmtRp(p.base_salary)}}</td>
@@ -3636,7 +3682,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         const supRows = (dashData.payables || []).map(sp => {{
           const sisa = Math.max(Number(sp.total_payable || 0) - Number(sp.paid_amount || 0), 0);
           return `
-            <tr>
+            <tr class="hover:bg-slate-800/35 transition">
               <td class="py-2.5 px-4 font-medium text-white">${{escapeHtml(sp.supplier_name)}}</td>
               <td class="py-2.5 px-4 text-slate-300">${{fmtRp(sp.total_payable)}}</td>
               <td class="py-2.5 px-4 text-rose-400 font-bold">${{fmtRp(sisa)}}</td>
@@ -3656,13 +3702,13 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
                 <input name="role_title" value="Kasir" placeholder="Jabatan" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
                 <input name="base_salary" type="number" value="3000000" placeholder="Gaji pokok" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
               </div>
-              <button type="submit" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer">Daftarkan Karyawan</button>
+              <button type="submit" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Daftarkan Karyawan</button>
             </form>
             <form onsubmit="requestConfirmAction(event, 'add_payable', 'Konfirmasi Hutang Supplier', 'Catatan hutang ke supplier akan disimpan ke sistem. Lanjutkan?')" class="glass-card rounded-2xl p-5 space-y-3">
               <h3 class="text-sm font-bold text-white">Catat Hutang Supplier</h3>
               <input name="supplier_name" required placeholder="Nama supplier" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
               <input name="amount" type="number" required placeholder="Nominal hutang (Rp)" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
-              <button type="submit" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer">Catat Hutang</button>
+              <button type="submit" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Catat Hutang</button>
             </form>
           </div>
           <div class="glass-card rounded-2xl p-6">
@@ -3676,7 +3722,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         `;
       }} else if (currentTab === "audit") {{
         const appRows = (dashData.approvals || []).map(a => `
-          <tr>
+          <tr class="hover:bg-slate-800/35 transition">
             <td class="py-2.5 px-4 text-slate-400">#${{escapeHtml(a.id)}}</td>
             <td class="py-2.5 px-4 font-semibold text-white">${{escapeHtml(a.action_type)}}</td>
             <td class="py-2.5 px-4 text-slate-300">${{escapeHtml(a.requester_id)}}</td>
@@ -3685,14 +3731,14 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
           </tr>
         `).join("");
         const audRows = (dashData.audit_logs || []).map(l => `
-          <tr>
+          <tr class="hover:bg-slate-800/35 transition">
             <td class="py-2.5 px-4 font-semibold text-amber-300">${{escapeHtml(l.action)}}</td>
             <td class="py-2.5 px-4 text-slate-300">${{escapeHtml(l.telegram_id)}}</td>
             <td class="py-2.5 px-4 text-slate-300">${{escapeHtml(l.details)}}</td>
           </tr>
         `).join("");
         const userRows = (dashData.active_users || []).map(u => `
-          <tr>
+          <tr class="hover:bg-slate-800/35 transition">
             <td class="py-2.5 px-4 font-semibold text-white">${{escapeHtml(u.display_name)}}</td>
             <td class="py-2.5 px-4 text-slate-400">${{escapeHtml(u.telegram_id)}}</td>
             <td class="py-2.5 px-4 text-amber-300 font-bold">${{escapeHtml(String(u.role || '').toUpperCase())}}</td>
@@ -3718,7 +3764,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         `;
       }} else if (currentTab === "cashier") {{
         const shiftRows = (dashData.shifts || []).map(sh => `
-          <tr>
+          <tr class="hover:bg-slate-800/35 transition">
             <td class="py-2.5 px-4 text-slate-400">#${{escapeHtml(sh.id)}}</td>
             <td class="py-2.5 px-4"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${{sh.status === 'OPEN' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-slate-700 text-slate-300'}}">${{escapeHtml(sh.status)}}</span></td>
             <td class="py-2.5 px-4 text-slate-300">${{fmtRp(sh.start_cash)}}</td>
@@ -3727,7 +3773,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
           </tr>
         `).join("");
         const salesRows = (dashData.sales || []).slice(0, 12).map(s => `
-          <tr>
+          <tr class="hover:bg-slate-800/35 transition">
             <td class="py-2.5 px-4 font-medium text-white">${{escapeHtml(s.product_name)}}</td>
             <td class="py-2.5 px-4 text-slate-300">${{escapeHtml(s.qty)}} pcs</td>
             <td class="py-2.5 px-4 text-emerald-400 font-semibold">${{fmtRp(s.total_revenue)}}</td>
@@ -3743,7 +3789,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
               <input name="description" required placeholder="Keterangan pengeluaran" class="sm:col-span-2 px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
               <input name="amount" type="number" required placeholder="Nominal (Rp)" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
             </div>
-            <button type="submit" class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer">Simpan Pengeluaran</button>
+            <button type="submit" class="px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Simpan Pengeluaran</button>
           </form>
           <div class="glass-card rounded-2xl p-6">
             <h3 class="text-sm font-bold text-white mb-4">Rekonsiliasi & Riwayat Shift Kasir</h3>
@@ -3990,7 +4036,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
           datasets: [{{
             label: "Unit Terjual",
             data: dashData.chart.qty || [],
-            backgroundColor: "rgba(245, 158, 11, 0.75)",
+            backgroundColor: "rgba(245, 158, 11, 0.78)",
             borderColor: "rgba(251, 191, 36, 1)",
             borderWidth: 1,
             borderRadius: 8
