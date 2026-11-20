@@ -4466,7 +4466,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
   </div>
 
   <!-- MODAL KONFIRMASI AKSI -->
-  <div id="confirmModal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+  <div id="confirmModal" class="hidden fixed inset-0 z-[70] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
     <div class="w-full max-w-sm glass-card rounded-2xl p-6 gold-border space-y-4">
       <div>
         <h3 id="confirmTitle" class="text-base font-bold text-white">Konfirmasi Tindakan</h3>
