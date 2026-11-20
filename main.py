@@ -102,10 +102,33 @@ pwd_context = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
 
 USER_LAST_ACTION = {}
 USER_CHAT_MEMORY = {}  # Memori percakapan 6 pesan terakhir per user
+WEB_LOGIN_ATTEMPTS = {}  # ip -> list[timestamp]
+WEB_LAST_REQUEST = {}    # key -> timestamp
 SPAM_COOLDOWN_SECONDS = 1.0
 APP_START_TIME = time.time()
 
 telegram_app = None
+
+def check_web_login_rate_limit(client_ip: str, max_attempts: int = 8, window_sec: int = 300) -> bool:
+    now = time.time()
+    attempts = [t for t in WEB_LOGIN_ATTEMPTS.get(client_ip, []) if now - t < window_sec]
+    if len(attempts) >= max_attempts:
+        WEB_LOGIN_ATTEMPTS[client_ip] = attempts
+        return False
+    attempts.append(now)
+    WEB_LOGIN_ATTEMPTS[client_ip] = attempts
+    return True
+
+def clear_web_login_attempts(client_ip: str):
+    WEB_LOGIN_ATTEMPTS.pop(client_ip, None)
+
+def check_web_api_rate_limit(key: str, cooldown_sec: float = 0.8) -> bool:
+    now = time.time()
+    last = WEB_LAST_REQUEST.get(key, 0.0)
+    if now - last < cooldown_sec:
+        return False
+    WEB_LAST_REQUEST[key] = now
+    return True
 
 def get_brand_name() -> str:
     return BRAND_CACHE.get("brand_name", DEFAULT_BRAND_NAME)
@@ -2591,7 +2614,7 @@ def authenticate_web_user(name_input: str, pin_input: str):
     clean_name = (name_input or "").strip()
     clean_pin = (pin_input or "").strip()
     if not clean_name or not clean_pin:
-        return None, "Nama dan PIN wajib diisi."
+        return None, "Username dan PIN wajib diisi."
 
     conn = get_db_connection()
     cur = conn.cursor()
@@ -2635,7 +2658,7 @@ def authenticate_web_user(name_input: str, pin_input: str):
                     row = (synthetic_id, e_name, mapped_role, int(e_branch or 1), DEFAULT_INITIAL_PIN)
 
         if not row:
-            return None, "Akun tidak ditemukan atau tidak aktif. Pastikan nama sesuai dengan yang terdaftar di sistem."
+            return None, "Akun tidak ditemukan atau tidak aktif. Pastikan username sesuai dengan yang terdaftar di sistem."
 
         tg_id, disp_name, role_val, b_id, db_pin = row
         db_pin_str = str(db_pin or "").strip()
@@ -2985,7 +3008,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
 </head>
 <body class="min-h-screen antialiased selection:bg-amber-500/30 selection:text-amber-200">
 
-  <!-- LOGIN OVERLAY (COMPACT & EXCLUSIVE) -->
+  <!-- LOGIN OVERLAY (COMPACT & HARDENED) -->
   <div id="loginScreen" class="min-h-screen flex items-center justify-center p-4">
     <div class="w-full max-w-sm glass-card rounded-2xl p-6 gold-border">
       <div class="flex items-center gap-2.5 mb-4">
@@ -2999,18 +3022,18 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
       </div>
 
       <p class="text-xs text-slate-400 mb-4 leading-relaxed">
-        Masuk dengan <span class="text-slate-200 font-medium">Nama</span> &amp; <span class="text-slate-200 font-medium">PIN</span> (awal: <code class="text-amber-300">0000</code>).
+        Silakan masuk menggunakan akun resmi Anda.
       </p>
 
-      <form id="loginForm" class="space-y-3">
+      <form id="loginForm" class="space-y-3" autocomplete="off">
         <div>
-          <label class="block text-[11px] font-medium text-slate-300 mb-1">Nama</label>
-          <input id="loginName" type="text" required placeholder="Contoh: Owner_... atau Andi"
+          <label class="block text-[11px] font-medium text-slate-300 mb-1">Username</label>
+          <input id="loginName" type="text" required placeholder="Username" autocomplete="username"
             class="w-full px-3.5 py-2 rounded-xl bg-slate-900/90 border border-slate-700/80 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 transition" />
         </div>
         <div>
           <label class="block text-[11px] font-medium text-slate-300 mb-1">PIN</label>
-          <input id="loginPin" type="password" inputmode="numeric" required placeholder="PIN (default: 0000)"
+          <input id="loginPin" type="password" inputmode="numeric" required placeholder="PIN" autocomplete="current-password"
             class="w-full px-3.5 py-2 rounded-xl bg-slate-900/90 border border-slate-700/80 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-400 transition" />
         </div>
         <div id="loginError" class="hidden text-[11px] text-rose-300 bg-rose-950/60 border border-rose-800/60 rounded-xl px-3 py-2"></div>
@@ -3101,7 +3124,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
     <div class="w-full max-w-sm glass-card rounded-2xl p-6 gold-border">
       <h3 class="text-base font-bold text-white mb-1">Ganti PIN Pribadi</h3>
       <p class="text-xs text-slate-400 mb-4">Masukkan PIN baru (4–8 digit angka) untuk login web dan otorisasi shift.</p>
-      <input id="newPinInput" type="password" inputmode="numeric" maxlength="8" placeholder="Contoh: 4321"
+      <input id="newPinInput" type="password" inputmode="numeric" maxlength="8" placeholder="PIN Baru"
         class="w-full px-3.5 py-2.5 rounded-xl bg-slate-900 border border-slate-700 text-white text-sm mb-3 focus:outline-none focus:border-amber-400" />
       <div id="pinModalMsg" class="hidden text-xs mb-3"></div>
       <div class="flex justify-end gap-2">
@@ -3129,6 +3152,15 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
 
     function fmtRp(num) {{
       return "Rp " + Number(num || 0).toLocaleString("id-ID", {{ maximumFractionDigits: 0 }});
+    }}
+
+    function escapeHtml(val) {{
+      return String(val ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
     }}
 
     document.getElementById("loginForm").addEventListener("submit", async (e) => {{
@@ -3216,7 +3248,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
 
       if (dashData.user.role === "owner" && dashData.branches.length > 0) {{
         sel.classList.remove("hidden");
-        sel.innerHTML = dashData.branches.map(b => `<option value="${{b.id}}" ${{b.id === dashData.user.branch_id ? "selected" : ""}}>${{b.name}}</option>`).join("");
+        sel.innerHTML = dashData.branches.map(b => `<option value="${{b.id}}" ${{b.id === dashData.user.branch_id ? "selected" : ""}}>${{escapeHtml(b.name)}}</option>`).join("");
       }} else {{
         sel.classList.add("hidden");
       }}
@@ -3242,7 +3274,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
                 ? "bg-amber-500/15 text-amber-300 border border-amber-500/40"
                 : "text-slate-400 hover:text-white hover:bg-slate-800/60 border border-transparent"
             }}">
-            <span>${{meta.label}}</span>
+            <span>${{escapeHtml(meta.label)}}</span>
             ${{active ? '<span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>' : ''}}
           </button>
         `;
@@ -3267,8 +3299,8 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         const cls = toneMap[k.tone] || toneMap.slate;
         return `
           <div class="glass-card rounded-2xl p-5 border ${{cls}}">
-            <div class="text-xs font-medium text-slate-400">${{k.label}}</div>
-            <div class="text-2xl font-extrabold mt-1.5 ${{cls.split(' ')[0]}}">${{k.value}}</div>
+            <div class="text-xs font-medium text-slate-400">${{escapeHtml(k.label)}}</div>
+            <div class="text-2xl font-extrabold mt-1.5 ${{cls.split(' ')[0]}}">${{escapeHtml(k.value)}}</div>
           </div>
         `;
       }}).join("");
@@ -3280,7 +3312,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
           <table class="w-full text-left border-collapse text-xs">
             <thead>
               <tr class="bg-slate-900/90 text-slate-400 uppercase tracking-wider border-b border-slate-800">
-                ${{headers.map(h => `<th class="py-3 px-4 font-semibold">${{h}}</th>`).join("")}}
+                ${{headers.map(h => `<th class="py-3 px-4 font-semibold">${{escapeHtml(h)}}</th>`).join("")}}
               </tr>
             </thead>
             <tbody class="divide-y divide-slate-800/60 bg-slate-950/40">
@@ -3299,10 +3331,10 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
       if (currentTab === "overview") {{
         const salesRows = (dashData.sales || []).slice(0, 8).map(s => `
           <tr class="hover:bg-slate-800/30">
-            <td class="py-2.5 px-4 font-medium text-white">${{s.product_name}}</td>
-            <td class="py-2.5 px-4 text-slate-300">${{s.qty}} pcs</td>
+            <td class="py-2.5 px-4 font-medium text-white">${{escapeHtml(s.product_name)}}</td>
+            <td class="py-2.5 px-4 text-slate-300">${{escapeHtml(s.qty)}} pcs</td>
             <td class="py-2.5 px-4 text-emerald-400 font-semibold">${{fmtRp(s.total_revenue)}}</td>
-            <td class="py-2.5 px-4"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${{s.status === 'ACTIVE' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-rose-500/15 text-rose-300'}}">${{s.status}}</span></td>
+            <td class="py-2.5 px-4"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${{s.status === 'ACTIVE' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-rose-500/15 text-rose-300'}}">${{escapeHtml(s.status)}}</span></td>
           </tr>
         `).join("");
 
@@ -3318,10 +3350,10 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
                 ${{(dashData.products || []).map(p => `
                   <div class="flex items-center justify-between p-3 rounded-xl bg-slate-900/70 border border-slate-800/80">
                     <div>
-                      <div class="text-xs font-semibold text-white">${{p.product_name}}</div>
+                      <div class="text-xs font-semibold text-white">${{escapeHtml(p.product_name)}}</div>
                       <div class="text-[11px] text-slate-400">${{fmtRp(p.price)}}</div>
                     </div>
-                    <span class="text-xs font-bold px-2.5 py-1 rounded-lg ${{p.stok <= 5 ? 'bg-rose-500/15 text-rose-300' : 'bg-emerald-500/15 text-emerald-300'}}">${{p.stok}} unit</span>
+                    <span class="text-xs font-bold px-2.5 py-1 rounded-lg ${{p.stok <= 5 ? 'bg-rose-500/15 text-rose-300' : 'bg-emerald-500/15 text-emerald-300'}}">${{escapeHtml(p.stok)}} unit</span>
                   </div>
                 `).join("") || '<div class="text-xs text-slate-500">Belum ada produk.</div>'}}
               </div>
@@ -3337,8 +3369,8 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         box.innerHTML = `
           <div class="glass-card rounded-2xl p-6 space-y-4">
             <div class="flex items-center justify-between">
-              <h3 class="text-sm font-bold text-white">Chat Langsung dengan AI Agent (${{dashData.brand}})</h3>
-              <span class="text-[11px] text-teal-300 font-medium">Role: ${{dashData.user.role.toUpperCase()}}</span>
+              <h3 class="text-sm font-bold text-white">Chat Langsung dengan AI Agent (${{escapeHtml(dashData.brand)}})</h3>
+              <span class="text-[11px] text-teal-300 font-medium">Role: ${{escapeHtml(dashData.user.role.toUpperCase())}}</span>
             </div>
             <div id="webChatMessages" class="h-80 overflow-y-auto p-4 rounded-xl bg-slate-950/60 border border-slate-800 space-y-3 text-xs">
               <div class="text-slate-400">Memuat riwayat chat...</div>
@@ -3354,31 +3386,31 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
       }} else if (currentTab === "inventory") {{
         const prodRows = (dashData.products || []).map(p => `
           <tr>
-            <td class="py-2.5 px-4 font-medium text-white">${{p.product_name}}</td>
+            <td class="py-2.5 px-4 font-medium text-white">${{escapeHtml(p.product_name)}}</td>
             <td class="py-2.5 px-4 text-slate-300">${{fmtRp(p.hpp)}}</td>
             <td class="py-2.5 px-4 text-amber-300 font-semibold">${{fmtRp(p.price)}}</td>
-            <td class="py-2.5 px-4 font-bold ${{p.stok <= 5 ? 'text-rose-400' : 'text-emerald-400'}}">${{p.stok}} unit</td>
+            <td class="py-2.5 px-4 font-bold ${{p.stok <= 5 ? 'text-rose-400' : 'text-emerald-400'}}">${{escapeHtml(p.stok)}} unit</td>
           </tr>
         `).join("");
         const rawRows = (dashData.raw_materials || []).map(m => `
           <tr>
-            <td class="py-2.5 px-4 font-medium text-white">${{m.material_name}}</td>
-            <td class="py-2.5 px-4 text-emerald-300 font-semibold">${{Number(m.stock_qty).toLocaleString("id-ID")}} ${{m.unit}}</td>
+            <td class="py-2.5 px-4 font-medium text-white">${{escapeHtml(m.material_name)}}</td>
+            <td class="py-2.5 px-4 text-emerald-300 font-semibold">${{Number(m.stock_qty).toLocaleString("id-ID")}} ${{escapeHtml(m.unit)}}</td>
           </tr>
         `).join("");
         const bomRows = (dashData.bom_recipes || []).map(b => `
           <tr>
-            <td class="py-2.5 px-4 font-medium text-white">${{b.product_name}}</td>
-            <td class="py-2.5 px-4 text-slate-300">${{b.material_name}}</td>
-            <td class="py-2.5 px-4 text-amber-300 font-semibold">${{b.qty_per_unit}} / unit</td>
+            <td class="py-2.5 px-4 font-medium text-white">${{escapeHtml(b.product_name)}}</td>
+            <td class="py-2.5 px-4 text-slate-300">${{escapeHtml(b.material_name)}}</td>
+            <td class="py-2.5 px-4 text-amber-300 font-semibold">${{escapeHtml(b.qty_per_unit)}} / unit</td>
           </tr>
         `).join("");
         const opRows = (dashData.opname_logs || []).map(o => `
           <tr>
-            <td class="py-2.5 px-4 font-medium text-white">${{o.product_name}}</td>
-            <td class="py-2.5 px-4 text-slate-400">${{o.system_qty}} → ${{o.physical_qty}}</td>
-            <td class="py-2.5 px-4 font-bold ${{o.diff_qty < 0 ? 'text-rose-400' : 'text-emerald-400'}}">${{o.diff_qty > 0 ? '+' : ''}}${{o.diff_qty}}</td>
-            <td class="py-2.5 px-4 text-slate-300">${{o.reason || '-'}}</td>
+            <td class="py-2.5 px-4 font-medium text-white">${{escapeHtml(o.product_name)}}</td>
+            <td class="py-2.5 px-4 text-slate-400">${{escapeHtml(o.system_qty)}} → ${{escapeHtml(o.physical_qty)}}</td>
+            <td class="py-2.5 px-4 font-bold ${{o.diff_qty < 0 ? 'text-rose-400' : 'text-emerald-400'}}">${{o.diff_qty > 0 ? '+' : ''}}${{escapeHtml(o.diff_qty)}}</td>
+            <td class="py-2.5 px-4 text-slate-300">${{escapeHtml(o.reason || '-')}}</td>
           </tr>
         `).join("");
 
@@ -3449,8 +3481,8 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
       }} else if (currentTab === "finance") {{
         const expRows = (dashData.expenses || []).map(e => `
           <tr>
-            <td class="py-2.5 px-4 text-slate-400">${{e.invoice_no || '-'}}</td>
-            <td class="py-2.5 px-4 font-medium text-white">${{e.description}}</td>
+            <td class="py-2.5 px-4 text-slate-400">${{escapeHtml(e.invoice_no || '-')}}</td>
+            <td class="py-2.5 px-4 font-medium text-white">${{escapeHtml(e.description)}}</td>
             <td class="py-2.5 px-4 text-rose-400 font-semibold">${{fmtRp(e.amount)}}</td>
           </tr>
         `).join("");
@@ -3458,11 +3490,11 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
           const sisa = Number(c.total_credit || 0) - Number(c.paid_amount || 0);
           return `
             <tr>
-              <td class="py-2.5 px-4 font-medium text-white">${{c.customer_name}}</td>
+              <td class="py-2.5 px-4 font-medium text-white">${{escapeHtml(c.customer_name)}}</td>
               <td class="py-2.5 px-4 text-slate-300">${{fmtRp(c.total_credit)}}</td>
               <td class="py-2.5 px-4 text-amber-300 font-bold">${{fmtRp(sisa)}}</td>
-              <td class="py-2.5 px-4 text-slate-400">${{c.due_date || '-'}}</td>
-              <td class="py-2.5 px-4"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${{c.status === 'PAID' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-amber-500/15 text-amber-300'}}">${{c.status}}</span></td>
+              <td class="py-2.5 px-4 text-slate-400">${{escapeHtml(c.due_date || '-')}}</td>
+              <td class="py-2.5 px-4"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${{c.status === 'PAID' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-amber-500/15 text-amber-300'}}">${{escapeHtml(c.status)}}</span></td>
             </tr>
           `;
         }}).join("");
@@ -3495,8 +3527,8 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
       }} else if (currentTab === "hr_ap") {{
         const payRows = (dashData.payroll || []).map(p => `
           <tr>
-            <td class="py-2.5 px-4 font-medium text-white">#${{p.id}} ${{p.name}}</td>
-            <td class="py-2.5 px-4 text-slate-400">${{p.role_title}}</td>
+            <td class="py-2.5 px-4 font-medium text-white">#${{escapeHtml(p.id)}} ${{escapeHtml(p.name)}}</td>
+            <td class="py-2.5 px-4 text-slate-400">${{escapeHtml(p.role_title)}}</td>
             <td class="py-2.5 px-4 text-slate-300">${{fmtRp(p.base_salary)}}</td>
             <td class="py-2.5 px-4 text-emerald-400">+${{fmtRp(p.lembur)}}</td>
             <td class="py-2.5 px-4 text-rose-400">-${{fmtRp(p.kasbon)}}</td>
@@ -3507,11 +3539,11 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
           const sisa = Math.max(Number(sp.total_payable || 0) - Number(sp.paid_amount || 0), 0);
           return `
             <tr>
-              <td class="py-2.5 px-4 font-medium text-white">${{sp.supplier_name}}</td>
+              <td class="py-2.5 px-4 font-medium text-white">${{escapeHtml(sp.supplier_name)}}</td>
               <td class="py-2.5 px-4 text-slate-300">${{fmtRp(sp.total_payable)}}</td>
               <td class="py-2.5 px-4 text-rose-400 font-bold">${{fmtRp(sisa)}}</td>
-              <td class="py-2.5 px-4 text-slate-400">${{sp.due_date || '-'}}</td>
-              <td class="py-2.5 px-4"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${{sp.status === 'PAID' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-amber-500/15 text-amber-300'}}">${{sp.status}}</span></td>
+              <td class="py-2.5 px-4 text-slate-400">${{escapeHtml(sp.due_date || '-')}}</td>
+              <td class="py-2.5 px-4"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${{sp.status === 'PAID' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-amber-500/15 text-amber-300'}}">${{escapeHtml(sp.status)}}</span></td>
             </tr>
           `;
         }}).join("");
@@ -3519,8 +3551,8 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         box.innerHTML = `
           <div id="webActionBanner" class="hidden p-3.5 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-xs text-emerald-200 whitespace-pre-line"></div>
           <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <form onsubmit="requestConfirmAction(event, 'hr_add', 'Konfirmasi Tambah Karyawan', 'Karyawan baru akan didaftarkan dengan PIN awal 0000. Lanjutkan?')" class="glass-card rounded-2xl p-5 space-y-3">
-              <h3 class="text-sm font-bold text-white">Tambah Karyawan Baru (PIN Awal 0000)</h3>
+            <form onsubmit="requestConfirmAction(event, 'hr_add', 'Konfirmasi Tambah Karyawan', 'Karyawan baru akan didaftarkan ke sistem. Lanjutkan?')" class="glass-card rounded-2xl p-5 space-y-3">
+              <h3 class="text-sm font-bold text-white">Tambah Karyawan Baru</h3>
               <input name="name" required placeholder="Nama karyawan" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
               <div class="grid grid-cols-2 gap-2">
                 <input name="role_title" value="Kasir" placeholder="Jabatan" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white" />
@@ -3547,27 +3579,27 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
       }} else if (currentTab === "audit") {{
         const appRows = (dashData.approvals || []).map(a => `
           <tr>
-            <td class="py-2.5 px-4 text-slate-400">#${{a.id}}</td>
-            <td class="py-2.5 px-4 font-semibold text-white">${{a.action_type}}</td>
-            <td class="py-2.5 px-4 text-slate-300">${{a.requester_id}}</td>
-            <td class="py-2.5 px-4"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${{a.status === 'APPROVED' ? 'bg-emerald-500/15 text-emerald-300' : (a.status === 'PENDING' ? 'bg-amber-500/15 text-amber-300' : 'bg-rose-500/15 text-rose-300')}}">${{a.status}}</span></td>
-            <td class="py-2.5 px-4">${{a.status === 'PENDING' ? `<button onclick="requestConfirmDecision(${{a.id}}, 'approve')" class="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-bold mr-1 cursor-pointer">Setujui</button><button onclick="requestConfirmDecision(${{a.id}}, 'reject')" class="px-2.5 py-1 rounded bg-rose-700 hover:bg-rose-600 text-white text-[10px] font-bold cursor-pointer">Tolak</button>` : '-'}}</td>
+            <td class="py-2.5 px-4 text-slate-400">#${{escapeHtml(a.id)}}</td>
+            <td class="py-2.5 px-4 font-semibold text-white">${{escapeHtml(a.action_type)}}</td>
+            <td class="py-2.5 px-4 text-slate-300">${{escapeHtml(a.requester_id)}}</td>
+            <td class="py-2.5 px-4"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${{a.status === 'APPROVED' ? 'bg-emerald-500/15 text-emerald-300' : (a.status === 'PENDING' ? 'bg-amber-500/15 text-amber-300' : 'bg-rose-500/15 text-rose-300')}}">${{escapeHtml(a.status)}}</span></td>
+            <td class="py-2.5 px-4">${{a.status === 'PENDING' ? `<button onclick="requestConfirmDecision(${{Number(a.id)}}, 'approve')" class="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-bold mr-1 cursor-pointer">Setujui</button><button onclick="requestConfirmDecision(${{Number(a.id)}}, 'reject')" class="px-2.5 py-1 rounded bg-rose-700 hover:bg-rose-600 text-white text-[10px] font-bold cursor-pointer">Tolak</button>` : '-'}}</td>
           </tr>
         `).join("");
         const audRows = (dashData.audit_logs || []).map(l => `
           <tr>
-            <td class="py-2.5 px-4 font-semibold text-amber-300">${{l.action}}</td>
-            <td class="py-2.5 px-4 text-slate-300">${{l.telegram_id}}</td>
-            <td class="py-2.5 px-4 text-slate-300">${{l.details}}</td>
+            <td class="py-2.5 px-4 font-semibold text-amber-300">${{escapeHtml(l.action)}}</td>
+            <td class="py-2.5 px-4 text-slate-300">${{escapeHtml(l.telegram_id)}}</td>
+            <td class="py-2.5 px-4 text-slate-300">${{escapeHtml(l.details)}}</td>
           </tr>
         `).join("");
         const userRows = (dashData.active_users || []).map(u => `
           <tr>
-            <td class="py-2.5 px-4 font-semibold text-white">${{u.display_name}}</td>
-            <td class="py-2.5 px-4 text-slate-400">${{u.telegram_id}}</td>
-            <td class="py-2.5 px-4 text-amber-300 font-bold">${{String(u.role || '').toUpperCase()}}</td>
-            <td class="py-2.5 px-4 text-slate-300">${{u.branch_name}}</td>
-            <td class="py-2.5 px-4 text-emerald-400">${{u.status}}</td>
+            <td class="py-2.5 px-4 font-semibold text-white">${{escapeHtml(u.display_name)}}</td>
+            <td class="py-2.5 px-4 text-slate-400">${{escapeHtml(u.telegram_id)}}</td>
+            <td class="py-2.5 px-4 text-amber-300 font-bold">${{escapeHtml(String(u.role || '').toUpperCase())}}</td>
+            <td class="py-2.5 px-4 text-slate-300">${{escapeHtml(u.branch_name)}}</td>
+            <td class="py-2.5 px-4 text-emerald-400">${{escapeHtml(u.status)}}</td>
           </tr>
         `).join("");
 
@@ -3589,8 +3621,8 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
       }} else if (currentTab === "cashier") {{
         const shiftRows = (dashData.shifts || []).map(sh => `
           <tr>
-            <td class="py-2.5 px-4 text-slate-400">#${{sh.id}}</td>
-            <td class="py-2.5 px-4"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${{sh.status === 'OPEN' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-slate-700 text-slate-300'}}">${{sh.status}}</span></td>
+            <td class="py-2.5 px-4 text-slate-400">#${{escapeHtml(sh.id)}}</td>
+            <td class="py-2.5 px-4"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${{sh.status === 'OPEN' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-slate-700 text-slate-300'}}">${{escapeHtml(sh.status)}}</span></td>
             <td class="py-2.5 px-4 text-slate-300">${{fmtRp(sh.start_cash)}}</td>
             <td class="py-2.5 px-4 text-white font-semibold">${{fmtRp(sh.end_cash)}}</td>
             <td class="py-2.5 px-4 font-bold ${{Number(sh.discrepancy || 0) === 0 ? 'text-emerald-400' : 'text-rose-400'}}">${{fmtRp(sh.discrepancy)}}</td>
@@ -3598,10 +3630,10 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         `).join("");
         const salesRows = (dashData.sales || []).slice(0, 12).map(s => `
           <tr>
-            <td class="py-2.5 px-4 font-medium text-white">${{s.product_name}}</td>
-            <td class="py-2.5 px-4 text-slate-300">${{s.qty}} pcs</td>
+            <td class="py-2.5 px-4 font-medium text-white">${{escapeHtml(s.product_name)}}</td>
+            <td class="py-2.5 px-4 text-slate-300">${{escapeHtml(s.qty)}} pcs</td>
             <td class="py-2.5 px-4 text-emerald-400 font-semibold">${{fmtRp(s.total_revenue)}}</td>
-            <td class="py-2.5 px-4 text-slate-400">${{s.status}}</td>
+            <td class="py-2.5 px-4 text-slate-400">${{escapeHtml(s.status)}}</td>
           </tr>
         `).join("");
 
@@ -3685,8 +3717,8 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         return `
           <div class="flex ${{isUser ? 'justify-end' : 'justify-start'}}">
             <div class="max-w-[82%] px-3.5 py-2.5 rounded-2xl whitespace-pre-line ${{isUser ? 'bg-amber-500/20 border border-amber-400/40 text-amber-100' : 'bg-slate-900 border border-slate-700/80 text-slate-200'}}">
-              <div class="text-[10px] opacity-60 mb-1">${{isUser ? 'Anda' : 'AI Agent'}} • ${{m.time || ''}}</div>
-              <div>${{m.text}}</div>
+              <div class="text-[10px] opacity-60 mb-1">${{isUser ? 'Anda' : 'AI Agent'}} • ${{escapeHtml(m.time || '')}}</div>
+              <div>${{escapeHtml(m.text)}}</div>
             </div>
           </div>
         `;
@@ -3725,7 +3757,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         <div class="flex justify-end">
           <div class="max-w-[82%] px-3.5 py-2.5 rounded-2xl whitespace-pre-line bg-amber-500/20 border border-amber-400/40 text-amber-100">
             <div class="text-[10px] opacity-60 mb-1">Anda • Sekarang</div>
-            <div>${{msg}}</div>
+            <div>${{escapeHtml(msg)}}</div>
           </div>
         </div>
       `;
@@ -3759,7 +3791,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
           const ty = document.getElementById("webChatTypingBubble");
           if (ty) ty.remove();
           if (box) {{
-            box.insertAdjacentHTML("beforeend", `<div class="text-rose-400">${{j.detail || "Gagal mengirim chat."}}</div>`);
+            box.insertAdjacentHTML("beforeend", `<div class="text-rose-400">${{escapeHtml(j.detail || "Gagal mengirim chat.")}}</div>`);
             box.scrollTop = box.scrollHeight;
           }}
         }}
@@ -3882,6 +3914,14 @@ async def fastapi_lifespan(app: FastAPI):
 
 app_api = FastAPI(title="AI Agent Mexon Enterprise API Bridge", version="19.0", lifespan=fastapi_lifespan)
 
+@app_api.middleware("http")
+async def add_web_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    return response
+
 @app_api.get("/health")
 async def health_check():
     return {"status": "ok", "brand": get_brand_name(), "uptime_sec": int(time.time() - APP_START_TIME), "offline_queue": get_offline_queue_count()}
@@ -3892,12 +3932,16 @@ async def serve_enterprise_dashboard():
 
 @app_api.post("/api/web/login")
 async def web_login_endpoint(request: Request):
+    client_ip = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "unknown")).split(",")[0].strip()
+    if not check_web_login_rate_limit(client_ip):
+        raise HTTPException(status_code=429, detail="Terlalu banyak percobaan login. Silakan coba lagi beberapa menit lagi.")
     body = await request.json()
     name_val = str(body.get("name") or "").strip()
     pin_val = str(body.get("pin") or "").strip()
     user_info, err_msg = await asyncio.to_thread(authenticate_web_user, name_val, pin_val)
     if err_msg or not user_info:
         raise HTTPException(status_code=401, detail=err_msg or "Login gagal.")
+    clear_web_login_attempts(client_ip)
     token = _create_web_session(user_info)
     return {"token": token, "user": user_info}
 
@@ -3926,6 +3970,8 @@ async def web_chat_endpoint(request: Request, x_web_token: str = Header(None)):
     sess = _get_web_session(x_web_token or "")
     if not sess:
         raise HTTPException(status_code=401, detail="Sesi login berakhir atau tidak valid.")
+    if not check_web_api_rate_limit(f"chat:{sess['telegram_id']}", cooldown_sec=0.8):
+        raise HTTPException(status_code=429, detail="Terlalu cepat mengirim pesan. Tunggu sebentar.")
     body = await request.json()
     msg = str(body.get("message") or "").strip()
     if not msg:
@@ -3956,6 +4002,8 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None)):
     sess = _get_web_session(x_web_token or "")
     if not sess:
         raise HTTPException(status_code=401, detail="Sesi login berakhir atau tidak valid.")
+    if not check_web_api_rate_limit(f"action:{sess['telegram_id']}", cooldown_sec=0.5):
+        raise HTTPException(status_code=429, detail="Terlalu cepat melakukan aksi. Tunggu sebentar.")
     body = await request.json()
     act = str(body.get("action") or "").strip().lower()
     role = sess["role"]
@@ -4204,7 +4252,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ]
         access_info = (
             f"👑 **OWNER FULL ACCESS (v19.0 White-Label):**\n"
-            f"• Web Dashboard: `/dashboard` (Login Nama + PIN awal `{DEFAULT_INITIAL_PIN}`)\n"
+            f"• Web Dashboard: `/dashboard`\n"
             f"• PIN Awal User/Karyawan Baru: `{DEFAULT_INITIAL_PIN}` | Ganti sendiri: `set pin [pin_baru]`\n"
             f"• Reset PIN: `reset pin [Role/ID] [PIN]` | Lihat akun: `list user`\n"
             f"• `simulasi ...` | `set brand [Nama]` | `checkout qris` | `wa tagih ...`\n"
