@@ -696,12 +696,69 @@ def db_direct_pos_checkout(telegram_id: int, branch_id: int, product_name: str, 
             "INSERT INTO sales_transactions (telegram_id, product_name, qty, total_revenue, total_hpp, tax, discount, payment_method, branch_id, status) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'ACTIVE');",
             (telegram_id, p_name, qty, total_rev, float(hpp) * qty, tax_amt, disc_amt, pm, branch_id)
         )
+        audit_detail = f"POS {qty}x {p_name} ({pm}) Disc Rp {disc_amt:,.0f} Total Rp {total_rev:,.0f}"
+        cur.execute("INSERT INTO audit_logs (telegram_id, action, details, branch_id) VALUES (%s, 'WEB_POS_SALE', %s, %s);", (telegram_id, audit_detail, branch_id))
+        cur.execute("INSERT INTO immutable_forensics (actor_id, action_type, risk_score, details) VALUES (%s, 'WEB_POS_SALE', 10, %s);", (telegram_id, audit_detail))
         conn.commit()
-        log_audit_action(telegram_id, "WEB_POS_SALE", f"POS {qty}x {p_name} ({pm}) Disc Rp {disc_amt:,.0f} Total Rp {total_rev:,.0f}", branch_id)
         alert_txt = f"\n⚠️ Stok menipis: sisa {sisa_stok} unit!" if sisa_stok <= 5 else ""
         return f"🧾 **POS TRANSAKSI BERHASIL ({pm})**\n• {qty}x {p_name}\n• Diskon: Rp {disc_amt:,.0f} | PPN: Rp {tax_amt:,.0f}\n• Total: **Rp {total_rev:,.0f}**{alert_txt}"
     except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         return f"❌ Gagal transaksi POS: {e}"
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+def db_create_web_qris_pos(telegram_id: int, branch_id: int, product_name: str, qty: int, discount: float = 0.0, use_tax: bool = False) -> dict:
+    if qty <= 0:
+        return {"ok": False, "message": "⚠️ Jumlah qty harus lebih dari 0."}
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT product_name, price, hpp, stok FROM products_enterprise WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (product_name.strip(), branch_id))
+        row = cur.fetchone()
+        if not row:
+            return {"ok": False, "message": f"⚠️ Produk '{product_name}' tidak ditemukan di cabang ini."}
+        p_name, price, hpp, stok = row
+        if int(stok) < qty:
+            return {"ok": False, "message": f"⚠️ Stok '{p_name}' kurang! Sisa: {stok} unit."}
+        base_rev = float(price) * qty
+        disc_amt = min(max(float(discount or 0), 0.0), base_rev)
+        net_before_tax = max(base_rev - disc_amt, 0.0)
+        tax_amt = net_before_tax * 0.11 if use_tax else 0.0
+        total_amount = net_before_tax + tax_amt
+
+        order_id = f"QRIS-{branch_id}-{int(time.time())}"
+        snapshot = [{
+            "product_name": p_name,
+            "qty": int(qty),
+            "price": float(price),
+            "hpp": float(hpp),
+            "discount": float(disc_amt),
+        }]
+        cur.execute(
+            "INSERT INTO qris_payments (order_id, telegram_id, branch_id, amount, use_tax, cart_snapshot, status) VALUES (%s, %s, %s, %s, %s, %s, 'PENDING');",
+            (order_id, telegram_id, branch_id, total_amount, use_tax, json.dumps(snapshot))
+        )
+        conn.commit()
+        qr_payload = f"00020101021226300014ID.MEXON.QRIS0215{QRIS_MERCHANT_ID}540{int(total_amount)}5802ID5914{safe_pdf_text(get_brand_name())[:14]}6215{order_id}"
+        qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=360x360&data={quote(qr_payload)}"
+        return {
+            "ok": True,
+            "order_id": order_id,
+            "qr_url": qr_url,
+            "amount": total_amount,
+            "product_name": p_name,
+            "qty": int(qty),
+            "discount": disc_amt,
+            "tax": tax_amt,
+            "message": f"💳 Dynamic QRIS dibuat ({order_id}) — Total Bayar Pas: Rp {total_amount:,.0f}. Silakan scan QR di layar lalu konfirmasi pelunasan."
+        }
+    except Exception as e:
+        return {"ok": False, "message": f"❌ Gagal membuat QRIS Web: {e}"}
     finally:
         cur.close()
         release_db_connection(conn)
@@ -1375,13 +1432,23 @@ def settle_qris_order(order_id: str, actor_id: int = 0):
         summary = f"✅ **QRIS LUNAS OTOMATIS ({order_id})**\n\n"
         for it in items:
             p_name, qty, price, hpp = it["product_name"], int(it["qty"]), float(it["price"]), float(it["hpp"])
+            item_disc = float(it.get("discount", 0.0) or 0.0)
             base_rev = price * qty
-            tax_amt = base_rev * 0.11 if use_tax else 0.0
-            total_rev = base_rev + tax_amt
+            net_base = max(base_rev - item_disc, 0.0)
+            tax_amt = net_base * 0.11 if use_tax else 0.0
+            total_rev = net_base + tax_amt
             cur.execute("UPDATE products_enterprise SET stok = stok - %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (qty, p_name, branch_id))
+            try:
+                cur.execute("SELECT product_name, material_name, qty_per_unit FROM bom_recipes WHERE branch_id = %s;", (branch_id,))
+                for b_prod, m_name, q_per in cur.fetchall():
+                    b_low, p_low = (b_prod or "").strip().lower(), p_name.strip().lower()
+                    if b_low and (b_low == p_low or b_low in p_low or p_low in b_low):
+                        cur.execute("UPDATE raw_materials SET stock_qty = GREATEST(stock_qty - %s, 0) WHERE LOWER(material_name) = LOWER(%s);", (float(q_per) * qty, m_name))
+            except Exception:
+                pass
             cur.execute(
-                "INSERT INTO sales_transactions (telegram_id, product_name, qty, total_revenue, total_hpp, tax, discount, payment_method, branch_id, status) VALUES (%s, %s, %s, %s, %s, %s, 0, 'QRIS', %s, 'ACTIVE');",
-                (tg_id, p_name, qty, total_rev, hpp * qty, tax_amt, branch_id)
+                "INSERT INTO sales_transactions (telegram_id, product_name, qty, total_revenue, total_hpp, tax, discount, payment_method, branch_id, status) VALUES (%s, %s, %s, %s, %s, %s, %s, 'QRIS', %s, 'ACTIVE');",
+                (tg_id, p_name, qty, total_rev, hpp * qty, tax_amt, item_disc, branch_id)
             )
             summary += f"• {qty}x {p_name} = Rp {total_rev:,.0f}\n"
 
@@ -3592,6 +3659,29 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
     </div>
   </div>
 
+  <!-- MODAL DYNAMIC QRIS WEB POS -->
+  <div id="qrisModal" class="hidden fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="w-full max-w-sm glass-card rounded-2xl p-6 gold-border text-center space-y-4">
+      <div>
+        <p class="text-[10px] uppercase tracking-widest text-amber-400 font-semibold">Dynamic QRIS Payment</p>
+        <h3 id="qrisModalTitle" class="text-base font-bold text-white mt-0.5">Scan QRIS untuk Membayar</h3>
+        <p id="qrisOrderIdLabel" class="text-[11px] text-slate-400 mt-1 font-mono">-</p>
+      </div>
+      <div class="bg-white p-3 rounded-2xl inline-block shadow-lg">
+        <img id="qrisImgEl" src="" alt="Dynamic QRIS Code" class="w-56 h-56 object-contain mx-auto" />
+      </div>
+      <div class="text-left bg-slate-900/80 border border-slate-800 rounded-xl p-3 text-xs space-y-1">
+        <div class="flex justify-between"><span class="text-slate-400">Item</span><span id="qrisItemLabel" class="text-white font-semibold">-</span></div>
+        <div class="flex justify-between"><span class="text-slate-400">Total Bayar Pas</span><span id="qrisAmountLabel" class="text-amber-300 font-extrabold">-</span></div>
+      </div>
+      <div id="qrisModalStatus" class="hidden text-xs p-2.5 rounded-xl"></div>
+      <div class="flex gap-2 justify-end">
+        <button onclick="closeQrisModal()" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-300 cursor-pointer">Tutup</button>
+        <button id="qrisConfirmPaidBtn" onclick="confirmWebQrisPaid()" class="flex-1 px-4 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Konfirmasi QRIS Lunas</button>
+      </div>
+    </div>
+  </div>
+
   <script>
     let authToken = localStorage.getItem("mexon_web_token") || "";
     let dashData = null;
@@ -3868,7 +3958,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
       }}
     }}
 
-    async function loadDashboardData(isInitialBoot = false) {{
+    async function loadDashboardData(isInitialBoot = false, silent = false) {{
       if (!authToken) return;
       const bootEl = document.getElementById("bootLoadingScreen");
       const loginEl = document.getElementById("loginScreen");
@@ -3877,7 +3967,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
       if (isInitialBoot && !dashData) {{
         loginEl.classList.add("hidden");
         bootEl.classList.remove("hidden");
-      }} else {{
+      }} else if (!silent) {{
         setDataLoadingState(true, "Memuat data terbaru dari server...");
         if (!dashData) renderSkeletonPlaceholders();
       }}
@@ -4619,6 +4709,68 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
       }}
     }}
 
+    let activeQrisOrderId = "";
+
+    function openQrisModal(qrisData) {{
+      activeQrisOrderId = qrisData.order_id || "";
+      document.getElementById("qrisOrderIdLabel").textContent = activeQrisOrderId;
+      document.getElementById("qrisImgEl").src = qrisData.qr_url || "";
+      document.getElementById("qrisItemLabel").textContent = `${{qrisData.qty}}x ${{qrisData.product_name}}`;
+      document.getElementById("qrisAmountLabel").textContent = fmtRp(qrisData.amount);
+      const st = document.getElementById("qrisModalStatus");
+      st.classList.add("hidden");
+      const btn = document.getElementById("qrisConfirmPaidBtn");
+      btn.disabled = false;
+      btn.textContent = "Konfirmasi QRIS Lunas";
+      document.getElementById("qrisModal").classList.remove("hidden");
+    }}
+
+    function closeQrisModal() {{
+      document.getElementById("qrisModal").classList.add("hidden");
+    }}
+
+    async function confirmWebQrisPaid() {{
+      if (!activeQrisOrderId) return;
+      const btn = document.getElementById("qrisConfirmPaidBtn");
+      const st = document.getElementById("qrisModalStatus");
+      btn.disabled = true;
+      btn.textContent = "Memverifikasi...";
+      try {{
+        const res = await fetch("/api/web/action", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json", "X-Web-Token": authToken }},
+          body: JSON.stringify({{ action: "confirm_qris_web", order_id: activeQrisOrderId }})
+        }});
+        const json = await res.json();
+        st.textContent = json.message || json.detail || "Diproses.";
+        st.className = "text-xs p-2.5 rounded-xl whitespace-pre-line " + (res.ok ? "bg-emerald-500/15 border border-emerald-500/40 text-emerald-200" : "bg-rose-500/15 border border-rose-500/40 text-rose-200");
+        st.classList.remove("hidden");
+        if (res.ok) {{
+          btn.textContent = "Lunas ✓";
+          loadDashboardData(false, true);
+          setTimeout(closeQrisModal, 1200);
+        }} else {{
+          btn.disabled = false;
+          btn.textContent = "Konfirmasi QRIS Lunas";
+        }}
+      }} catch (err) {{
+        st.textContent = "Koneksi terganggu saat konfirmasi QRIS.";
+        st.className = "text-xs p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-200";
+        st.classList.remove("hidden");
+        btn.disabled = false;
+        btn.textContent = "Konfirmasi QRIS Lunas";
+      }}
+    }}
+
+    function showWebActionBanner(text, isOk) {{
+      const banner = document.getElementById("webActionBanner");
+      if (banner) {{
+        banner.textContent = text;
+        banner.className = "p-3.5 rounded-xl text-xs whitespace-pre-line " + (isOk ? "bg-emerald-500/15 border border-emerald-500/40 text-emerald-200" : "bg-rose-500/15 border border-rose-500/40 text-rose-200");
+        banner.classList.remove("hidden");
+      }}
+    }}
+
     function requestConfirmAction(ev, actionName, title, message) {{
       ev.preventDefault();
       const formEl = ev.target;
@@ -4635,7 +4787,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
           submitBtn.disabled = true;
           submitBtn.textContent = "Menyimpan...";
         }}
-        setDataLoadingState(true, "Menyimpan data & memperbarui dashboard...");
+        setDataLoadingState(true, "Menyimpan transaksi...");
         try {{
           const res = await fetch("/api/web/action", {{
             method: "POST",
@@ -4643,14 +4795,20 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
             body: JSON.stringify(payload)
           }});
           const json = await res.json();
-          await loadDashboardData();
-          const banner = document.getElementById("webActionBanner");
-          if (banner) {{
-            banner.textContent = (json.message || json.detail || "Diproses.");
-            banner.className = "p-3.5 rounded-xl text-xs whitespace-pre-line " + (res.ok ? "bg-emerald-500/15 border border-emerald-500/40 text-emerald-200" : "bg-rose-500/15 border border-rose-500/40 text-rose-200");
-            banner.classList.remove("hidden");
+          const msgText = (json.message || json.detail || "Diproses.");
+          if (res.ok && json.qris) {{
+            openQrisModal(json.qris);
+            showWebActionBanner(msgText, true);
+            formEl.reset();
+            return;
           }}
           if (res.ok) formEl.reset();
+          showWebActionBanner(msgText, res.ok);
+          loadDashboardData(false, true).then(() => {{
+            showWebActionBanner(msgText, res.ok);
+          }});
+        }} catch (err) {{
+          showWebActionBanner("Koneksi terganggu saat menyimpan data.", false);
         }} finally {{
           if (submitBtn) {{
             submitBtn.disabled = false;
@@ -4971,15 +5129,27 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None)):
     if act == "pos_checkout":
         if role not in ("owner", "manager", "cashier"):
             raise HTTPException(status_code=403, detail="Akses POS khusus Owner/Manager/Kasir.")
-        res = await asyncio.to_thread(
-            db_direct_pos_checkout, uid, b_id,
-            str(body.get("product_name") or "").strip(),
-            int(body.get("qty") or 1),
-            str(body.get("payment_method") or "CASH").strip().upper(),
-            float(body.get("discount") or 0),
-            str(body.get("use_tax") or "").lower() in ("true", "1", "on", "yes")
-        )
+        pm_val = str(body.get("payment_method") or "CASH").strip().upper()
+        p_name_val = str(body.get("product_name") or "").strip()
+        qty_val = int(body.get("qty") or 1)
+        disc_val = float(body.get("discount") or 0)
+        tax_val = str(body.get("use_tax") or "").lower() in ("true", "1", "on", "yes")
+        if pm_val == "QRIS":
+            qris_res = await asyncio.to_thread(db_create_web_qris_pos, uid, b_id, p_name_val, qty_val, disc_val, tax_val)
+            if not qris_res.get("ok"):
+                raise HTTPException(status_code=400, detail=qris_res.get("message", "Gagal membuat QRIS."))
+            return {"status": "ok", "message": qris_res["message"], "qris": qris_res}
+        res = await asyncio.to_thread(db_direct_pos_checkout, uid, b_id, p_name_val, qty_val, pm_val, disc_val, tax_val)
         return {"status": "ok", "message": res}
+
+    if act == "confirm_qris_web":
+        if role not in ("owner", "manager", "cashier"):
+            raise HTTPException(status_code=403, detail="Akses konfirmasi QRIS tidak diizinkan.")
+        oid = str(body.get("order_id") or "").strip()
+        ok, msg = await asyncio.to_thread(settle_qris_order, oid, uid)
+        if not ok:
+            raise HTTPException(status_code=400, detail=msg)
+        return {"status": "ok", "message": msg}
 
     if act == "shift_manage":
         if role not in ("owner", "manager", "cashier"):
