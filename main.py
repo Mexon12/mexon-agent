@@ -6746,6 +6746,14 @@ async def scheduled_background_tasks(app_context):
             logger.error(f"Gagal daily digest: {e}")
 
 # --- 16. HANDLERS TELEGRAM (STRICT WHITELIST & RBAC) ---
+
+async def telegram_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    err = context.error
+    if "Conflict: terminated by other getUpdates request" in str(err):
+        logger.warning("⚠️ Telegram getUpdates Conflict terdeteksi (instance lain atau rolling deploy sedang aktif). Menunggu giliran polling...")
+        return
+    logger.error(f"❌ Telegram Bot Error: {err}", exc_info=err)
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     role, branch_id = get_user_context(user_id)
@@ -7615,6 +7623,7 @@ def main():
     telegram_app.add_handler(MessageHandler(filters.PHOTO | filters.Sticker.ALL, handle_photo))
     telegram_app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice))
     telegram_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    telegram_app.add_error_handler(telegram_error_handler)
 
     if WEBHOOK_URL:
         logger.info(f"🚀 Menjalankan {get_brand_name()} FastAPI + Telegram Webhook (Secret Verified)...")
@@ -7622,7 +7631,17 @@ def main():
     else:
         threading.Thread(target=run_fastapi_server, daemon=True).start()
         logger.info(f"✅ {get_brand_name()} v19.0 Berjalan (Polling + FastAPI)!")
-        telegram_app.run_polling()
+        while True:
+            try:
+                telegram_app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
+                break
+            except Exception as poll_ex:
+                if "Conflict" in str(poll_ex):
+                    logger.warning("⚠️ Conflict getUpdates terdeteksi saat polling; mencoba ulang dalam 8 detik...")
+                    time.sleep(8)
+                else:
+                    logger.error(f"⚠️ Polling terganggu: {poll_ex}; mencoba ulang dalam 5 detik...")
+                    time.sleep(5)
 
 if __name__ == "__main__":
     main()
