@@ -439,6 +439,19 @@ def db_bulk_import_products(admin_id: int, branch_id: int, raw_lines: str) -> st
         cur.close()
         release_db_connection(conn)
 
+def _format_receipt_timestamp(raw_ts) -> str:
+    s = str(raw_ts or "").strip()
+    if not s:
+        return datetime.now().strftime("%d %b %Y, %H:%M:%S WIB")
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+        try:
+            dt = datetime.strptime(s[:26], fmt)
+            return dt.strftime("%d %b %Y, %H:%M:%S WIB")
+        except Exception:
+            pass
+    return s[:19]
+
+
 def generate_receipt_pdf(sale_id: int, branch_id: int) -> str:
     brand = safe_pdf_text(get_brand_name())
     b_name = safe_pdf_text(BRANCH_CACHE.get(branch_id, f"Cabang {branch_id}"))
@@ -468,65 +481,96 @@ def generate_receipt_pdf(sale_id: int, branch_id: int) -> str:
     disc_flt = float(disc or 0.0)
     tax_flt = float(tax_amt or 0.0)
     unit_price = rev_flt / qty_int
+    tgl_formatted = _format_receipt_timestamp(created_at)
 
     pdf = MexonExecutivePDF("STRUK PEMBAYARAN", f"TRX-{sid}", brand, b_name)
     pdf.alias_nb_pages()
     pdf.add_page()
 
-    # Metadata transaksi (gunakan new_x/new_y agar kursor Y turun ke baris berikutnya)
-    pdf.set_font("Helvetica", "", 10)
+    # Kartu Informasi Transaksi (lebar total 186mm: x=12..198)
+    box_top = pdf.get_y()
+    pdf.set_fill_color(248, 250, 252)
+    pdf.set_draw_color(203, 213, 225)
+    pdf.set_line_width(0.35)
+    pdf.rect(12, box_top, 186, 26, "DF")
+
+    pdf.set_font("Helvetica", "B", 9)
+    pdf.set_text_color(71, 85, 105)
+    pdf.set_xy(16, box_top + 3.5)
+    pdf.cell(34, 6, "No. Transaksi", new_x="RIGHT", new_y="TOP")
+    pdf.set_font("Helvetica", "B", 9.5)
+    pdf.set_text_color(15, 23, 42)
+    pdf.cell(56, 6, f": TRX-{sid}", new_x="RIGHT", new_y="TOP")
+
+    pdf.set_font("Helvetica", "B", 9)
+    pdf.set_text_color(71, 85, 105)
+    pdf.cell(34, 6, "Metode Bayar", new_x="RIGHT", new_y="TOP")
+    pdf.set_font("Helvetica", "B", 9.5)
+    pdf.set_text_color(15, 118, 110)
+    pdf.cell(58, 6, f": {safe_pdf_text(str(pm))}", new_x="LMARGIN", new_y="NEXT")
+
+    pdf.set_font("Helvetica", "", 9)
+    pdf.set_text_color(71, 85, 105)
+    pdf.set_xy(16, box_top + 11.5)
+    pdf.cell(34, 6, "Waktu Cetak", new_x="RIGHT", new_y="TOP")
     pdf.set_text_color(30, 41, 59)
-    pdf.set_x(12)
-    pdf.cell(42, 7, "No. Transaksi", new_x="RIGHT", new_y="TOP")
-    pdf.cell(144, 7, f": TRX-{sid}", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(148, 6, f": {safe_pdf_text(tgl_formatted)}", new_x="LMARGIN", new_y="NEXT")
 
-    pdf.set_x(12)
-    pdf.cell(42, 7, "Waktu", new_x="RIGHT", new_y="TOP")
-    pdf.cell(144, 7, f": {safe_pdf_text(str(created_at))}", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Helvetica", "", 8.5)
+    pdf.set_text_color(100, 116, 139)
+    pdf.set_xy(16, box_top + 18.5)
+    pdf.cell(180, 5.5, f"Kasir / Outlet: {b_name}", new_x="LMARGIN", new_y="NEXT")
 
-    pdf.set_x(12)
-    pdf.cell(42, 7, "Metode Bayar", new_x="RIGHT", new_y="TOP")
-    pdf.cell(144, 7, f": {safe_pdf_text(str(pm))}", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_y(box_top + 33)
 
-    pdf.ln(5)
-
-    # Header tabel item
+    # Header tabel item (total lebar 186mm: 86 + 24 + 38 + 38 = 186)
     pdf.set_fill_color(15, 23, 42)
     pdf.set_text_color(255, 255, 255)
     pdf.set_font("Helvetica", "B", 9.5)
     pdf.set_x(12)
-    pdf.cell(92, 9, "Item", fill=True, align="L", new_x="RIGHT", new_y="TOP")
-    pdf.cell(22, 9, "Qty", fill=True, align="C", new_x="RIGHT", new_y="TOP")
-    pdf.cell(36, 9, "Harga", fill=True, align="R", new_x="RIGHT", new_y="TOP")
-    pdf.cell(36, 9, "Total", fill=True, align="R", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(86, 9, "  Item / Produk", fill=True, align="L", new_x="RIGHT", new_y="TOP")
+    pdf.cell(24, 9, "Qty", fill=True, align="C", new_x="RIGHT", new_y="TOP")
+    pdf.cell(38, 9, "Harga Satuan", fill=True, align="R", new_x="RIGHT", new_y="TOP")
+    pdf.cell(38, 9, "Subtotal  ", fill=True, align="R", new_x="LMARGIN", new_y="NEXT")
 
     # Baris item
     pdf.set_fill_color(248, 250, 252)
     pdf.set_text_color(30, 41, 59)
     pdf.set_font("Helvetica", "", 9.5)
     pdf.set_x(12)
-    pdf.cell(92, 10, safe_pdf_text(str(pname)), border="B", fill=True, align="L", new_x="RIGHT", new_y="TOP")
-    pdf.cell(22, 10, f"{qty_int} pcs", border="B", fill=True, align="C", new_x="RIGHT", new_y="TOP")
-    pdf.cell(36, 10, f"Rp {unit_price:,.0f}", border="B", fill=True, align="R", new_x="RIGHT", new_y="TOP")
-    pdf.cell(36, 10, f"Rp {rev_flt:,.0f}", border="B", fill=True, align="R", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(86, 10, f"  {safe_pdf_text(str(pname))}", border="B", fill=True, align="L", new_x="RIGHT", new_y="TOP")
+    pdf.cell(24, 10, f"{qty_int} pcs", border="B", fill=True, align="C", new_x="RIGHT", new_y="TOP")
+    pdf.cell(38, 10, f"Rp {unit_price:,.0f}", border="B", fill=True, align="R", new_x="RIGHT", new_y="TOP")
+    pdf.cell(38, 10, f"Rp {rev_flt:,.0f}  ", border="B", fill=True, align="R", new_x="LMARGIN", new_y="NEXT")
 
     pdf.ln(6)
 
-    # Ringkasan Diskon, PPN & Total Bayar
-    pdf.set_font("Helvetica", "", 9.5)
+    # Blok ringkasan biaya rata kanan (lebar 96mm: x=102..198)
+    pdf.set_font("Helvetica", "", 9)
     pdf.set_text_color(71, 85, 105)
-    pdf.set_x(12)
-    pdf.cell(186, 6.5, f"Diskon: Rp {disc_flt:,.0f}   |   PPN: Rp {tax_flt:,.0f}", align="R", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_x(102)
+    pdf.cell(52, 7, "Diskon", border="B", align="L", new_x="RIGHT", new_y="TOP")
+    pdf.cell(44, 7, f"Rp {disc_flt:,.0f}", border="B", align="R", new_x="LMARGIN", new_y="NEXT")
 
-    pdf.ln(3)
+    pdf.set_x(102)
+    pdf.cell(52, 7, "PPN (11%)", border="B", align="L", new_x="RIGHT", new_y="TOP")
+    pdf.cell(44, 7, f"Rp {tax_flt:,.0f}", border="B", align="R", new_x="LMARGIN", new_y="NEXT")
+
+    pdf.ln(2)
     pdf.set_x(102)
     pdf.set_fill_color(254, 243, 199)
     pdf.set_draw_color(217, 119, 6)
     pdf.set_line_width(0.5)
-    pdf.set_font("Helvetica", "B", 11)
+    pdf.set_font("Helvetica", "B", 10.5)
     pdf.set_text_color(146, 64, 14)
-    pdf.cell(52, 10, "TOTAL BAYAR", border=1, fill=True, align="L", new_x="RIGHT", new_y="TOP")
-    pdf.cell(44, 10, f"Rp {rev_flt:,.0f}", border=1, fill=True, align="R", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(52, 10.5, "  TOTAL BAYAR", border=1, fill=True, align="L", new_x="RIGHT", new_y="TOP")
+    pdf.cell(44, 10.5, f"Rp {rev_flt:,.0f}  ", border=1, fill=True, align="R", new_x="LMARGIN", new_y="NEXT")
+
+    pdf.ln(10)
+    pdf.set_x(12)
+    pdf.set_font("Helvetica", "I", 8.5)
+    pdf.set_text_color(100, 116, 139)
+    pdf.cell(186, 6, "Terima kasih atas transaksi Anda. Simpan struk resmi ini sebagai bukti pembayaran yang sah.", align="C", new_x="LMARGIN", new_y="NEXT")
 
     fname = make_temp_path(f"Struk_TRX_{sid}_{int(time.time())}.pdf")
     pdf.output(fname)
@@ -1737,7 +1781,19 @@ class MexonExecutivePDF(FPDF):
         self.doc_code = doc_code
         self.brand_label = brand_label
         self.branch_label = branch_label
+        self.set_margins(12, 12, 12)
         self.set_auto_page_break(auto=True, margin=22)
+
+    def _brand_badge_text(self) -> str:
+        words = [w for w in re.split(r'[^A-Za-z0-9]+', self.brand_label or "") if w]
+        if not words:
+            return "MX"
+        if len(words) == 1:
+            return words[0][:2].upper()
+        # Ambil huruf awal kata bermakna (hindari 'AI' jika ada kata ke-3)
+        if words[0].upper() == "AI" and len(words) >= 3:
+            return (words[1][0] + words[2][0]).upper()
+        return (words[0][0] + words[1][0]).upper()
 
     def header(self):
         self.set_fill_color(15, 23, 42)
@@ -1748,34 +1804,34 @@ class MexonExecutivePDF(FPDF):
         self.set_fill_color(30, 41, 59)
         self.set_draw_color(217, 119, 6)
         self.set_line_width(0.6)
-        self.rect(12, 8, 16, 16, "DF")
+        self.rect(12, 9, 16, 16, "DF")
         self.set_text_color(251, 191, 36)
-        self.set_font("Helvetica", "B", 11)
-        initials = "".join([w[0] for w in self.brand_label.split() if w])[:2].upper() or "MX"
-        self.set_xy(12, 12)
-        self.cell(16, 8, initials, align="C")
+        self.set_font("Helvetica", "B", 10.5)
+        badge = self._brand_badge_text()
+        self.set_xy(12, 13)
+        self.cell(16, 8, badge, align="C", new_x="RIGHT", new_y="TOP")
 
         self.set_text_color(255, 255, 255)
         self.set_font("Helvetica", "B", 14)
-        self.set_xy(32, 8)
-        self.cell(105, 8, self.brand_label)
+        self.set_xy(32, 9)
+        self.cell(102, 8, self.brand_label, new_x="RIGHT", new_y="TOP")
 
         self.set_text_color(148, 163, 184)
         self.set_font("Helvetica", "", 8.5)
-        self.set_xy(32, 16.5)
-        self.cell(105, 6, f"UNIT OPERASIONAL: {self.branch_label.upper()}")
+        self.set_xy(32, 17.5)
+        self.cell(102, 6, f"UNIT OPERASIONAL: {self.branch_label.upper()}", new_x="RIGHT", new_y="TOP")
 
         self.set_text_color(251, 191, 36)
-        self.set_font("Helvetica", "B", 12)
-        self.set_xy(125, 8.5)
-        self.cell(73, 7, self.doc_title, align="R")
+        self.set_font("Helvetica", "B", 11.5)
+        self.set_xy(130, 9.5)
+        self.cell(68, 7, self.doc_title, align="R", new_x="LMARGIN", new_y="NEXT")
 
         self.set_text_color(203, 213, 225)
         self.set_font("Helvetica", "", 8.5)
-        self.set_xy(125, 16)
-        self.cell(73, 6, self.doc_code, align="R")
+        self.set_xy(130, 17.5)
+        self.cell(68, 6, self.doc_code, align="R", new_x="LMARGIN", new_y="NEXT")
 
-        self.ln(20)
+        self.set_xy(12, 44)
         self.set_text_color(30, 41, 59)
         self.set_draw_color(203, 213, 225)
         self.set_line_width(0.3)
@@ -1787,8 +1843,8 @@ class MexonExecutivePDF(FPDF):
         self.ln(2)
         self.set_text_color(100, 116, 139)
         self.set_font("Helvetica", "I", 8)
-        self.cell(125, 6, f"Dokumen resmi diterbitkan oleh {self.brand_label} | Terverifikasi Sistem", align="L")
-        self.cell(61, 6, f"Halaman {self.page_no()}/{{nb}}", align="R")
+        self.cell(125, 6, f"Dokumen resmi diterbitkan oleh {self.brand_label} | Terverifikasi Sistem", align="L", new_x="RIGHT", new_y="TOP")
+        self.cell(61, 6, f"Halaman {self.page_no()}/{{nb}}", align="R", new_x="LMARGIN", new_y="NEXT")
 
 def generate_po_pdf(supplier: str, product: str, qty: int, total_cost: float, branch_id: int) -> str:
     brand = safe_pdf_text(get_brand_name())
@@ -3702,44 +3758,141 @@ def db_export_excel(branch_id: int):
     conn = get_db_connection()
     try:
         sheets_data = {
-            'Penjualan (Audit)': pd.read_sql_query("SELECT * FROM sales_transactions WHERE branch_id = %s;", conn, params=(branch_id,)),
-            'Pengeluaran': pd.read_sql_query("SELECT * FROM expenses WHERE branch_id = %s;", conn, params=(branch_id,)),
-            'Stok Produk': pd.read_sql_query("SELECT * FROM products_enterprise WHERE branch_id = %s;", conn, params=(branch_id,)),
-            'Pembelian PO': pd.read_sql_query("SELECT * FROM purchases WHERE branch_id = %s;", conn, params=(branch_id,)),
-            'Shift Kasir': pd.read_sql_query("SELECT * FROM shifts WHERE branch_id = %s;", conn, params=(branch_id,)),
-            'Approval Log': pd.read_sql_query("SELECT * FROM pending_approvals WHERE branch_id = %s;", conn, params=(branch_id,)),
+            'Penjualan (Audit)': pd.read_sql_query("SELECT * FROM sales_transactions WHERE branch_id = %s ORDER BY id DESC;", conn, params=(branch_id,)),
+            'Pengeluaran': pd.read_sql_query("SELECT * FROM expenses WHERE branch_id = %s ORDER BY id DESC;", conn, params=(branch_id,)),
+            'Stok Produk': pd.read_sql_query("SELECT * FROM products_enterprise WHERE branch_id = %s ORDER BY product_name;", conn, params=(branch_id,)),
+            'Pembelian PO': pd.read_sql_query("SELECT * FROM purchases WHERE branch_id = %s ORDER BY id DESC;", conn, params=(branch_id,)),
+            'Shift Kasir': pd.read_sql_query("SELECT * FROM shifts WHERE branch_id = %s ORDER BY id DESC;", conn, params=(branch_id,)),
+            'Approval Log': pd.read_sql_query("SELECT * FROM pending_approvals WHERE branch_id = %s ORDER BY id DESC;", conn, params=(branch_id,)),
             'Rapor Kasir': pd.read_sql_query("SELECT telegram_id, COUNT(id) as total_transaksi, SUM(total_revenue) as total_omset FROM sales_transactions WHERE branch_id = %s GROUP BY telegram_id;", conn, params=(branch_id,))
         }
     finally:
         release_db_connection(conn)
 
     safe_brand = re.sub(r'[^A-Za-z0-9_]', '_', get_brand_name())
+    b_name = BRANCH_CACHE.get(branch_id, f"Cabang {branch_id}")
     excel_path = make_temp_path(f'Laporan_{safe_brand}_{int(time.time())}.xlsx')
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
-    header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
-    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
-    border_thin = Border(left=Side(style='thin', color='D9D9D9'), right=Side(style='thin', color='D9D9D9'), top=Side(style='thin', color='D9D9D9'), bottom=Side(style='thin', color='D9D9D9'))
+
+    title_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
+    title_font = Font(name="Calibri", size=13, bold=True, color="FBBF24")
+    sub_font = Font(name="Calibri", size=9.5, italic=True, color="475569")
+    header_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
+    header_font = Font(name="Calibri", size=10.5, bold=True, color="FFFFFF")
+    zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+    total_fill = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
+    total_font = Font(name="Calibri", size=10.5, bold=True, color="92400E")
+    body_font = Font(name="Calibri", size=10, color="1E293B")
+
+    thin_side = Side(style='thin', color='CBD5E1')
+    med_amber = Side(style='medium', color='D97706')
+    border_thin = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+    border_total = Border(left=thin_side, right=thin_side, top=med_amber, bottom=med_amber)
+
+    money_keys = ('price', 'hpp', 'revenue', 'amount', 'omset', 'cost', 'cash', 'tax', 'discount', 'expected', 'discrepancy')
+    qty_keys = ('qty', 'stok', 'total_transaksi')
 
     for sheet_name, df in sheets_data.items():
-        ws = wb.create_sheet(title=sheet_name)
+        ws = wb.create_sheet(title=sheet_name[:31])
+        ws.views.sheetView[0].showGridLines = True
+
+        # Banner judul sheet di baris 1-2
+        max_c = max(len(df.columns) if not df.empty else 1, 3)
+        ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=max_c)
+        c_title = ws.cell(row=1, column=1, value=f"{get_brand_name()} — {sheet_name}")
+        c_title.font = title_font
+        c_title.fill = title_fill
+        c_title.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        ws.row_dimensions[1].height = 26
+
+        ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=max_c)
+        c_sub = ws.cell(row=2, column=1, value=f"Unit: {b_name} | Dicetak: {datetime.now().strftime('%d %b %Y %H:%M WIB')}")
+        c_sub.font = sub_font
+        c_sub.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+        ws.row_dimensions[2].height = 18
+
         if df.empty:
-            ws.append(["Belum ada data."])
+            c_empty = ws.cell(row=4, column=1, value="Belum ada data tercatat pada periode ini.")
+            c_empty.font = Font(name="Calibri", size=10, italic=True, color="64748B")
+            ws.column_dimensions["A"].width = 42
             continue
-        headers = list(df.columns)
-        ws.append(headers)
-        for col_num in range(1, len(headers) + 1):
-            c = ws.cell(row=1, column=col_num)
-            c.fill, c.font, c.border = header_fill, header_font, border_thin
-        for row_idx, row in enumerate(df.itertuples(index=False, name=None), start=2):
-            ws.append(row)
-            for col_num in range(1, len(row) + 1):
-                c = ws.cell(row=row_idx, column=col_num)
+
+        header_row = 4
+        headers = [str(h) for h in df.columns]
+        ws.row_dimensions[header_row].height = 22
+        for col_num, h_text in enumerate(headers, start=1):
+            c = ws.cell(row=header_row, column=col_num, value=h_text.replace("_", " ").title())
+            c.fill = header_fill
+            c.font = header_font
+            c.border = border_thin
+            c.alignment = Alignment(horizontal="center" if any(k in h_text.lower() for k in qty_keys) else ("right" if any(k in h_text.lower() for k in money_keys) else "left"), vertical="center")
+
+        ws.freeze_panes = f"A{header_row + 1}"
+
+        numeric_col_sums = {}
+        for idx_offset, row in enumerate(df.itertuples(index=False, name=None)):
+            r_num = header_row + 1 + idx_offset
+            ws.row_dimensions[r_num].height = 20
+            use_zebra = (idx_offset % 2 == 1)
+            for col_num, val in enumerate(row, start=1):
+                h_low = headers[col_num - 1].lower()
+                cell_val = str(val) if hasattr(val, "isoformat") and not isinstance(val, datetime) else (val.strftime("%Y-%m-%d %H:%M") if isinstance(val, datetime) else val)
+                c = ws.cell(row=r_num, column=col_num, value=cell_val)
+                c.font = body_font
                 c.border = border_thin
-                if any(k in str(headers[col_num - 1]).lower() for k in ['price', 'hpp', 'revenue', 'amount', 'omset', 'cost', 'cash', 'tax', 'discount', 'expected', 'discrepancy']):
-                    if isinstance(c.value, (int, float)): c.number_format = '"Rp"#,##0'
-        for col in ws.columns:
-            ws.column_dimensions[get_column_letter(col[0].column)].width = max(max(len(str(c.value or '')) for c in col) + 4, 15)
+                if use_zebra:
+                    c.fill = zebra_fill
+
+                is_money = any(k in h_low for k in money_keys) and isinstance(val, (int, float))
+                is_qty = any(k in h_low for k in qty_keys) and isinstance(val, (int, float))
+                if is_money:
+                    c.number_format = '"Rp"#,##0'
+                    c.alignment = Alignment(horizontal="right", vertical="center")
+                    numeric_col_sums[col_num] = numeric_col_sums.get(col_num, 0.0) + float(val or 0.0)
+                elif is_qty:
+                    c.number_format = '#,##0'
+                    c.alignment = Alignment(horizontal="center", vertical="center")
+                    numeric_col_sums[col_num] = numeric_col_sums.get(col_num, 0.0) + float(val or 0.0)
+                else:
+                    c.alignment = Alignment(horizontal="left", vertical="center")
+
+        # Baris TOTAL di bagian bawah tabel
+        tot_row = header_row + 1 + len(df)
+        ws.row_dimensions[tot_row].height = 22
+        for col_num in range(1, len(headers) + 1):
+            c_tot = ws.cell(row=tot_row, column=col_num)
+            c_tot.fill = total_fill
+            c_tot.font = total_font
+            c_tot.border = border_total
+            if col_num == 1:
+                c_tot.value = "TOTAL"
+                c_tot.alignment = Alignment(horizontal="left", vertical="center")
+            elif col_num in numeric_col_sums:
+                h_low = headers[col_num - 1].lower()
+                c_tot.value = numeric_col_sums[col_num]
+                if any(k in h_low for k in money_keys):
+                    c_tot.number_format = '"Rp"#,##0'
+                    c_tot.alignment = Alignment(horizontal="right", vertical="center")
+                else:
+                    c_tot.number_format = '#,##0'
+                    c_tot.alignment = Alignment(horizontal="center", vertical="center")
+
+        for col_idx in range(1, len(headers) + 1):
+            col_letter = get_column_letter(col_idx)
+            max_len = len(str(ws.cell(row=header_row, column=col_idx).value or ""))
+            for r_i in range(header_row + 1, tot_row + 1):
+                v_str = str(ws.cell(row=r_i, column=col_idx).value or "")
+                if len(v_str) > max_len:
+                    max_len = len(v_str)
+            ws.column_dimensions[col_letter].width = min(max(max_len + 5, 14), 42)
+
+        ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE
+        ws.page_setup.paperSize = ws.PAPERSIZE_A4
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+        ws.page_setup.fitToWidth = 1
+        ws.page_setup.fitToHeight = 0
+
     wb.save(excel_path)
     return excel_path
 
