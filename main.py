@@ -677,8 +677,41 @@ class _FallbackAIResponse:
         self.text = text
 
 
-def _build_local_data_fallback_reply(prompt_text: str) -> str:
-    txt = str(prompt_text or "")
+def _extract_gemini_text(resp) -> str:
+    if resp is None:
+        return ""
+    txt = getattr(resp, "text", None)
+    if isinstance(txt, str) and txt.strip():
+        return txt.strip()
+    try:
+        cands = getattr(resp, "candidates", None) or []
+        chunks = []
+        for cand in cands:
+            content = getattr(cand, "content", None)
+            parts = getattr(content, "parts", None) or []
+            for p in parts:
+                pt = getattr(p, "text", None)
+                if pt:
+                    chunks.append(str(pt))
+        joined = "".join(chunks).strip()
+        if joined:
+            return joined
+    except Exception:
+        pass
+    return ""
+
+
+def _build_detailed_fallback_reply(prompt_text: str, err_reason: str = "") -> str:
+    raw_q = str(prompt_text or "").strip()
+    m_q = re.search(r'Pertanyaan(?:\s+Owner)?\s*:\s*"(.+?)"', raw_q, re.DOTALL)
+    user_q = m_q.group(1).strip() if m_q else raw_q[-400:].strip()
+
+    omset = 0.0
+    hpp = 0.0
+    tax = 0.0
+    qty = 0
+    exp = 0.0
+    prows = []
     try:
         conn = get_db_connection()
         cur = conn.cursor()
@@ -687,7 +720,7 @@ def _build_local_data_fallback_reply(prompt_text: str) -> str:
             srow = cur.fetchone() or (0, 0, 0, 0)
             cur.execute("SELECT COALESCE(SUM(amount), 0) FROM expenses;")
             erow = cur.fetchone() or (0,)
-            cur.execute("SELECT product_name, stok, price FROM products_enterprise ORDER BY stok ASC LIMIT 5;")
+            cur.execute("SELECT product_name, stok, price, hpp FROM products_enterprise ORDER BY stok ASC LIMIT 8;")
             prows = cur.fetchall() or []
         finally:
             cur.close()
@@ -697,82 +730,81 @@ def _build_local_data_fallback_reply(prompt_text: str) -> str:
         tax = float(srow[2] or 0)
         qty = int(srow[3] or 0)
         exp = float(erow[0] or 0)
-        net = (omset - hpp - tax) - exp
-        stok_lines = "\n".join([f"- {p[0]}: sisa {p[1]} unit (@Rp {float(p[2]):,.0f})" for p in prows]) or "- Belum ada produk terdaftar."
-        return (
-            f"Ringkasan Kondisi Bisnis Saat Ini (Mode Analisis Data Lokal):\n"
-            f"- Penjualan Aktif: {qty} unit | Omset: Rp {omset:,.0f}\n"
-            f"- Pengeluaran Tercatat: Rp {exp:,.0f} | Laba/Net Estimasi: Rp {net:,.0f}\n"
-            f"- Pantauan Stok:\n{stok_lines}\n\n"
-            f"Rekomendasi Langkah Bulan Depan:\n"
-            f"1. Tekan biaya operasional/pengeluaran yang tidak produktif agar margin bersih membaik.\n"
-            f"2. Fokuskan stok pada produk dengan perputaran tercepat dan lakukan bundling untuk stok lambat.\n"
-            f"3. Pantau arus kas harian serta piutang jatuh tempo agar modal kerja tetap terjaga."
-        )
     except Exception:
-        return (
-            "Rekomendasi Bisnis Bulan Depan:\n"
-            "1. Evaluasi pengeluaran rutin dan pastikan margin produk terjaga di atas HPP.\n"
-            "2. Prioritaskan restock produk terlaris dan lakukan promosi bundling untuk stok yang lambat bergerak.\n"
-            "3. Disiplin tutup shift & rekonsiliasi kas harian serta penagihan piutang tepat waktu."
+        pass
+
+    net = (omset - hpp - tax) - exp
+    gross_margin = omset - hpp - tax
+
+    stok_detail = []
+    for p in prows:
+        pname, pstok, pprice, phpp = p[0], int(p[1] or 0), float(p[2] or 0), float(p[3] or 0)
+        margin_unit = pprice - phpp
+        margin_pct = (margin_unit / pprice * 100.0) if pprice > 0 else 0.0
+        stok_detail.append(
+            f"  * {pname}: sisa {pstok} unit | HPP Rp {phpp:,.0f} | Harga Jual Rp {pprice:,.0f} (margin {margin_pct:.1f}% / Rp {margin_unit:,.0f} per unit)"
         )
+    stok_block = "\n".join(stok_detail) if stok_detail else "  * Belum ada data produk terdaftar di database."
+
+    note_line = f"\nCatatan Teknis: {err_reason[:160]}" if err_reason else ""
+
+    return (
+        f"Analisis & Rencana Strategis Rinci ({get_brand_name()})\n"
+        f"Topik Pertanyaan: {user_q[:220]}\n\n"
+        f"1. Diagnosis Kondisi Keuangan & Operasional Saat Ini\n"
+        f"- Volume penjualan aktif tercatat {qty} unit dengan total omset Rp {omset:,.0f} dan HPP/pajak sekitar Rp {hpp + tax:,.0f}, sehingga margin kotor berada di kisaran Rp {gross_margin:,.0f}.\n"
+        f"- Di sisi lain, pengeluaran tercatat mencapai Rp {exp:,.0f}, sehingga posisi laba/net saat ini berada di Rp {net:,.0f}. Jika pengeluaran jauh melebihi omset berjalan, fokus utama bulan depan adalah menyehatkan arus kas (cash flow) dan menaikkan rasio penjualan ber-margin tinggi.\n\n"
+        f"2. Evaluasi Produk & Struktur Margin\n"
+        f"{stok_block}\n"
+        f"- Pastikan setiap SKU yang dijual memiliki selisih harga jual terhadap HPP yang sehat dan konsisten.\n"
+        f"- Jika ada item dengan perputaran lambat, gabungkan ke dalam paket bundling dengan produk terlaris agar stok cepat berputar menjadi kas.\n\n"
+        f"3. Roadmap Eksekusi Bulan Depan (Langkah Terukur)\n"
+        f"- Minggu 1 (Audit Biaya & Kebocoran): Pisahkan pengeluaran rutin/tetap dengan biaya variabel atau pembelian stok (PO), lalu pastikan setiap transaksi kasir, diskon, dan tutup shift tercatat rapi.\n"
+        f"- Minggu 2 (Optimasi Harga & Bundling): Tinjau ulang harga jual produk dengan margin tipis, siapkan promo paket/bundling untuk meningkatkan rata-rata nilai transaksi (Average Order Value / AOV).\n"
+        f"- Minggu 3 (Penguatan Stok & Perputaran): Pantau kecepatan jual harian dan batas aman stok (safety stock) agar produk laris tidak kehabisan barang saat permintaan naik.\n"
+        f"- Minggu 4 (Evaluasi Profitabilitas & Penagihan): Cek tagihan/piutang yang belum tertagih, bandingkan omset vs pengeluaran bulanan, dan tetapkan target laba bersih realistis untuk siklus berikutnya.{note_line}"
+    )
+
 
 def call_gemini_ai(prompt, model_name="gemini-3.5-flash-lite", image_data=None, audio_data=None):
-    if image_data or audio_data:
-        if not GEMINI_API_KEY:
-            return _FallbackAIResponse("Mode analisis lokal aktif (GEMINI_API_KEY belum disetel).")
+    target_model = "gemini-3.5-flash-lite"
+    last_err = ""
+    if GEMINI_API_KEY:
         try:
             if _HAS_NEW_GENAI:
                 client = gemini_client or _new_genai.Client(api_key=GEMINI_API_KEY)
                 if image_data:
                     contents = [prompt, _new_genai_types.Part.from_bytes(data=image_data, mime_type="image/jpeg")]
-                else:
+                elif audio_data:
                     contents = [prompt, _new_genai_types.Part.from_bytes(data=audio_data, mime_type="audio/ogg")]
-                resp = client.models.generate_content(model=model_name, contents=contents)
-                txt_out = getattr(resp, "text", None)
-                if txt_out is not None:
-                    return _FallbackAIResponse(str(txt_out))
-            if _legacy_genai is not None:
+                else:
+                    contents = prompt
+                resp = client.models.generate_content(model=target_model, contents=contents)
+                txt_out = _extract_gemini_text(resp)
+                if txt_out:
+                    return _FallbackAIResponse(txt_out)
+            elif _legacy_genai is not None:
                 _legacy_genai.configure(api_key=GEMINI_API_KEY)
-                model = _legacy_genai.GenerativeModel(model_name)
+                model = _legacy_genai.GenerativeModel(target_model)
                 if image_data:
                     resp = model.generate_content([prompt, {"mime_type": "image/jpeg", "data": image_data}])
-                else:
+                elif audio_data:
                     resp = model.generate_content([prompt, {"mime_type": "audio/ogg", "data": audio_data}])
-                return _FallbackAIResponse(str(getattr(resp, "text", "") or ""))
-        except Exception as ex:
-            logger.warning(f"Media Gemini fallback: {ex}")
-        return _FallbackAIResponse("Gambar/audio diterima. Silakan periksa hasil pencatatan di dashboard.")
-
-    if GEMINI_API_KEY:
-        models_to_try = [model_name, "gemini-2.5-flash", "gemini-2.0-flash"]
-        seen_m = set()
-        for m_cand in models_to_try:
-            if not m_cand or m_cand in seen_m:
-                continue
-            seen_m.add(m_cand)
-            try:
-                if _HAS_NEW_GENAI:
-                    client = gemini_client or _new_genai.Client(api_key=GEMINI_API_KEY)
-                    resp = client.models.generate_content(model=m_cand, contents=prompt)
-                    txt_val = getattr(resp, "text", None)
-                    if txt_val is None:
-                        cands = getattr(resp, "candidates", None) or []
-                        parts = getattr(getattr(cands[0], "content", None), "parts", None) or []
-                        txt_val = "".join([str(getattr(p, "text", "") or "") for p in parts]).strip()
-                    if str(txt_val or "").strip():
-                        return _FallbackAIResponse(str(txt_val).strip())
-                elif _legacy_genai is not None:
-                    _legacy_genai.configure(api_key=GEMINI_API_KEY)
-                    model = _legacy_genai.GenerativeModel(m_cand)
+                else:
                     resp = model.generate_content(prompt)
-                    txt_val = str(getattr(resp, "text", "") or "").strip()
-                    if txt_val:
-                        return _FallbackAIResponse(txt_val)
-            except Exception as ex:
-                logger.warning(f"Gemini model {m_cand} fallback: {ex}")
+                txt_out = _extract_gemini_text(resp)
+                if txt_out:
+                    return _FallbackAIResponse(txt_out)
+        except Exception as ex:
+            last_err = f"{type(ex).__name__}: {ex}"
+            logger.warning(f"Gemini model '{target_model}' gagal: {last_err}")
+    else:
+        last_err = "GEMINI_API_KEY tidak terdeteksi di environment."
 
-    return _FallbackAIResponse(_build_local_data_fallback_reply(prompt))
+    if image_data or audio_data:
+        return _FallbackAIResponse(f"Media diterima. Analisis detail otomatis sedang menggunakan mode cadangan ({last_err}).")
+
+    return _FallbackAIResponse(_build_detailed_fallback_reply(prompt, last_err))
 
 # --- 3. CONNECTION POOLING POSTGRESQL ---
 db_pool = None
