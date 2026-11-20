@@ -4746,7 +4746,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
         if (it.serial_number) {{
           const snField = document.querySelector("#webPosForm input[name='serial_numbers']");
           if (snField) {{
-            const curVals = snField.value.split(/[,\n;]+/).map(s => s.trim().toUpperCase()).filter(Boolean);
+            const curVals = snField.value.split(/[,\\n;]+/).map(s => s.trim().toUpperCase()).filter(Boolean);
             if (!curVals.includes(String(it.serial_number).toUpperCase())) {{
               curVals.push(String(it.serial_number).toUpperCase());
             }}
@@ -6786,10 +6786,14 @@ async def scheduled_background_tasks(app_context):
 
 async def telegram_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     err = context.error
-    if "Conflict: terminated by other getUpdates request" in str(err):
+    err_str = str(err or "")
+    if "Conflict: terminated by other getUpdates request" in err_str:
         logger.warning("⚠️ Telegram getUpdates Conflict terdeteksi (instance lain atau rolling deploy sedang aktif). Menunggu giliran polling...")
         return
-    logger.error(f"❌ Telegram Bot Error: {err}", exc_info=err)
+    if "ConnectError" in type(err).__name__ or "ConnectError" in err_str or "TimedOut" in type(err).__name__:
+        logger.warning(f"⚠️ Koneksi jaringan sementara ke Telegram terganggu ({type(err).__name__}); akan dicoba ulang otomatis.")
+        return
+    logger.error(f"❌ Telegram Bot Error: {err}")
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
