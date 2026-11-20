@@ -503,6 +503,8 @@ WEBHOOK_SECRET = re.sub(r'[^A-Za-z0-9_-]', '', _raw_secret)[:256] or "mexon_secr
 
 if not ERP_API_KEY:
     logger.error("❌ CRITICAL: ERP_API_KEY belum disetel di environment variables!")
+if _raw_secret == "mexon_secret_token":
+    logger.warning("⚠️ PERINGATAN DEPLOYMENT: WEBHOOK_SECRET masih memakai fallback default; setel WEBHOOK_SECRET unik per klien di environment variables.")
 
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 
@@ -597,6 +599,57 @@ def check_web_api_rate_limit(key: str, cooldown_sec: float = 0.8) -> bool:
     WEB_LAST_REQUEST[key] = now
     _persist_rate_event("web_api", key, now)
     return True
+
+
+def db_apply_industry_preset(admin_id: int, preset_name: str, branch_id: int) -> str:
+    p_low = (preset_name or "").strip().lower()
+    if p_low in ("fnb", "f&b", "kuliner", "cafe", "kafe", "warung", "qty"):
+        return db_set_serial_config(admin_id, False, "SN / Asset No", branch_id) + "\n• Preset diterapkan: **F&B / Kuliner / Qty Biasa** (fokus Qty, BOM resep & bahan baku)."
+    if p_low in ("retail", "elektronik", "gadget", "hp", "sn", "asset", "aset"):
+        return db_set_serial_config(admin_id, True, "SN / Asset No", branch_id) + "\n• Preset diterapkan: **Retail / Elektronik / Asset** (wajib input SN / Asset Number per unit)."
+    return "⚠️ Preset tidak dikenali. Gunakan `fnb` atau `retail`."
+
+def db_reset_demo_handover_data(admin_id: int, branch_id: int) -> str:
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute("DELETE FROM shopping_carts;")
+        cur.execute("DELETE FROM qris_payments;")
+        cur.execute("DELETE FROM pending_approvals;")
+        cur.execute("DELETE FROM returns_refunds;")
+        cur.execute("DELETE FROM stock_opname_logs;")
+        cur.execute("DELETE FROM sales_transactions;")
+        cur.execute("DELETE FROM expenses;")
+        cur.execute("DELETE FROM purchases;")
+        cur.execute("DELETE FROM shifts;")
+        cur.execute("DELETE FROM vendor_invoices;")
+        cur.execute("DELETE FROM inter_branch_transfers;")
+        cur.execute("DELETE FROM visual_audits;")
+        cur.execute("DELETE FROM web_chat_history;")
+        cur.execute("DELETE FROM idempotency_keys;")
+        cur.execute("DELETE FROM rate_limit_events;")
+        conn.commit()
+        log_audit_action(admin_id, "HANDOVER_RESET_DEMO", "Pembersihan data transaksi/uji coba untuk serah-terima jual putus", branch_id)
+        return (
+            "🧹 **DATA UJI COBA / TRANSAKSI DIBERSIHKAN (READY FOR HANDOVER)**\n"
+            "• Riwayat penjualan, pengeluaran, PO, shift, keranjang, QRIS, retur & opname telah dihapus.\n"
+            "• Akun `users`, `branches`, `products_enterprise`, dan `company_settings` tetap dipertahankan."
+        )
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return f"❌ Gagal membersihkan data demo: {e}"
+    finally:
+        cur.close()
+        release_db_connection(conn)
+
+def validate_bounded_number(val, min_v: float = 0.0, max_v: float = 1e12, label: str = "Nilai") -> float:
+    num = float(val)
+    if num < min_v or num > max_v:
+        raise ValueError(f"{label} di luar batas wajar ({min_v:g} s.d. {max_v:g}).")
+    return num
 
 def get_brand_name() -> str:
     return BRAND_CACHE.get("brand_name", DEFAULT_BRAND_NAME)
@@ -5135,6 +5188,22 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
 
         box.innerHTML = `
           <div id="webActionBanner" class="hidden p-3.5 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-xs text-emerald-200 whitespace-pre-line"></div>
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <form onsubmit="requestConfirmAction(event, 'set_preset_web', 'Konfirmasi Preset Industri', 'Terapkan preset cepat jenis usaha (F&B atau Retail/SN) ke sistem ini?')" class="glass-card rounded-2xl p-4 flex flex-wrap gap-2 items-center justify-between">
+              <span class="text-xs font-bold text-white">Preset Cepat Jenis Usaha</span>
+              <div class="flex gap-2">
+                <select name="preset" class="px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white">
+                  <option value="fnb">Preset F&B / Kuliner (Qty + BOM)</option>
+                  <option value="retail">Preset Retail / Elektronik (Wajib SN/Asset)</option>
+                </select>
+                <button type="submit" class="px-3.5 py-2 rounded-xl btn-gold text-slate-950 text-xs font-bold cursor-pointer">Terapkan</button>
+              </div>
+            </form>
+            <form onsubmit="requestConfirmAction(event, 'reset_demo_handover', 'Konfirmasi Bersihkan Data Uji Coba', 'Seluruh transaksi, shift, pengeluaran, PO, dan riwayat chat/antrean akan dihapus untuk persiapan serah-terima jual putus (produk, cabang & akun tetap ada). Lanjutkan?')" class="glass-card rounded-2xl p-4 flex flex-wrap gap-2 items-center justify-between border border-rose-500/30">
+              <span class="text-xs font-bold text-rose-300">Handover Jual Putus (Hapus Data Uji Coba)</span>
+              <button type="submit" class="px-3.5 py-2 rounded-xl bg-rose-950/80 hover:bg-rose-900 border border-rose-700/70 text-rose-200 text-xs font-bold cursor-pointer">Bersihkan Data Demo</button>
+            </form>
+          </div>
           <form onsubmit="requestConfirmAction(event, 'bulk_import_products', 'Konfirmasi Bulk Import Produk', 'Seluruh baris produk valid akan dimasukkan ke inventaris cabang ini. Lanjutkan?')" class="glass-card rounded-2xl p-5 space-y-3">
             <h3 class="text-sm font-bold text-white">Bulk Import Produk Massal (Satu Baris per Produk)</h3>
             <textarea name="rows_text" rows="3" required placeholder="Contoh:\nKopi Susu Gula Aren | 6000 | 12000 | 30\nTeh Tarik | 5000 | 10000 | 25" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white font-mono"></textarea>
@@ -6555,13 +6624,17 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None), 
     if act == "add_product":
         if role not in ("owner", "manager", "staff_gudang"):
             raise HTTPException(status_code=403, detail="Akses tambah produk khusus Owner/Manager/Staff Gudang.")
+        try:
+            _p_name = str(body.get("product_name") or "").strip()[:120]
+            _price = validate_bounded_number(body.get("price") or 0, 0.0, 1e11, "Harga jual")
+            _hpp = validate_bounded_number(body.get("hpp") or 0, 0.0, 1e11, "HPP")
+            _stok = int(validate_bounded_number(body.get("stok") or 0, 0.0, 1e7, "Stok"))
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
         res = await asyncio.to_thread(
             db_add_product, uid, b_id,
-            str(body.get("product_name") or "").strip(),
-            float(body.get("price") or 0),
-            float(body.get("hpp") or 0),
-            int(body.get("stok") or 0),
-            str(body.get("serial_numbers") or "").strip()
+            _p_name, _price, _hpp, _stok,
+            str(body.get("serial_numbers") or "").strip()[:2000]
         )
         broadcast_sse_event("data_updated", b_id, {"action": act})
         save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
@@ -6885,6 +6958,22 @@ async def web_execute_action(request: Request, x_web_token: str = Header(None), 
         if role not in ("owner", "manager", "staff_gudang"):
             raise HTTPException(status_code=403, detail="Akses import produk khusus Owner/Manager/Staff Gudang.")
         res = await asyncio.to_thread(db_bulk_import_products, uid, b_id, str(body.get("rows_text") or ""))
+        broadcast_sse_event("data_updated", b_id, {"action": act})
+        save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
+        return {"status": "ok", "message": res}
+
+    if act == "set_preset_web":
+        if role != "owner":
+            raise HTTPException(status_code=403, detail="Khusus Owner.")
+        res = await asyncio.to_thread(db_apply_industry_preset, uid, str(body.get("preset") or ""), b_id)
+        broadcast_sse_event("data_updated", b_id, {"action": act})
+        save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
+        return {"status": "ok", "message": res}
+
+    if act == "reset_demo_handover":
+        if role != "owner":
+            raise HTTPException(status_code=403, detail="Khusus Owner.")
+        res = await asyncio.to_thread(db_reset_demo_handover_data, uid, b_id)
         broadcast_sse_event("data_updated", b_id, {"action": act})
         save_idempotency_key(idem_k, "/api/web/action", {"status": "ok", "message": res})
         return {"status": "ok", "message": res}
