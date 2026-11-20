@@ -1991,6 +1991,11 @@ def settle_qris_order(order_id: str, actor_id: int = 0):
                 if not ok_s:
                     conn.rollback()
                     return False, err_s
+            cur.execute("SELECT stok FROM products_enterprise WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s FOR UPDATE;", (p_name, branch_id))
+            _qrow = cur.fetchone()
+            if not _qrow or int(_qrow[0]) < qty:
+                conn.rollback()
+                return False, f"⚠️ Stok '{p_name}' tidak mencukupi saat pelunasan QRIS {order_id} (sisa {_qrow[0] if _qrow else 0}, butuh {qty})."
             cur.execute("UPDATE products_enterprise SET stok = stok - %s WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (qty, p_name, branch_id))
             try:
                 cur.execute("SELECT product_name, material_name, qty_per_unit FROM bom_recipes WHERE branch_id = %s;", (branch_id,))
@@ -2167,7 +2172,7 @@ def db_initiate_inter_branch_transfer(product_name: str, qty: int, from_branch: 
     conn = get_db_connection()
     cur = conn.cursor()
     try:
-        cur.execute("SELECT stok FROM products_enterprise WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s;", (product_name, from_branch))
+        cur.execute("SELECT stok FROM products_enterprise WHERE LOWER(product_name) = LOWER(%s) AND branch_id = %s FOR UPDATE;", (product_name, from_branch))
         row = cur.fetchone()
         if not row or row[0] < qty:
             return f"⚠️ Stok produk '{product_name}' di cabang pengirim tidak mencukupi."
@@ -4568,6 +4573,30 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
       }}
     }}
 
+    async function downloadReceiptPdfById(saleId) {{
+      const sel = document.getElementById("branchSelector");
+      const payload = {{ doc_type: "receipt", sale_id: Number(saleId || 0) }};
+      if (sel && sel.value) payload.branch_id = Number(sel.value);
+      setDataLoadingState(true, "Menyiapkan Struk PDF...");
+      try {{
+        const res = await fetch("/api/web/export/pdf", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json", "X-Web-Token": authToken }},
+          body: JSON.stringify(payload)
+        }});
+        if (!res.ok) return;
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `Struk_TRX_${{saleId || 'latest'}}.pdf`;
+        a.click();
+        URL.revokeObjectURL(url);
+      }} finally {{
+        setDataLoadingState(false);
+      }}
+    }}
+
     function downloadWebExcel() {{
       const sel = document.getElementById("branchSelector");
       const bVal = sel && sel.value ? `&branch_id=${{sel.value}}` : "";
@@ -5024,6 +5053,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
             <td class="py-2.5 px-4 text-slate-300">${{escapeHtml(s.qty)}} pcs</td>
             <td class="py-2.5 px-4 text-emerald-400 font-semibold">${{fmtRp(s.total_revenue)}}</td>
             <td class="py-2.5 px-4"><span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${{s.status === 'ACTIVE' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-rose-500/15 text-rose-300'}}">${{escapeHtml(s.status)}}</span></td>
+            <td class="py-2.5 px-4"><button type="button" onclick="downloadReceiptPdfById(${{Number(s.id)}})" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] font-semibold text-amber-300 cursor-pointer">Struk PDF</button></td>
           </tr>
         `).join("");
 
@@ -5050,7 +5080,7 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
           </div>
           <div class="glass-card rounded-2xl p-6">
             <h3 class="text-sm font-bold text-white mb-4">Transaksi Penjualan Terakhir</h3>
-            ${{tableHtml(["Produk", "Qty", "Pendapatan", "Status"], salesRows)}}
+            ${{tableHtml(["Produk", "Qty", "Pendapatan", "Status", "Struk"], salesRows)}}
           </div>
         `;
         mountSalesChart();
@@ -5105,6 +5135,11 @@ def render_enterprise_dashboard_html(brand_name: str) -> str:
 
         box.innerHTML = `
           <div id="webActionBanner" class="hidden p-3.5 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-xs text-emerald-200 whitespace-pre-line"></div>
+          <form onsubmit="requestConfirmAction(event, 'bulk_import_products', 'Konfirmasi Bulk Import Produk', 'Seluruh baris produk valid akan dimasukkan ke inventaris cabang ini. Lanjutkan?')" class="glass-card rounded-2xl p-5 space-y-3">
+            <h3 class="text-sm font-bold text-white">Bulk Import Produk Massal (Satu Baris per Produk)</h3>
+            <textarea name="rows_text" rows="3" required placeholder="Contoh:\nKopi Susu Gula Aren | 6000 | 12000 | 30\nTeh Tarik | 5000 | 10000 | 25" class="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white font-mono"></textarea>
+            <button type="submit" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-amber-500/40 text-amber-300 text-xs font-bold cursor-pointer">Import Semua Baris</button>
+          </form>
           <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <form onsubmit="requestConfirmAction(event, 'add_product', 'Konfirmasi Tambah Produk', 'Apakah Anda yakin ingin menambahkan produk ini ke inventaris?')" class="glass-card rounded-2xl p-5 space-y-3">
               <h3 class="text-sm font-bold text-white">Tambah Produk Baru</h3>
@@ -6962,8 +6997,21 @@ def run_fastapi_server():
     uvicorn.run(app_api, host="0.0.0.0", port=int(os.getenv("PORT", 8000)), log_level="warning")
 
 # --- 15. AUTOMATED CRON SCHEDULER, BACKUP & B2B CREDIT REMINDER ---
+def cleanup_stale_security_tables(max_age_hours: int = 24):
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("DELETE FROM idempotency_keys WHERE created_at < NOW() - (%s * INTERVAL '1 hour');", (int(max_age_hours),))
+        cur.execute("DELETE FROM rate_limit_events WHERE event_ts < %s;", (time.time() - int(max_age_hours) * 3600,))
+        conn.commit()
+        cur.close()
+        release_db_connection(conn)
+    except Exception as ex:
+        logger.warning(f"Cleanup idempotency/rate_limit skipped: {ex}")
+
 async def scheduled_background_tasks(app_context):
     cleanup_stale_temp_files(3600)
+    await asyncio.to_thread(cleanup_stale_security_tables, 24)
     sync_offline_queue_to_cloud()
 
     conn = get_db_connection()
